@@ -1,0 +1,12 @@
+/*
+!/.gitignore
+!/README.md
+!/distribution.yaml
+!/config.yaml
+!/SOUL.md
+!/setup.ps1
+!/skills/
+/skills/*
+!/skills/project-start/
+/skills/project-start/*
+!/skills/project-start/SKILL.md
