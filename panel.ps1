@@ -25,8 +25,22 @@ public static class TiitPanelWindow
 [System.Windows.Forms.Application]::EnableVisualStyles()
 
 $hermesAvailable = $null -ne (Get-Command hermes -ErrorAction SilentlyContinue)
-$settingsFile = Join-Path $env:LOCALAPPDATA 'Hermes-TIIT-Panel\projects.json'
+$localAppData = $env:LOCALAPPDATA
+if ([string]::IsNullOrWhiteSpace($localAppData)) {
+    $localAppData = [Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)
+}
+if ([string]::IsNullOrWhiteSpace($localAppData)) {
+    throw 'Windows не сообщил путь к локальным данным пользователя.'
+}
+$env:LOCALAPPDATA = $localAppData
+$settingsFile = Join-Path $localAppData 'Hermes-TIIT-Panel\projects.json'
 $modelChoiceFile = Join-Path (Split-Path -Parent $settingsFile) 'model-choice.json'
+$panelScriptPath = [IO.Path]::GetFullPath($PSCommandPath)
+$panelDirectory = Split-Path -Parent $panelScriptPath
+$setupScriptPath = Join-Path $panelDirectory 'setup.ps1'
+$updateScriptPath = Join-Path $panelDirectory 'update.ps1'
+$experienceScriptPath = Join-Path $panelDirectory 'experience.ps1'
+$statusScriptPath = Join-Path $panelDirectory 'status.ps1'
 $modelIdPattern = '^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,159}$'
 $recentProjects = @()
 if (Test-Path -LiteralPath $settingsFile -PathType Leaf) {
@@ -44,23 +58,100 @@ if (Test-Path -LiteralPath $settingsFile -PathType Leaf) {
     }
 }
 
+function New-PanelGrid([float[]]$Columns, [float[]]$Rows) {
+    $grid = New-Object System.Windows.Forms.TableLayoutPanel
+    $grid.Dock = 'Fill'
+    $grid.Margin = [System.Windows.Forms.Padding]::Empty
+    $grid.ColumnCount = $Columns.Count
+    $grid.RowCount = $Rows.Count
+    $grid.GrowStyle = 'FixedSize'
+    foreach ($width in $Columns) {
+        $style = if ($width -gt 0) { 'Absolute' } else { 'Percent' }
+        [void]$grid.ColumnStyles.Add([System.Windows.Forms.ColumnStyle]::new($style, $(if ($width -gt 0) { $width } else { -$width })))
+    }
+    foreach ($height in $Rows) {
+        $style = if ($height -gt 0) { 'Absolute' } else { 'Percent' }
+        [void]$grid.RowStyles.Add([System.Windows.Forms.RowStyle]::new($style, $(if ($height -gt 0) { $height } else { -$height })))
+    }
+    return $grid
+}
+
+function New-PanelCard([string]$Name, [float[]]$Columns, [float[]]$Rows) {
+    $card = New-PanelGrid $Columns $Rows
+    $card.Name = $Name
+    $card.BackColor = [System.Drawing.Color]::White
+    $card.Padding = [System.Windows.Forms.Padding]::new(16, 10, 16, 10)
+    return $card
+}
+
+function New-PanelLabel([string]$Text, [switch]$Heading) {
+    $label = New-Object System.Windows.Forms.Label
+    $label.Text = $Text
+    $label.Dock = 'Fill'
+    $label.Margin = [System.Windows.Forms.Padding]::Empty
+    $label.TextAlign = 'MiddleLeft'
+    if ($Heading) {
+        $label.Font = [System.Drawing.Font]::new('Segoe UI Semibold', 12)
+    } else {
+        $label.Font = [System.Drawing.Font]::new('Segoe UI', 9)
+        $label.ForeColor = [System.Drawing.Color]::FromArgb(73,88,111)
+    }
+    return $label
+}
+
 $form = New-Object System.Windows.Forms.Form
 $form.Text = 'Hermes TIIT — пульт'
-$form.ClientSize = [System.Drawing.Size]::new(1200, 642)
-$form.MinimumSize = [System.Drawing.Size]::new(1100, 650)
-$form.StartPosition = 'CenterScreen'
-$form.AutoScaleMode = 'Font'
+$manifestPath = Join-Path $panelDirectory 'distribution.yaml'
+if (Test-Path -LiteralPath $manifestPath -PathType Leaf) {
+    $versionLine = Select-String -LiteralPath $manifestPath -Pattern '^version:\s*[''"]?([0-9][0-9A-Za-z.+-]*)[''"]?\s*(?:#.*)?$' -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($versionLine) { $form.Text = 'Hermes TIIT {0} — пульт' -f $versionLine.Matches[0].Groups[1].Value }
+}
 $form.Font = [System.Drawing.Font]::new('Segoe UI', 10)
-$form.BackColor = [System.Drawing.Color]::FromArgb(242, 245, 251)
-$form.ForeColor = [System.Drawing.Color]::FromArgb(32, 45, 70)
+$form.AutoScaleMode = 'Font'
+# This layout is built at runtime in the current system font metrics.
+$form.AutoScaleDimensions = $form.CurrentAutoScaleDimensions
+$workArea = [System.Windows.Forms.Screen]::FromPoint([System.Windows.Forms.Cursor]::Position).WorkingArea
+$form.Size = [System.Drawing.Size]::new([Math]::Min(1000, $workArea.Width), [Math]::Min(640, $workArea.Height))
+$form.MinimumSize = [System.Drawing.Size]::new([Math]::Min(800, $workArea.Width), [Math]::Min(510, $workArea.Height))
+$form.StartPosition = 'CenterScreen'
+$form.BackColor = [System.Drawing.Color]::FromArgb(242, 245, 249)
+$form.ForeColor = [System.Drawing.Color]::FromArgb(35, 44, 58)
 $panelInteraction = @{ UserInteracted = $false }
 
-$banner = New-Object System.Windows.Forms.Panel
-$banner.Dock = 'Top'
-$banner.Height = 88
-$banner.BackColor = [System.Drawing.Color]::FromArgb(24, 35, 65)
+$shellGrid = New-PanelGrid @(172, -100) @(-100)
+$navigationPanel = New-PanelGrid @(-100) @(64, 10, 46, 46, 46, -100)
+$navigationPanel.Name = 'navigationPanel'
+$navigationPanel.Padding = [System.Windows.Forms.Padding]::new(10, 0, 10, 0)
+$navigationPanel.BackColor = [System.Drawing.Color]::FromArgb(27, 38, 58)
+$brand = New-PanelGrid @(46, -100) @(-100)
+$navigationPanel.Controls.Add($brand, 0, 0)
+
+$contentHost = New-PanelGrid @(-100) @(58, -100, 34)
+$contentHost.Name = 'contentHost'
+$contentHost.Padding = [System.Windows.Forms.Padding]::new(18, 0, 18, 0)
+$pageProject = New-Object System.Windows.Forms.Panel
+$pageTools = New-Object System.Windows.Forms.Panel
+$pageState = New-Object System.Windows.Forms.Panel
+$pages = [ordered]@{ Project = $pageProject; Tools = $pageTools; State = $pageState }
+foreach ($key in $pages.Keys) {
+    $page = $pages[$key]
+    $page.Name = 'page' + $key
+    $page.Dock = 'Fill'
+    $page.AutoScroll = $true
+    $page.Visible = $key -eq 'Project'
+}
+$pageContainer = New-Object System.Windows.Forms.Panel
+$pageContainer.Name = 'pageContainer'
+$pageContainer.Dock = 'Fill'
+$pageContainer.Margin = [System.Windows.Forms.Padding]::Empty
+$pageContainer.Controls.AddRange(@($pageProject, $pageTools, $pageState))
+$contentHost.Controls.Add($pageContainer, 0, 1)
+$shellGrid.Controls.Add($navigationPanel, 0, 0)
+$shellGrid.Controls.Add($contentHost, 1, 0)
+$form.Controls.Add($shellGrid)
 $logo = New-Object System.Windows.Forms.PictureBox
-$logo.SetBounds(18, 14, 58, 58)
+$logo.Size = [System.Drawing.Size]::new(34, 34)
+$logo.Anchor = 'None'
 $logo.Add_Paint({
     param($control, $eventArgs)
     $g = $eventArgs.Graphics
@@ -83,50 +174,84 @@ $logo.Add_Paint({
         $brush.Dispose()
     }
 })
-$banner.Controls.Add($logo)
-$heading = New-Object System.Windows.Forms.Label
-$heading.SetBounds(89, 11, 460, 38)
-$heading.Text = 'Hermes TIIT'
-$heading.Font = [System.Drawing.Font]::new('Segoe UI Semibold', 19)
+$brand.Controls.Add($logo, 0, 0)
+$heading = New-PanelLabel 'Hermes TIIT' -Heading
+$heading.Font = [System.Drawing.Font]::new('Segoe UI Semibold', 13)
 $heading.ForeColor = [System.Drawing.Color]::White
-$banner.Controls.Add($heading)
-$subtitle = New-Object System.Windows.Forms.Label
-$subtitle.SetBounds(92, 54, 500, 23)
-$subtitle.Text = 'Рабочие проекты, модели и подключения'
-$subtitle.ForeColor = [System.Drawing.Color]::LightSteelBlue
-$banner.Controls.Add($subtitle)
-$form.Controls.Add($banner)
+$brand.Controls.Add($heading, 1, 0)
 
-function Add-Label([string]$Text, [int]$Top, [int]$Height) {
-    $label = New-Object System.Windows.Forms.Label
-    $label.Text = $Text
-    $label.SetBounds(20, $Top, 620, $Height)
-    $form.Controls.Add($label)
+$navButtons = @()
+foreach ($nav in @(@('Рабочий проект','navProjectButton'), @('Инструменты','navToolsButton'), @('Состояние и архив','navStateButton'))) {
+    $button = New-Object System.Windows.Forms.Button
+    $button.Name = $nav[1]
+    $button.Text = $nav[0]
+    $button.Dock = 'Fill'
+    $button.Margin = [System.Windows.Forms.Padding]::new(0, 3, 0, 3)
+    $button.FlatStyle = 'Flat'
+    $button.FlatAppearance.BorderSize = 0
+    $button.FlatAppearance.MouseOverBackColor = [System.Drawing.Color]::FromArgb(47, 64, 90)
+    $button.TextAlign = 'MiddleLeft'
+    $button.Font = [System.Drawing.Font]::new('Segoe UI Semibold', 10)
+    $button.Padding = [System.Windows.Forms.Padding]::new(6, 0, 0, 0)
+    $navigationPanel.Controls.Add($button, 0, (2 + $navButtons.Count))
+    $navButtons += $button
+}
+$navProjectButton = $navButtons[0]
+$navToolsButton = $navButtons[1]
+$navStateButton = $navButtons[2]
+$pageHeading = New-PanelLabel 'Рабочий проект' -Heading
+$pageHeading.Name = 'pageHeading'
+$pageHeading.Font = [System.Drawing.Font]::new('Segoe UI Semibold', 21)
+$contentHost.Controls.Add($pageHeading, 0, 0)
+$navProjectButton.Add_Click({ Set-PanelPage 'Project' })
+$navToolsButton.Add_Click({ Set-PanelPage 'Tools' })
+$navStateButton.Add_Click({ Set-PanelPage 'State' })
+
+function Set-PanelPage([string]$Page) {
+    foreach ($key in $pages.Keys) { $pages[$key].Visible = $key -eq $Page }
+    $selected = switch ($Page) { 'Project' { $navProjectButton } 'Tools' { $navToolsButton } 'State' { $navStateButton } }
+    $pageHeading.Text = $selected.Text
+    foreach ($button in $navButtons) {
+        $button.BackColor = if ($button -eq $selected) { [System.Drawing.Color]::FromArgb(56, 76, 110) } else { $navigationPanel.BackColor }
+        $button.ForeColor = if ($button -eq $selected) { [System.Drawing.Color]::White } else { [System.Drawing.Color]::FromArgb(205, 214, 228) }
+    }
+    $form.AcceptButton = if ($Page -eq 'Project') { $chatButton } else { $null }
 }
 
-function Add-Button([string]$Text, [int]$Left, [int]$Top, [int]$Width, [scriptblock]$Click) {
+function New-PanelButton([string]$Text, [scriptblock]$Click, [switch]$Primary) {
     $button = New-Object System.Windows.Forms.Button
     $button.Text = $Text
-    $button.SetBounds($Left, $Top, $Width, 34)
+    $button.Dock = 'Fill'
+    $button.Margin = [System.Windows.Forms.Padding]::new(0, 3, 0, 3)
     $button.FlatStyle = 'Flat'
     $button.BackColor = [System.Drawing.Color]::White
     $button.FlatAppearance.BorderColor = [System.Drawing.Color]::FromArgb(181, 195, 220)
+    if ($Primary) {
+        $button.BackColor = [System.Drawing.Color]::FromArgb(45, 93, 179)
+        $button.ForeColor = [System.Drawing.Color]::White
+        $button.FlatAppearance.BorderColor = $button.BackColor
+        $button.FlatAppearance.MouseOverBackColor = [System.Drawing.Color]::FromArgb(33, 75, 156)
+    }
     $button.Add_Click({
         $panelInteraction.UserInteracted = $true
         & $Click
     }.GetNewClosure())
-    $form.Controls.Add($button)
     return $button
 }
 
-function Add-Choice([object[]]$Items, [int]$Left, [int]$Top, [int]$Width) {
+function New-PanelChoice {
     $choice = New-Object System.Windows.Forms.ComboBox
+    $choice.Anchor = 'Left, Right'
+    $choice.Margin = [System.Windows.Forms.Padding]::Empty
+    return $choice
+}
+
+function New-ListChoice([object[]]$Items) {
+    $choice = New-PanelChoice
     $choice.DropDownStyle = 'DropDownList'
-    $choice.SetBounds($Left, $Top, $Width, 28)
     $choice.DisplayMember = 'Label'
     $choice.Items.AddRange($Items)
     $choice.SelectedIndex = 0
-    $form.Controls.Add($choice)
     return $choice
 }
 
@@ -237,10 +362,10 @@ function Get-PanelPowerShellPath {
 function Start-PanelAction([string]$Action, [string[]]$Options = @()) {
     try {
         if ($updateState.Running) { throw 'Дождитесь завершения обновления пульта и профиля Hermes.' }
-        $workingDirectory = $PSScriptRoot
+        $workingDirectory = $panelDirectory
         $launchArguments = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File')
         # Windows PowerShell joins ArgumentList; quote the script path before passing the array.
-        $launchArguments += ('"{0}"' -f (Join-Path $PSScriptRoot 'setup.ps1'))
+        $launchArguments += ('"{0}"' -f $setupScriptPath)
         $launchArguments += @('-Action', $Action) + $Options
         if ($Action -in 'SaveModel', 'EnableTool', 'DisableTool') {
             Start-PanelChange $launchArguments $workingDirectory
@@ -308,7 +433,7 @@ function Start-PanelUpdate([switch]$Startup) {
         $panelMessage.Text = 'Завершите текущую настройку Hermes перед обновлением.'
         return
     }
-    $updateScript = Join-Path $PSScriptRoot 'update.ps1'
+    $updateScript = $updateScriptPath
     if (!(Test-Path -LiteralPath $updateScript -PathType Leaf)) {
         $panelMessage.Text = 'Файл update.ps1 не найден.'
         $panelHints.SetToolTip($panelMessage, $updateScript)
@@ -320,7 +445,7 @@ function Start-PanelUpdate([switch]$Startup) {
         $startInfo = New-Object System.Diagnostics.ProcessStartInfo
         $startInfo.FileName = Get-PanelPowerShellPath
         $startInfo.Arguments = '-NoProfile -ExecutionPolicy Bypass -File "{0}"' -f $updateScript
-        $startInfo.WorkingDirectory = $PSScriptRoot
+        $startInfo.WorkingDirectory = $panelDirectory
         $startInfo.UseShellExecute = $false
         $startInfo.CreateNoWindow = $true
         $startInfo.RedirectStandardOutput = $true
@@ -363,9 +488,9 @@ function Restart-PanelAfterUpdate {
     if ($updateState.Running -or !$updateState.RestartRequired) { return }
     try {
         $executable = Get-PanelPowerShellPath
-        $script = Join-Path $PSScriptRoot 'panel.ps1'
+        $script = $panelScriptPath
         $arguments = '-NoProfile -STA -ExecutionPolicy Bypass -File "{0}"' -f $script
-        Start-Process -FilePath $executable -ArgumentList $arguments -WorkingDirectory $PSScriptRoot -WindowStyle Hidden -ErrorAction Stop
+        Start-Process -FilePath $executable -ArgumentList $arguments -WorkingDirectory $panelDirectory -WindowStyle Hidden -ErrorAction Stop
         $form.Close()
     } catch {
         $panelMessage.Text = 'Не удалось перезапустить пульт.'
@@ -388,7 +513,7 @@ function Start-ExperienceSync([switch]$Automatic) {
         return
     }
     if ($experienceState.Running) { return }
-    $scriptPath = Join-Path $PSScriptRoot 'experience.ps1'
+    $scriptPath = $experienceScriptPath
     if (!(Test-Path -LiteralPath $scriptPath -PathType Leaf)) {
         $experienceMessage.Text = 'Синхронизация опыта пока недоступна.'
         $panelHints.SetToolTip($experienceMessage, $scriptPath)
@@ -399,7 +524,7 @@ function Start-ExperienceSync([switch]$Automatic) {
         $startInfo = New-Object System.Diagnostics.ProcessStartInfo
         $startInfo.FileName = Get-PanelPowerShellPath
         $startInfo.Arguments = '-NoProfile -ExecutionPolicy Bypass -File "{0}"' -f $scriptPath
-        $startInfo.WorkingDirectory = $PSScriptRoot
+        $startInfo.WorkingDirectory = $panelDirectory
         $startInfo.UseShellExecute = $false
         $startInfo.CreateNoWindow = $true
         $startInfo.RedirectStandardOutput = $true
@@ -506,12 +631,12 @@ function Save-ModelChoice {
 }
 
 function Add-PanelStatus {
-    $pane = New-Object System.Windows.Forms.Panel
-    $pane.SetBounds(665, 99, 515, 525)
-    $pane.Anchor = 'Top, Bottom, Left, Right'
-    $pane.Padding = [System.Windows.Forms.Padding]::new(8)
-    $pane.BackColor = [System.Drawing.Color]::White
+    $pane = New-PanelCard 'statusPane' @(-100) @(30, 35, 7, -100, 102, 39)
+    $title = New-PanelLabel 'Диагностика Hermes' -Heading
+    $pane.Controls.Add($title, 0, 0)
     $details = New-Object System.Windows.Forms.ListView
+    $details.Name = 'statusDetails'
+    $details.AccessibleName = 'Диагностика Hermes'
     $details.View = 'Details'
     $details.FullRowSelect = $true
     $details.GridLines = $true
@@ -523,51 +648,41 @@ function Add-PanelStatus {
         param($list)
         $list.Columns[1].Width = [Math]::Max(120, $list.ClientSize.Width - $list.Columns[0].Width - 21)
     })
-    $toolbar = New-Object System.Windows.Forms.FlowLayoutPanel
-    $toolbar.Dock = 'Top'
-    $toolbar.Height = 44
-    $toolbar.Padding = [System.Windows.Forms.Padding]::new(8, 6, 8, 0)
-    $sectionPicker = New-Object System.Windows.Forms.ComboBox
+    $toolbar = New-PanelGrid @(170, 12, 46, -100) @(-100)
+    $sectionPicker = New-PanelChoice
+    $sectionPicker.AccessibleName = 'Раздел диагностики'
     $sectionPicker.DropDownStyle = 'DropDownList'
-    $sectionPicker.Width = 154
-    $searchLabel = New-Object System.Windows.Forms.Label
-    $searchLabel.Text = 'Поиск:'
-    $searchLabel.AutoSize = $true
-    $searchLabel.Margin = [System.Windows.Forms.Padding]::new(14, 6, 3, 0)
+    $searchLabel = New-PanelLabel 'Поиск'
     $search = New-Object System.Windows.Forms.TextBox
-    $search.Width = 152
-    $toolbar.Controls.AddRange(@($sectionPicker, $searchLabel, $search))
-    $footer = New-Object System.Windows.Forms.FlowLayoutPanel
-    $footer.Dock = 'Bottom'
-    $footer.Height = 47
-    $footer.Padding = [System.Windows.Forms.Padding]::new(8, 6, 8, 0)
+    $search.AccessibleName = 'Поиск по диагностике'
+    $search.Anchor = 'Left, Right'
+    $search.Margin = [System.Windows.Forms.Padding]::Empty
+    $toolbar.Controls.Add($sectionPicker, 0, 0)
+    $toolbar.Controls.Add($searchLabel, 2, 0)
+    $toolbar.Controls.Add($search, 3, 0)
+
+    $footer = New-PanelGrid @(116, 12, -100) @(-100)
     $refresh = New-Object System.Windows.Forms.Button
+    $refresh.Name = 'refreshStatusButton'
     $refresh.Text = 'Обновить'
-    $refresh.SetBounds(0, 0, 120, 29)
-    $message = New-Object System.Windows.Forms.Label
-    $message.AutoSize = $true
-    $message.Margin = [System.Windows.Forms.Padding]::new(12, 8, 0, 0)
-    $message.Text = 'Ожидание запуска…'
-    $footer.Controls.AddRange(@($refresh, $message))
+    $refresh.Dock = 'Fill'
+    $refresh.Margin = [System.Windows.Forms.Padding]::new(0, 3, 0, 3)
+    $refresh.FlatStyle = 'Flat'
+    $refresh.FlatAppearance.BorderColor = [System.Drawing.Color]::FromArgb(181, 195, 220)
+    $message = New-PanelLabel 'Ожидание запуска…'
+    $message.AutoEllipsis = $true
+    $footer.Controls.Add($refresh, 0, 0)
+    $footer.Controls.Add($message, 2, 0)
+
     $progress = New-Object System.Windows.Forms.ProgressBar
-    $progress.Dock = 'Top'
+    $progress.Dock = 'Fill'
+    $progress.Margin = [System.Windows.Forms.Padding]::new(0, 0, 0, 2)
     $progress.Style = 'Marquee'
     $progress.Visible = $false
 
-    $folders = New-Object System.Windows.Forms.TableLayoutPanel
-    $folders.Dock = 'Bottom'
-    $folders.Height = 115
-    $folders.ColumnCount = 3
-    $folders.RowCount = 4
-    for ($column = 0; $column -lt 3; $column++) {
-        [void]$folders.ColumnStyles.Add([System.Windows.Forms.ColumnStyle]::new('Percent', 33.333))
-    }
-    for ($row = 0; $row -lt 4; $row++) {
-        [void]$folders.RowStyles.Add([System.Windows.Forms.RowStyle]::new('Percent', 25))
-    }
-    $folderHeading = New-Object System.Windows.Forms.Label
-    $folderHeading.Text = 'ПАПКИ ПРОФИЛЯ'
-    $folderHeading.Dock = 'Fill'
+    $folders = New-PanelGrid @(-34, -33, -33) @(29, 23, 23, 23)
+    $folders.Name = 'profileFolders'
+    $folderHeading = New-PanelLabel 'Папки профиля' -Heading
     $folders.Controls.Add($folderHeading, 0, 0)
     $folders.SetColumnSpan($folderHeading, 3)
     $folderLinks = [ordered]@{}
@@ -587,6 +702,8 @@ function Add-PanelStatus {
         $link = New-Object System.Windows.Forms.LinkLabel
         $link.Text = $folderLabels[$key]
         $link.Dock = 'Fill'
+        $link.Margin = [System.Windows.Forms.Padding]::new(0, 0, 4, 0)
+        $link.TextAlign = 'MiddleLeft'
         $link.AutoEllipsis = $true
         $link.Enabled = $false
         $link.LinkColor = [System.Drawing.Color]::FromArgb(45, 70, 165)
@@ -608,7 +725,7 @@ function Add-PanelStatus {
         $folderIndex++
     }
 
-    $statusPath = Join-Path $PSScriptRoot 'status.ps1'
+    $statusPath = $statusScriptPath
     $convertStatus = ${function:ConvertTo-StatusRows}
     $updateAccount = ${function:Update-AccountControls}
     $sections = @('AuthNous', 'AuthCodex', 'ModelSelection', 'Summary', 'Memory', 'Tools', 'Mcp', 'Paths')
@@ -616,13 +733,13 @@ function Add-PanelStatus {
     $timer = New-Object System.Windows.Forms.Timer
     $timer.Interval = 200
     $state = @{ Pool = $null; Jobs = @{}; Rows = @{}; Profile = ''; Reload = $false }
-    $panelDirectory = Split-Path -Parent $settingsFile
+    $dataDirectory = Split-Path -Parent $settingsFile
     $folderTips = New-Object System.Windows.Forms.ToolTip
     $updateLinks = {
         foreach ($key in $folderLinks.Keys) {
             $path = switch ($key) {
                 'Project' { $projectPicker.Text.Trim() }
-                'Panel' { $panelDirectory }
+                'Panel' { $dataDirectory }
                 'Profile' { $state.Profile }
                 default {
                     if ($state.Profile) { Join-Path $state.Profile $key }
@@ -817,17 +934,12 @@ function Add-PanelStatus {
             if (Invoke-PendingAutoRestart) { return }
         }
     }.GetNewClosure())
-    $title = New-Object System.Windows.Forms.Label
-    $title.Text = 'СТАТУСЫ HERMES'
-    $title.Height = 25
-    $title.Dock = 'Top'
-    $pane.Controls.Add($details)
-    $pane.Controls.Add($folders)
-    $pane.Controls.Add($footer)
-    $pane.Controls.Add($progress)
-    $pane.Controls.Add($toolbar)
-    $pane.Controls.Add($title)
-    $form.Controls.Add($pane)
+    $pane.Controls.Add($toolbar, 0, 1)
+    $pane.Controls.Add($progress, 0, 2)
+    $pane.Controls.Add($details, 0, 3)
+    $pane.Controls.Add($folders, 0, 4)
+    $pane.Controls.Add($footer, 0, 5)
+    $stateLayout.Controls.Add($pane, 0, 2)
     $updateState.StatusRefresh = $loadStatus
     $refresh.Add_Click($loadStatus)
     & $updateLinks
@@ -870,9 +982,18 @@ function ConvertTo-StatusRows([string[]]$Lines, [string]$Project) {
     }
 }
 
-Add-Label 'РАБОЧИЙ ПРОЕКТ' 104 24
-$projectPicker = New-Object System.Windows.Forms.ComboBox
-$projectPicker.SetBounds(20, 132, 478, 28)
+$projectLayout = New-PanelGrid @(-100) @(164, 12, 222)
+$projectLayout.Dock = 'Top'
+$projectLayout.Height = 398
+$projectFolderCard = New-PanelCard 'projectFolderCard' @(-100, 12, 132) @(30, 38, 42, 34)
+$modelConnectCard = New-PanelCard 'modelConnectCard' @(-100, 10, 142, 10, 142) @(30, 22, 38, 22, 38, 52)
+$projectHeading = New-PanelLabel 'Папка проекта' -Heading
+$projectFolderCard.Controls.Add($projectHeading, 0, 0)
+$projectFolderCard.SetColumnSpan($projectHeading, 3)
+
+$projectPicker = New-PanelChoice
+$projectPicker.Name = 'projectPicker'
+$projectPicker.AccessibleName = 'Папка проекта'
 $projectPicker.DropDownStyle = 'DropDown'
 $projectPicker.Add_TextUpdate({ $panelInteraction.UserInteracted = $true })
 $projectPicker.Add_SelectionChangeCommitted({ $panelInteraction.UserInteracted = $true })
@@ -880,9 +1001,16 @@ if ($recentProjects.Count) {
     $projectPicker.Items.AddRange($recentProjects)
     $projectPicker.SelectedIndex = 0
 }
-$form.Controls.Add($projectPicker)
+$projectFolderCard.Controls.Add($projectPicker, 0, 1)
+$projectPathHint = New-Object System.Windows.Forms.ToolTip
+$projectPicker.Add_TextChanged({
+    param($picker)
+    $projectPathHint.SetToolTip($picker, $picker.Text)
+}.GetNewClosure())
+$projectPathHint.SetToolTip($projectPicker, $projectPicker.Text)
+$form.Add_FormClosed({ $projectPathHint.Dispose() }.GetNewClosure())
 
-[void](Add-Button 'Выбрать…' 510 128 134 {
+$pickProjectButton = New-PanelButton 'Выбрать папку…' {
     $picker = New-Object System.Windows.Forms.FolderBrowserDialog
     try {
         $selectedPath = $projectPicker.Text.Trim()
@@ -897,18 +1025,24 @@ $form.Controls.Add($projectPicker)
     } finally {
         $picker.Dispose()
     }
-})
-
-$form.AcceptButton = Add-Button 'Открыть чат' 20 174 181 { Start-PanelAction 'Chat' }
-$form.AcceptButton.BackColor = [System.Drawing.Color]::FromArgb(59, 75, 182)
-$form.AcceptButton.ForeColor = [System.Drawing.Color]::White
+}
+$pickProjectButton.Name = 'pickProjectButton'
+$projectFolderCard.Controls.Add($pickProjectButton, 2, 1)
+$chatRow = New-PanelGrid @(156, 16, -100) @(-100)
+$chatButton = New-PanelButton 'Открыть чат' { Start-PanelAction 'Chat' } -Primary
+$chatButton.Name = 'chatButton'
+$chatRow.Controls.Add($chatButton, 0, 0)
 $unattended = New-Object System.Windows.Forms.CheckBox
 $unattended.Text = 'Без подтверждений в этом чате'
-$unattended.SetBounds(220, 178, 424, 26)
-$form.Controls.Add($unattended)
-Add-Label 'Папка задаёт старт чата, но не ограничивает доступ к файлам.' 214 25
+$unattended.Dock = 'Fill'
+$unattended.Margin = [System.Windows.Forms.Padding]::Empty
+$chatRow.Controls.Add($unattended, 2, 0)
+$projectFolderCard.Controls.Add($chatRow, 0, 2)
+$projectFolderCard.SetColumnSpan($chatRow, 3)
+$projectNote = New-PanelLabel 'Папка задаёт старт чата и не ограничивает доступ к файлам.'
+$projectFolderCard.Controls.Add($projectNote, 0, 3)
+$projectFolderCard.SetColumnSpan($projectNote, 3)
 
-Add-Label 'ПРОВАЙДЕР МОДЕЛИ' 251 23
 # Список подсказок обновлять вручную; актуальный каталог доступен в мастере Hermes.
 $suggestedModels = @{
     # Офлайн-список DEFAULT_CODEX_MODELS из Hermes 0.23.4; доступность зависит от подписки.
@@ -927,8 +1061,16 @@ $providers = @(
     [pscustomobject]@{ Value = 'deepseek'; Label = 'DeepSeek — API-ключ через мастер' }
     [pscustomobject]@{ Value = 'anthropic'; Label = 'Anthropic — API-ключ через мастер' }
 )
-$providerPicker = Add-Choice $providers 20 279 310
-$connect = Add-Button 'Войти в браузере' 342 275 130 {
+$modelHeading = New-PanelLabel 'Модель и подключение' -Heading
+$modelConnectCard.Controls.Add($modelHeading, 0, 0)
+$modelConnectCard.SetColumnSpan($modelHeading, 5)
+$modelConnectCard.Controls.Add((New-PanelLabel 'Провайдер'), 0, 1)
+$providerPicker = New-ListChoice $providers
+$providerPicker.Name = 'providerPicker'
+$providerPicker.AccessibleName = 'Провайдер'
+$providerPicker.DropDownWidth = 340
+$modelConnectCard.Controls.Add($providerPicker, 0, 2)
+$connect = New-PanelButton 'Войти в браузере' {
     $providerId = $providerPicker.SelectedItem.Value
     if ($accountState.Auth[$providerId] -eq 'Saved') {
         $confirm = [System.Windows.Forms.MessageBox]::Show(
@@ -943,11 +1085,15 @@ $connect = Add-Button 'Войти в браузере' 342 275 130 {
     }
     Start-PanelAction 'Connect' @('-Provider', $providerId)
 }
-$modelWizard = Add-Button 'Мастер Hermes…' 484 275 160 { Start-PanelAction 'Model' }
-$modelId = New-Object System.Windows.Forms.ComboBox
-$modelId.SetBounds(20, 320, 452, 28)
+$modelConnectCard.Controls.Add($connect, 2, 2)
+$modelWizard = New-PanelButton 'Мастер Hermes…' { Start-PanelAction 'Model' }
+$modelConnectCard.Controls.Add($modelWizard, 4, 2)
+$modelConnectCard.Controls.Add((New-PanelLabel 'Модель'), 0, 3)
+$modelId = New-PanelChoice
+$modelId.Name = 'modelId'
 $modelId.AccessibleName = 'Идентификатор модели'
-$form.Controls.Add($modelId)
+$modelConnectCard.Controls.Add($modelId, 0, 4)
+$modelConnectCard.SetColumnSpan($modelId, 3)
 $modelHint = New-Object System.Windows.Forms.ToolTip
 $modelHint.SetToolTip($modelId, 'Выберите модель или введите её идентификатор. Список для вашего аккаунта доступен в мастере Hermes.')
 $providerPicker.Add_SelectionChangeCommitted({ $providerPicker.Tag = $true; $panelInteraction.UserInteracted = $true })
@@ -965,7 +1111,7 @@ $providerPicker.Add_SelectedIndexChanged({
     }
     Update-AccountControls
 })
-$saveModel = Add-Button 'Сохранить модель' 484 316 160 {
+$saveModel = New-PanelButton 'Сохранить модель' {
     $id = $modelId.Text.Trim()
     if ($id -notmatch $modelIdPattern) {
         [void][System.Windows.Forms.MessageBox]::Show($form, 'Выберите модель из списка или введите её идентификатор.', 'Модель Hermes')
@@ -973,10 +1119,11 @@ $saveModel = Add-Button 'Сохранить модель' 484 316 160 {
     }
     Start-PanelAction 'SaveModel' @('-Provider', $providerPicker.SelectedItem.Value, '-ModelId', $id)
 }
-$accountMessage = New-Object System.Windows.Forms.Label
-$accountMessage.SetBounds(20, 352, 620, 40)
-$accountMessage.ForeColor = [System.Drawing.Color]::FromArgb(70, 88, 125)
-$form.Controls.Add($accountMessage)
+$modelConnectCard.Controls.Add($saveModel, 4, 4)
+$accountMessage = New-PanelLabel ''
+$accountMessage.AutoEllipsis = $true
+$modelConnectCard.Controls.Add($accountMessage, 0, 5)
+$modelConnectCard.SetColumnSpan($accountMessage, 5)
 $accountWatch = New-Object System.Windows.Forms.Timer
 $accountWatch.Interval = 300
 $accountWatch.Add_Tick({
@@ -987,6 +1134,11 @@ $accountWatch.Add_Tick({
     if ($accountState.Refresh) { & $accountState.Refresh }
     Update-AccountControls
 })
+$projectPicker.Add_KeyDown({ if ($_.KeyCode -eq 'Enter') { $_.Handled = $true; $_.SuppressKeyPress = $true } })
+$modelId.Add_KeyDown({ if ($_.KeyCode -eq 'Enter') { $_.Handled = $true; $_.SuppressKeyPress = $true } })
+$projectLayout.Controls.Add($projectFolderCard, 0, 0)
+$projectLayout.Controls.Add($modelConnectCard, 0, 2)
+$pageProject.Controls.Add($projectLayout)
 
 $form.Add_FormClosing({
     $accountWatch.Stop()
@@ -1007,7 +1159,6 @@ $form.Add_FormClosing({
     }
 })
 
-Add-Label 'ИНСТРУМЕНТЫ CLI' 396 23
 $tools = @(
     [pscustomobject]@{ Value = 'web'; Label = 'Поиск и чтение страниц' }
     [pscustomobject]@{ Value = 'browser'; Label = 'Управление браузером' }
@@ -1015,20 +1166,48 @@ $tools = @(
     [pscustomobject]@{ Value = 'terminal'; Label = 'Терминал и процессы' }
     [pscustomobject]@{ Value = 'memory'; Label = 'Память' }
 )
-$toolPicker = Add-Choice $tools 20 424 305
-[void](Add-Button 'Включить' 337 420 96 { Start-PanelAction 'EnableTool' @('-Tool', $toolPicker.SelectedItem.Value) })
-[void](Add-Button 'Выключить' 445 420 99 { Start-PanelAction 'DisableTool' @('-Tool', $toolPicker.SelectedItem.Value) })
-[void](Add-Button 'Все…' 556 420 88 { Start-PanelAction 'Tools' })
-[void](Add-Button 'MCP…' 20 475 125 { Start-PanelAction 'Mcp' })
-[void](Add-Button 'Мессенджеры…' 157 475 167 { Start-PanelAction 'Gateway' })
-$restartButton = Add-Button 'Перезапустить пульт' 20 510 192 { Restart-PanelAfterUpdate }
-$restartButton.Visible = $false
-$experienceButton = Add-Button 'Синхронизировать опыт' 224 510 200 { Start-ExperienceSync }
-$experienceArchiveButton = Add-Button 'Открыть архив' 436 510 208 { Open-ExperienceArchive }
-$experienceArchiveButton.Enabled = $false
-$updateButton = Add-Button 'Проверить обновления' 20 549 192 { Start-PanelUpdate }
+$toolsLayout = New-PanelGrid @(-100) @(92, 12, 92)
+$toolsLayout.Dock = 'Top'
+$toolsLayout.Height = 196
+$toolsCard = New-PanelCard 'toolsCard' @(-100, 10, 100, 10, 104, 10, 72) @(32, 40)
+$toolsTitle = New-PanelLabel 'Группы инструментов' -Heading
+$toolsCard.Controls.Add($toolsTitle, 0, 0)
+$toolsCard.SetColumnSpan($toolsTitle, 7)
+$toolPicker = New-ListChoice $tools
+$toolPicker.Name = 'toolPicker'
+$toolPicker.AccessibleName = 'Группа инструментов'
+$toolPicker.DropDownWidth = 274
+$toolsCard.Controls.Add($toolPicker, 0, 1)
+$toolsCard.Controls.Add((New-PanelButton 'Включить' { Start-PanelAction 'EnableTool' @('-Tool', $toolPicker.SelectedItem.Value) }), 2, 1)
+$toolsCard.Controls.Add((New-PanelButton 'Выключить' { Start-PanelAction 'DisableTool' @('-Tool', $toolPicker.SelectedItem.Value) }), 4, 1)
+$toolsCard.Controls.Add((New-PanelButton 'Все…' { Start-PanelAction 'Tools' }), 6, 1)
+$connectionsCard = New-PanelCard 'connectionsCard' @(120, 10, 156, -100) @(32, 40)
+$connectionsTitle = New-PanelLabel 'Подключения' -Heading
+$connectionsCard.Controls.Add($connectionsTitle, 0, 0)
+$connectionsCard.SetColumnSpan($connectionsTitle, 4)
+$connectionsCard.Controls.Add((New-PanelButton 'MCP…' { Start-PanelAction 'Mcp' }), 0, 1)
+$connectionsCard.Controls.Add((New-PanelButton 'Мессенджеры…' { Start-PanelAction 'Gateway' }), 2, 1)
+$toolsLayout.Controls.Add($toolsCard, 0, 0)
+$toolsLayout.Controls.Add($connectionsCard, 0, 2)
+$pageTools.Controls.Add($toolsLayout)
+
+$stateLayout = New-PanelGrid @(-100) @(100, 12, -100)
+$stateLayout.Dock = 'Top'
+$stateLayout.Height = 464
+$pageState.Controls.Add($stateLayout)
+$pageState.Add_ClientSizeChanged({
+    param($page)
+    $stateLayout.Height = [Math]::Max(464, $page.ClientSize.Height)
+}.GetNewClosure())
+$serviceActionGrid = New-PanelCard 'serviceActionFlow' @(-34, 8, -36, 8, -30) @(40, 40)
+$updateButton = New-PanelButton 'Проверить обновления' { Start-PanelUpdate }
 $updateButton.Enabled = $false
-[void](Add-Button 'Очистить список проектов' 224 549 236 {
+$experienceButton = New-PanelButton 'Синхронизировать опыт' { Start-ExperienceSync }
+$experienceArchiveButton = New-PanelButton 'Открыть архив' { Open-ExperienceArchive }
+$experienceArchiveButton.Enabled = $false
+$restartButton = New-PanelButton 'Перезапустить пульт' { Restart-PanelAfterUpdate }
+$restartButton.Visible = $false
+$clearProjects = New-PanelButton 'Очистить список проектов' {
     try {
         if (Test-Path -LiteralPath $settingsFile -PathType Leaf) {
             Remove-Item -LiteralPath $settingsFile -ErrorAction Stop
@@ -1038,17 +1217,30 @@ $updateButton.Enabled = $false
     } catch {
         [void][System.Windows.Forms.MessageBox]::Show($form, $_.Exception.Message, 'Hermes TIIT')
     }
-})
-$panelMessage = New-Object System.Windows.Forms.Label
-$panelMessage.SetBounds(20, 585, 620, 23)
+}
+$serviceActionGrid.Controls.Add($updateButton, 0, 0)
+$serviceActionGrid.Controls.Add($experienceButton, 2, 0)
+$serviceActionGrid.Controls.Add($experienceArchiveButton, 4, 0)
+$serviceActionGrid.Controls.Add($clearProjects, 0, 1)
+$serviceActionGrid.Controls.Add($restartButton, 2, 1)
+$stateLayout.Controls.Add($serviceActionGrid, 0, 0)
+
+$panelMessage = New-PanelLabel 'Ожидание проверки обновлений…'
+$panelMessage.Name = 'panelMessage'
+$panelMessage.Margin = [System.Windows.Forms.Padding]::new(10, 0, 8, 0)
 $panelMessage.AutoEllipsis = $true
-$panelMessage.ForeColor = [System.Drawing.Color]::FromArgb(70, 88, 125)
-$experienceMessage = New-Object System.Windows.Forms.Label
-$experienceMessage.SetBounds(20, 611, 620, 23)
+$experienceMessage = New-PanelLabel 'Ожидание синхронизации опыта…'
+$experienceMessage.Name = 'experienceMessage'
+$experienceMessage.Margin = [System.Windows.Forms.Padding]::new(8, 0, 10, 0)
 $experienceMessage.AutoEllipsis = $true
-$experienceMessage.ForeColor = [System.Drawing.Color]::FromArgb(70, 88, 125)
 $panelHints = New-Object System.Windows.Forms.ToolTip
-$form.Controls.AddRange(@($panelMessage, $experienceMessage))
+$messageGrid = New-PanelGrid @(-50, -50) @(-100)
+$messageGrid.Name = 'globalMessageBar'
+$messageGrid.Margin = [System.Windows.Forms.Padding]::new(0, 4, 0, 4)
+$messageGrid.BackColor = [System.Drawing.Color]::FromArgb(228, 235, 244)
+$messageGrid.Controls.Add($panelMessage, 0, 0)
+$messageGrid.Controls.Add($experienceMessage, 1, 0)
+$contentHost.Controls.Add($messageGrid, 0, 2)
 $updateState.Watch = New-Object System.Windows.Forms.Timer
 $updateState.Watch.Interval = 250
 $updateState.Watch.Add_Tick({
@@ -1155,6 +1347,8 @@ if ($lastChoice) {
 $modelId.Add_TextChanged({ Update-AccountControls })
 Update-AccountControls
 Add-PanelStatus
+Set-PanelPage 'Project'
+$form.ActiveControl = $projectPicker
 foreach ($control in $form.Controls) { Watch-PanelInteraction $control }
 
 if (!$hermesAvailable) {

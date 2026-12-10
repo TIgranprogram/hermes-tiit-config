@@ -28,6 +28,10 @@ jobs:
         shell: pwsh
         run: ./tests/experience-flow.ps1
 
+      - name: Run isolated panel startup regression (PowerShell 7)
+        shell: pwsh
+        run: ./tests/panel-startup.ps1
+
       - name: Parse scripts on Windows PowerShell 5.1
         shell: powershell
         run: |
@@ -44,6 +48,10 @@ jobs:
       - name: Run private experience transfer regression (Windows PowerShell 5.1)
         shell: powershell
         run: .\tests\experience-flow.ps1
+
+      - name: Run isolated panel startup regression (Windows PowerShell 5.1)
+        shell: powershell
+        run: .\tests\panel-startup.ps1
 
       - name: Run PSScriptAnalyzer
         shell: pwsh

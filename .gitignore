@@ -28,10 +28,12 @@
 !/docs/audit-001.md
 !/docs/update-002.md
 !/docs/private-003.md
+!/docs/panel-004.md
 !/tests/
 /tests/*
 !/tests/update-flow.ps1
 !/tests/experience-flow.ps1
+!/tests/panel-startup.ps1
 !/tests/test_experience_data.py
 !/.github/
 /.github/*
