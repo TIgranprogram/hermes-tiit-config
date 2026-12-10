@@ -6,6 +6,9 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+$runtimeResolver = Join-Path $PSScriptRoot 'runtime.ps1'
+if (!(Test-Path -LiteralPath $runtimeResolver -PathType Leaf)) { throw 'runtime-unavailable' }
+. $runtimeResolver
 $ProgressPreference = 'SilentlyContinue'
 $script:Utf8NoBom = [Text.UTF8Encoding]::new($false)
 $script:RepoRoot = [IO.Path]::GetFullPath($PSScriptRoot)
@@ -282,7 +285,8 @@ function Get-FailureMessage([string]$Reason) {
 }
 
 function Resolve-OwnedProfile {
-    $hermes = Get-Command hermes -CommandType Application -ErrorAction Stop | Select-Object -First 1
+    $hermes = Get-Command hermes -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (!$hermes) { throw 'hermes-unavailable' }
     $show = Invoke-CapturedProcess $hermes.Source @('profile', 'show', 'tiit') $script:RepoRoot 25
     if (!$show.Started -or $show.TimedOut -or $show.ExitCode -ne 0) { throw 'profile-not-readable' }
     $pathMatch = [regex]::Match([string]$show.Stdout, '(?m)^Path:\s*(?<path>.+?)\s*$')
@@ -319,34 +323,6 @@ function Get-ShippedSkillRoots {
 }
 
 function Get-PythonCandidates {
-    $candidates = New-Object 'System.Collections.Generic.List[object]'
-    foreach ($name in @('python', 'python3')) {
-        $command = Get-Command $name -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-        if ($command -and [IO.Path]::GetExtension($command.Source) -ieq '.exe' -and $command.Source -notmatch '(?i)\\WindowsApps\\') {
-            $candidates.Add([pscustomobject]@{ Executable = $command.Source; Prefix = @() })
-        }
-    }
-
-    $launcher = Get-Command py -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($launcher) {
-        $listed = Invoke-CapturedProcess $launcher.Source @('-0p') $script:RepoRoot 10
-        if ($listed.Started -and !$listed.TimedOut -and $listed.ExitCode -eq 0) {
-            foreach ($match in [regex]::Matches([string]$listed.Stdout, '(?im)^.*?\s(?<path>[A-Z]:\\[^\r\n]*?python(?:w)?\.exe)\s*$')) {
-                $candidate = $match.Groups['path'].Value.Trim()
-                if ($candidate -match '(?i)\\WindowsApps\\' -or !(Test-Path -LiteralPath $candidate -PathType Leaf)) { continue }
-                $candidates.Add([pscustomobject]@{ Executable = $candidate; Prefix = @() })
-            }
-        }
-    }
-
-    foreach ($candidate in $candidates) {
-        $version = Invoke-CapturedProcess $candidate.Executable @('--version') $script:RepoRoot 5
-        if ($version.Started -and !$version.TimedOut -and $version.ExitCode -eq 0 -and $version.Stdout -match '^Python\s+3\.') {
-            Write-Output $candidate
-            return
-        }
-    }
-    $candidates.Clear()
     $hermes = Get-Command hermes -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($hermes) {
         $version = Invoke-CapturedProcess $hermes.Source @('--version') $script:RepoRoot 10
@@ -354,32 +330,15 @@ function Get-PythonCandidates {
             $installMatch = [regex]::Match([string]$version.Stdout, '(?im)^Install directory:\s*(?<path>.+?)\s*$')
             if ($installMatch.Success) {
                 $install = $installMatch.Groups['path'].Value.Trim().Trim('"')
-                foreach ($path in @(
-                    (Join-Path $install '.venv\Scripts\python.exe'),
-                    (Join-Path $install 'venv\Scripts\python.exe'),
-                    (Join-Path $install 'Scripts\python.exe'),
-                    (Join-Path $install 'python.exe'),
-                    (Join-Path (Split-Path -Parent $install) 'python.exe')
-                )) {
-                    if ($path -notmatch '(?i)\\WindowsApps\\' -and (Test-Path -LiteralPath $path -PathType Leaf)) {
-                        $candidates.Add([pscustomobject]@{ Executable = $path; Prefix = @() })
-                    }
+                $managed = Get-TiitHermesPython $install
+                if ($managed) {
+                    [pscustomobject]@{ Executable = $managed; Prefix = @() }
+                    return
                 }
             }
         }
     }
-
-    $seen = @{}
-    foreach ($candidate in $candidates) {
-        $key = $candidate.Executable.ToLowerInvariant()
-        if ($seen.ContainsKey($key)) { continue }
-        $seen[$key] = $true
-        $version = Invoke-CapturedProcess $candidate.Executable @('--version') $script:RepoRoot 10
-        if ($version.Started -and !$version.TimedOut -and $version.ExitCode -eq 0 -and $version.Stdout -match '^Python\s+3\.') {
-            Write-Output $candidate
-            return
-        }
-    }
+    Get-TiitSystemPythonCandidates
 }
 
 function Get-GitOutput([string]$Directory, [string[]]$Arguments, [int]$TimeoutSeconds = 30) {
@@ -860,6 +819,7 @@ function Request-ExperienceRetry {
 
 function Convert-ExperienceError([string]$Code) {
     switch -Regex ($Code) {
+        '^hermes-unavailable$' { return 'Не найден Hermes CLI; синхронизация не выполнена.' }
         '^profile-' { return 'Профиль tiit не подтверждён как принадлежащий этой установке; синхронизация остановлена.' }
         '^python-unavailable$' { return 'Не найден установленный Python 3; синхронизация не выполнена.' }
         '^backend-missing$' { return 'Не найден обработчик приватного опыта; обновите пульт.' }
@@ -890,6 +850,7 @@ $message = 'Синхронизация опыта не завершена; ло�
 $errorCode = 'unexpected-error'
 
 try {
+    Initialize-TiitProcessEnvironment
     $script:Git = Get-Command git -CommandType Application -ErrorAction Stop | Select-Object -First 1
     $localData = $env:LOCALAPPDATA
     if (!$localData) { throw 'local-data-unavailable' }
@@ -964,7 +925,7 @@ try {
     $errorCode = [string]$_.Exception.Message
     $message = Convert-ExperienceError $errorCode
     $safeCodes = @(
-        'profile-not-readable','profile-path-missing','profile-not-owned','profile-path-unsafe','python-unavailable','backend-missing',
+        'hermes-unavailable','profile-not-readable','profile-path-missing','profile-not-owned','profile-path-unsafe','python-unavailable','backend-missing',
         'remote-auth','remote-repo','remote-identity','remote-permission','remote-branch','wrong-origin','wrong-push-url',
         'store-dirty','unexpected-store-file','unprepared-changed-file','unprepared-staged-file','store-ahead-or-diverged',
         'store-wrong-branch','store-ff-failed','network-fetch-failed','git-push-failed','push-raced-repeatedly','backend-failed',

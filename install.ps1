@@ -1,0 +1,483 @@
+﻿#requires -Version 5.1
+[CmdletBinding()]
+param()
+
+$script:TiitOrigin = 'https://github.com/TIgranprogram/hermes-tiit-config.git'
+$script:HermesBootstrap = 'https://hermes-agent.nousresearch.com/install.ps1'
+$script:Utf8 = [Text.UTF8Encoding]::new($false)
+$script:Packages = @{
+    AMD64 = @{
+        Git = @('PortableGit-2.56.1-64-bit.7z.exe', '9dd04a608ceb5f6ab32a73709e0ecb159d211da71b697c45ff81f6dd0c6b49c7')
+        Gcm = @('gcm-win-x64-3.0.1.zip', 'bc51abd9e613a856f909b5ea9244b5a265a4fc8a85383e2982d76034d80cfe3f')
+    }
+    ARM64 = @{
+        Git = @('PortableGit-2.56.1-arm64.7z.exe', '0dca0d9f760924a7e6752235d7dd6eb1a9b508ee714b6ed15d89252e5a58c5c9')
+        Gcm = @('gcm-win-arm64-3.0.1.zip', 'b282e6d8a2ec5047b420d28e895dc7db73529f9a98015a9ff9be31327c056d77')
+    }
+}
+
+function Write-TiitInstallStatus([string]$Message) {
+    [Console]::Out.WriteLine("TIIT-INSTALL $Message")
+}
+
+function Stop-TiitInstall([string]$Message, [int]$Code = 1) {
+    $exception = [InvalidOperationException]::new($Message)
+    $exception.Data['TiitInstallExitCode'] = $Code
+    throw $exception
+}
+
+function Quote-TiitArgument([AllowEmptyString()][string]$Value) {
+    return '"' + (($Value -replace '(\\*)"', '$1$1\"') -replace '(\\+)$', '$1$1') + '"'
+}
+
+function Invoke-TiitProcess([string]$File, [string[]]$Arguments, [int]$Seconds = 35, [hashtable]$Environment = @{},
+    [switch]$PortableGitExtractor) {
+    $start = [Diagnostics.ProcessStartInfo]::new()
+    $start.FileName = $File
+    $start.Arguments = ($Arguments | ForEach-Object { Quote-TiitArgument $_ }) -join ' '
+    if ($PortableGitExtractor) { $start.Arguments = '-o' + (Quote-TiitArgument $Arguments[0]) + ' -y' }
+    if ([IO.Path]::GetExtension($File) -in '.bat', '.cmd') {
+        # cmd expansion still processes percent signs inside a quoted command line.
+        if (($File + $start.Arguments).Contains('%')) { throw 'Unsupported batch launcher path.' }
+        $start.FileName = Join-Path $env:SystemRoot 'System32\cmd.exe'
+        $start.Arguments = '/d /v:off /s /c "' + (Quote-TiitArgument $File) + ' ' + $start.Arguments + '"'
+    }
+    $start.WorkingDirectory = $script:Scratch
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    $start.RedirectStandardInput = $true
+    $start.RedirectStandardOutput = $true
+    $start.RedirectStandardError = $true
+    $start.StandardOutputEncoding = $script:Utf8
+    foreach ($key in @($start.EnvironmentVariables.Keys)) {
+        if ($key -match '^(GIT_|HERMES_REPO_URL$)') { $start.EnvironmentVariables.Remove($key) }
+    }
+    $start.EnvironmentVariables['GIT_TERMINAL_PROMPT'] = '0'
+    $start.EnvironmentVariables['GCM_INTERACTIVE'] = 'Never'
+    foreach ($key in $Environment.Keys) { $start.EnvironmentVariables[$key] = $Environment[$key] }
+    $process = [Diagnostics.Process]::Start($start)
+    try {
+        $process.StandardInput.Close()
+        $output = $process.StandardOutput.ReadToEndAsync()
+        $errors = $process.StandardError.ReadToEndAsync()
+        if (!$process.WaitForExit($Seconds * 1000)) {
+            $killerStart = [Diagnostics.ProcessStartInfo]::new(
+                (Join-Path $env:SystemRoot 'System32\taskkill.exe'), "/PID $($process.Id) /T /F")
+            $killerStart.UseShellExecute = $false
+            $killerStart.CreateNoWindow = $true
+            $killer = [Diagnostics.Process]::Start($killerStart)
+            try { [void]$killer.WaitForExit(5000) } finally { $killer.Dispose() }
+            if (!$process.HasExited) { $process.Kill() }
+            return [pscustomobject]@{ Code = 124; Text = '' }
+        }
+        [void][Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]@($output, $errors), 5000)
+        return [pscustomobject]@{ Code = $process.ExitCode; Text = if ($output.IsCompleted) { $output.Result.Trim() } else { '' } }
+    } finally { $process.Dispose() }
+}
+
+function Invoke-TiitGit([string[]]$Arguments, [int]$Seconds = 35) {
+    Invoke-TiitProcess $script:Git $Arguments $Seconds $script:PublicGitEnvironment
+}
+
+function Get-TiitGitText([string[]]$Arguments) {
+    $result = Invoke-TiitGit $Arguments
+    if ($result.Code -eq 0) { return $result.Text }
+}
+
+function Get-TiitApplication([string]$Name) {
+    $command = Get-Command $Name -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($command -and $command.Source -notmatch '(?i)\\WindowsApps\\') { return $command.Source }
+}
+
+function Add-TiitPath([string]$Directory) {
+    $env:Path = (@($Directory) + @($env:Path -split ';' | Where-Object { $_ -and $_ -ne $Directory })) -join ';'
+}
+
+function Assert-TiitPlainEntry([string]$Path, [bool]$Directory) {
+    $entry = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+    if ($entry -and ($entry.PSIsContainer -ne $Directory -or ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint))) {
+        Stop-TiitInstall 'Установка остановлена: служебный путь занят файлом или ссылкой другого приложения.'
+    }
+}
+
+function Get-TiitAsset([string]$Url, [string]$Name, [string]$Sha256 = '') {
+    $destination = Join-Path $script:Scratch $Name
+    $oldProtocols = [Net.ServicePointManager]::SecurityProtocol
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = $oldProtocols -bor [Net.SecurityProtocolType]::Tls12
+        Invoke-WebRequest -UseBasicParsing -Uri $Url -OutFile $destination -TimeoutSec 180
+    } finally { [Net.ServicePointManager]::SecurityProtocol = $oldProtocols }
+    if ($Sha256 -and (Get-FileHash -LiteralPath $destination -Algorithm SHA256).Hash -ne $Sha256) {
+        Stop-TiitInstall 'Контрольная сумма зависимости не совпала. Полученный файл не запущен.'
+    }
+    return $destination
+}
+
+function Get-TiitHermes([string]$HermesHome) {
+    $explicit = Join-Path $HermesHome 'bin\hermes.exe'
+    if (Test-Path -LiteralPath $explicit -PathType Leaf) { return $explicit }
+    return Get-TiitApplication 'hermes'
+}
+
+function Initialize-TiitHermes([string]$HermesHome) {
+    $hermes = Get-TiitHermes $HermesHome
+    if (!$hermes) {
+        if (Test-Path -LiteralPath (Join-Path $HermesHome 'hermes-agent')) {
+            Stop-TiitInstall 'Найдены файлы Hermes без рабочего CLI. Восстановите текущую установку Hermes и повторите запуск.'
+        }
+        Write-TiitInstallStatus 'Загружаю и запускаю официальный установщик Hermes Agent.'
+        $bootstrap = Get-TiitAsset $script:HermesBootstrap 'hermes-bootstrap.ps1'
+        $result = Invoke-TiitProcess $script:PowerShell @(
+            '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $bootstrap,
+            '-NonInteractive', '-Channel', 'stable'
+        ) 1800
+        if ($result.Code -ne 0) {
+            Stop-TiitInstall ('Официальный установщик Hermes завершился с кодом {0}. Повторите запуск после устранения причины.' -f $result.Code) $result.Code
+        }
+        $hermes = Get-TiitHermes $HermesHome
+        if (!$hermes) { Stop-TiitInstall 'Установщик Hermes завершился, но рабочий CLI не найден.' }
+    } else {
+        Write-TiitInstallStatus 'Проверяю установленный Hermes Agent.'
+    }
+    $version = Invoke-TiitProcess $hermes @('--version')
+    $versionMatch = [regex]::Match($version.Text, '(?m)^Hermes Agent v?(?<version>\d+\.\d+\.\d+)(?:\s|$)')
+    $locationMatch = [regex]::Match($version.Text, '(?m)^Install directory:\s*(?<path>.+?)\s*$')
+    if ($version.Code -ne 0 -or !$versionMatch.Success -or !$locationMatch.Success -or
+        [version]$versionMatch.Groups['version'].Value -lt [version]'0.23.4') {
+        Stop-TiitInstall 'Нужен рабочий Hermes Agent CLI версии 0.23.4 или новее. Обновите или восстановите текущую установку Hermes.'
+    }
+    $script:HermesInstallDirectory = $locationMatch.Groups['path'].Value.Trim().Trim('"')
+    foreach ($command in @('install', 'update')) {
+        $help = Invoke-TiitProcess $hermes @('profile', $command, '--help')
+        if ($help.Code -ne 0 -or $help.Text -notmatch '(?m)^usage:\s+hermes profile ' -or $help.Text -notmatch '--yes\b') {
+            Stop-TiitInstall 'Текущий Hermes CLI не поддерживает необходимые команды установки и обновления профиля.'
+        }
+    }
+    if (!(Get-TiitHermesPython $script:HermesInstallDirectory)) {
+        Stop-TiitInstall 'Не удалось запустить управляемый Python Hermes. Восстановите текущую установку Hermes.'
+    }
+    $script:Hermes = $hermes
+    Add-TiitPath (Split-Path -Parent $hermes)
+}
+
+function Get-TiitProfileSource {
+    $profile = Invoke-TiitProcess $script:Hermes @('profile', 'show', 'tiit')
+    if ($profile.Code -ne 0) {
+        if ($profile.Text -match "(?i)Profile\s+'tiit'\s+does not exist") { return }
+        Stop-TiitInstall 'Не удалось безопасно определить состояние существующего профиля tiit.'
+    }
+    $info = Invoke-TiitProcess $script:Hermes @('profile', 'info', 'tiit')
+    $source = [regex]::Match($info.Text, '(?m)^Source:\s*(?<path>.+?)\s*$').Groups['path'].Value.Trim().Trim('"')
+    if ($info.Code -ne 0 -or $source -notmatch '^(?:[a-zA-Z]:[\\/]|\\\\[^\\])' -or
+        !(Test-Path -LiteralPath $source -PathType Container)) {
+        Stop-TiitInstall 'Профиль tiit уже существует и принадлежит другому источнику. Откройте пульт из исходного клона профиля.'
+    }
+    return [IO.Path]::GetFullPath($source).TrimEnd('\', '/')
+}
+
+function Install-TiitDependency([ValidateSet('Git', 'Gcm')][string]$Name, [string]$Destination) {
+    $architecture = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
+    if (!$script:Packages.ContainsKey($architecture)) { Stop-TiitInstall 'Эта сборка поддерживает Windows x64 и ARM64.' }
+    $package = $script:Packages[$architecture][$Name]
+    $extracted = Join-Path $script:Scratch "$Name-extracted"
+    if ($Name -eq 'Git') {
+        Write-TiitInstallStatus 'Загружаю переносимый Git for Windows.'
+        $asset = Get-TiitAsset ('https://github.com/git-for-windows/git/releases/download/v2.56.1.windows.1/' + $package[0]) $package[0] $package[1]
+        $result = Invoke-TiitProcess $asset @($extracted) 240 -PortableGitExtractor
+        if ($result.Code -ne 0 -or !(Test-Path -LiteralPath (Join-Path $extracted 'cmd\git.exe') -PathType Leaf)) {
+            Stop-TiitInstall 'Не удалось распаковать Git for Windows.'
+        }
+    } else {
+        Write-TiitInstallStatus 'Загружаю Git Credential Manager для синхронизации опыта.'
+        $asset = Get-TiitAsset ('https://github.com/git-ecosystem/git-credential-manager/releases/download/v3.0.1/' + $package[0]) $package[0] $package[1]
+        Expand-Archive -LiteralPath $asset -DestinationPath $extracted
+        if (!(Test-Path -LiteralPath (Join-Path $extracted 'git-credential-manager.exe') -PathType Leaf)) {
+            Stop-TiitInstall 'В проверенном архиве не найден Git Credential Manager.'
+        }
+    }
+    if (Test-Path -LiteralPath $Destination) { Stop-TiitInstall 'Служебная папка зависимости уже существует. Проверьте предыдущую установку.' }
+    [IO.Directory]::Move($extracted, $Destination)
+}
+
+function Initialize-TiitGit([string]$Root) {
+    $gitPath = Join-Path $Root 'git'
+    $gcmPath = Join-Path $Root 'gcm'
+    Assert-TiitPlainEntry $gitPath $true
+    Assert-TiitPlainEntry $gcmPath $true
+    if (Test-Path -LiteralPath (Join-Path $gcmPath 'git-credential-manager.exe') -PathType Leaf) { Add-TiitPath $gcmPath }
+    $managedGit = Get-TiitHermesGitPath $script:HermesInstallDirectory
+    $candidates = @((Get-TiitApplication 'git'), $managedGit, (Join-Path $gitPath 'cmd\git.exe')) |
+        Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) } | Select-Object -Unique
+    foreach ($candidate in $candidates) {
+        if ((Invoke-TiitProcess $candidate @('--version')).Code -eq 0) {
+            $script:Git = $candidate
+            break
+        }
+    }
+    if (!$script:Git) {
+        Install-TiitDependency 'Git' $gitPath
+        $script:Git = Join-Path $gitPath 'cmd\git.exe'
+    }
+    if ((Invoke-TiitProcess $script:Git @('--version')).Code -ne 0) { Stop-TiitInstall 'Не удалось запустить Git.' }
+    $script:UsesManagedHermesGit = $script:Git -eq $managedGit
+    Add-TiitPath (Split-Path -Parent $script:Git)
+}
+
+function Initialize-TiitGcm([string]$Root) {
+    if ((Invoke-TiitGit @('credential-manager', '--version')).Code -eq 0) { return }
+    $destination = Join-Path $Root 'gcm'
+    Install-TiitDependency 'Gcm' $destination
+    Add-TiitPath $destination
+    if ((Invoke-TiitGit @('credential-manager', '--version')).Code -ne 0) {
+        Stop-TiitInstall 'Git Credential Manager был загружен, но выбранный Git не смог его запустить.'
+    }
+}
+
+function Assert-TiitCheckout([string]$Directory) {
+    Assert-TiitPlainEntry $Directory $true
+    $root = Get-TiitGitText @('-C', $Directory, 'rev-parse', '--show-toplevel')
+    $origin = Get-TiitGitText @('-C', $Directory, 'config', '--local', '--get-all', 'remote.origin.url')
+    $effective = Invoke-TiitProcess $script:Git @('-C', $Directory, 'remote', 'get-url', '--all', 'origin')
+    if (!$root -or [IO.Path]::GetFullPath($root).TrimEnd('\', '/') -ne $Directory.TrimEnd('\', '/') -or
+        $origin -cne $script:TiitOrigin -or $effective.Code -ne 0 -or $effective.Text -cne $script:TiitOrigin) {
+        Stop-TiitInstall 'Папка приложения или источник профиля принадлежат другому репозиторию. Укажите штатный клон Hermes TIIT с официальным origin.'
+    }
+    $branch = Get-TiitGitText @('-C', $Directory, 'branch', '--show-current')
+    if ($branch -cne 'main') { Stop-TiitInstall 'Переключите существующий клон Hermes TIIT на ветку main и повторите установку.' }
+    $changes = Get-TiitGitText @('-C', $Directory, 'status', '--porcelain=v1', '--untracked-files=all')
+    if ($null -eq $changes -or $changes) {
+        Stop-TiitInstall 'В существующем клоне Hermes TIIT есть локальные изменения. Сохраните их и повторите установку.'
+    }
+    foreach ($name in @('update.ps1', 'setup.ps1', 'distribution.yaml', 'Hermes-TIIT.vbs')) {
+        $path = Join-Path $Directory $name
+        Assert-TiitPlainEntry $path $false
+        if (!(Test-Path -LiteralPath $path -PathType Leaf)) { Stop-TiitInstall 'В клоне отсутствуют обязательные файлы Hermes TIIT.' }
+    }
+}
+
+function Test-TiitPublishedSupport([string]$Directory) {
+    foreach ($file in 'runtime.ps1', 'packaging/Launch.ps1') {
+        $path = Join-Path $Directory $file
+        Assert-TiitPlainEntry $path $false
+        if (!(Test-Path -LiteralPath $path -PathType Leaf) -or
+            (Get-TiitGitText @('-C', $Directory, 'ls-files', '--error-unmatch', '--', $file)) -cne $file) { return $false }
+    }
+    return $true
+}
+
+function Save-TiitFile([string]$Path, [byte[]]$Content) {
+    Assert-TiitPlainEntry $Path $false
+    $temp = $Path + '.' + [guid]::NewGuid().ToString('N') + '.tmp'
+    try {
+        [IO.File]::WriteAllBytes($temp, $Content)
+        if ([IO.File]::Exists($Path)) { [IO.File]::Replace($temp, $Path, [NullString]::Value) }
+        else { [IO.File]::Move($temp, $Path) }
+    } finally { [IO.File]::Delete($temp) }
+}
+
+function Get-TiitProgramsDirectory { [Environment]::GetFolderPath([Environment+SpecialFolder]::Programs) }
+
+function Get-TiitWindowsLocalDataDirectory { [Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData) }
+
+function Get-TiitUninstallKey { 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Hermes-TIIT' }
+
+function Register-TiitLaunch([string]$Root, [string]$Checkout) {
+    $programs = Get-TiitProgramsDirectory
+    if (!$programs) { Stop-TiitInstall 'Не удалось найти папку меню «Пуск» текущего пользователя.' }
+    $launch = Quote-TiitArgument (Join-Path $Root 'Launch.ps1')
+    $links = @{
+        'Hermes TIIT.lnk' = @{
+            Arguments = "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File $launch"
+            Description = 'Пульт профиля Hermes TIIT'
+        }
+        'Вход в GitHub — Hermes TIIT.lnk' = @{
+            Arguments = "-NoProfile -NoExit -ExecutionPolicy Bypass -File $launch -GitHubLogin"
+            Description = 'Вход в GitHub для синхронизации личного опыта'
+        }
+    }
+    $shell = New-Object -ComObject WScript.Shell
+    $shortcuts = foreach ($item in $links.GetEnumerator()) {
+        $shortcutPath = Join-Path $programs $item.Key
+        Assert-TiitPlainEntry $shortcutPath $false
+        $shortcut = $shell.CreateShortcut($shortcutPath)
+        if ((Test-Path -LiteralPath $shortcutPath) -and
+            ($shortcut.TargetPath -ne $script:PowerShell -or $shortcut.Arguments -ne $item.Value.Arguments)) {
+            Stop-TiitInstall 'В меню «Пуск» уже есть другой ярлык Hermes TIIT. Переименуйте его и повторите установку.'
+        }
+        $shortcut.TargetPath = $script:PowerShell
+        $shortcut.Arguments = $item.Value.Arguments
+        $shortcut.WorkingDirectory = $Root
+        $shortcut.Description = $item.Value.Description
+        $shortcut
+    }
+    $key = Get-TiitUninstallKey
+    if ((Test-Path -LiteralPath $key) -and (Get-ItemPropertyValue -LiteralPath $key -Name 'InstallLocation' -ErrorAction SilentlyContinue) -ne $Root) {
+        Stop-TiitInstall 'В Windows уже зарегистрирована другая установка Hermes TIIT.'
+    }
+
+    foreach ($name in @('Launch.ps1', 'Uninstall.ps1')) {
+        Save-TiitFile (Join-Path $Root $name) ([IO.File]::ReadAllBytes((Join-Path $script:PayloadDirectory $name)))
+    }
+    $gcmPath = Join-Path $Root 'gcm'
+    $state = @{
+        checkout = $Checkout
+        hermesHome = $env:HERMES_HOME
+        hermesBin = Split-Path -Parent $script:Hermes
+        gitDirectory = $(if (!$script:UsesManagedHermesGit) { Split-Path -Parent $script:Git })
+        managedHermesInstallDirectory = $(if ($script:UsesManagedHermesGit) { $script:HermesInstallDirectory })
+        gcmDirectory = $(if (Test-Path -LiteralPath (Join-Path $gcmPath 'git-credential-manager.exe') -PathType Leaf) { $gcmPath })
+    }
+    Save-TiitFile (Join-Path $Root 'launch.json') ($script:Utf8.GetBytes(($state | ConvertTo-Json -Compress)))
+
+    foreach ($shortcut in $shortcuts) { $shortcut.Save() }
+
+    if (!(Test-Path -LiteralPath $key)) {
+        [void](New-Item -Path $key)
+        [void](New-ItemProperty -LiteralPath $key -Name 'InstallLocation' -Value $Root -PropertyType String)
+    }
+    $properties = @{
+        DisplayName = 'Hermes TIIT'
+        Publisher = 'Hermes TIIT'
+        InstallLocation = $Root
+        UninstallString = (Quote-TiitArgument $script:PowerShell) + ' -NoProfile -ExecutionPolicy Bypass -File ' + (Quote-TiitArgument (Join-Path $Root 'Uninstall.ps1'))
+        NoModify = 1
+        NoRepair = 1
+    }
+    foreach ($property in $properties.GetEnumerator()) {
+        $type = if ($property.Value -is [int]) { 'DWord' } else { 'String' }
+        [void](New-ItemProperty -LiteralPath $key -Name $property.Key -Value $property.Value -PropertyType $type -Force)
+    }
+}
+
+function Invoke-TiitInstaller {
+    $ErrorActionPreference = 'Stop'
+    $ProgressPreference = 'SilentlyContinue'
+    if ([Console]::IsOutputRedirected) { [Console]::OutputEncoding = $script:Utf8 }
+    $originalPath = $env:Path
+    $originalLocalData = $env:LOCALAPPDATA
+    $lock = $null
+    $script:Git = $null
+    $script:Scratch = $null
+    $root = $null
+    $fallback = 'Установка не завершена. Проверьте локальные файлы и повторите запуск.'
+    $unsupported = 'Опубликованная ветка main ещё не содержит поддержку установщика. Повторите после публикации совместимого выпуска.'
+    try {
+        $script:PowerShell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+        $script:PublicGitEnvironment = @{
+            GIT_CONFIG_COUNT = '3'
+            GIT_CONFIG_KEY_0 = 'credential.helper'; GIT_CONFIG_VALUE_0 = ''
+            GIT_CONFIG_KEY_1 = 'core.hooksPath'; GIT_CONFIG_VALUE_1 = 'NUL'
+            GIT_CONFIG_KEY_2 = 'protocol.allow'; GIT_CONFIG_VALUE_2 = 'never'
+            GIT_ALLOW_PROTOCOL = 'https'
+            GIT_CONFIG_NOSYSTEM = '1'
+            GIT_CONFIG_GLOBAL = 'NUL'
+        }
+        # Explorer may still have the PATH it inherited before a dependency was installed.
+        foreach ($scope in 'User', 'Machine') {
+            $value = [Environment]::GetEnvironmentVariable('Path', $scope)
+            if ($value) { $env:Path += ';' + [Environment]::ExpandEnvironmentVariables($value) }
+        }
+        if (!$env:LOCALAPPDATA) { $env:LOCALAPPDATA = Get-TiitWindowsLocalDataDirectory }
+        $root = Join-Path $env:LOCALAPPDATA 'Programs\Hermes-TIIT'
+        Assert-TiitPlainEntry (Split-Path -Parent $root) $true
+        Assert-TiitPlainEntry $root $true
+        [void][IO.Directory]::CreateDirectory($root)
+        $lockPath = Join-Path $root 'install.lock'
+        $owner = Join-Path $root 'install-owner'
+        Assert-TiitPlainEntry $owner $false
+        Assert-TiitPlainEntry $lockPath $false
+        if (!(Test-Path -LiteralPath $owner) -and @(Get-ChildItem -LiteralPath $root -Force | Where-Object Name -ne 'install.lock').Count) {
+            Stop-TiitInstall 'Папка установки Hermes TIIT уже содержит файлы другой установки. Освободите её перед повторным запуском.'
+        }
+        try { $lock = [IO.File]::Open($lockPath, 'OpenOrCreate', 'ReadWrite', 'None') }
+        catch [IO.IOException] { Stop-TiitInstall 'Установка Hermes TIIT уже выполняется. Повторите позже.' }
+        if (!(Test-Path -LiteralPath $owner)) { Save-TiitFile $owner ($script:Utf8.GetBytes($script:TiitOrigin)) }
+        if ([IO.File]::ReadAllText($owner) -cne $script:TiitOrigin) { Stop-TiitInstall 'Служебная папка принадлежит другой установке.' }
+
+        $script:Scratch = Join-Path $root ('install-' + [guid]::NewGuid().ToString('N'))
+        [void][IO.Directory]::CreateDirectory($script:Scratch)
+        $hermesHome = if ($env:HERMES_HOME) { $env:HERMES_HOME } else { Join-Path $env:LOCALAPPDATA 'hermes' }
+        $fallback = 'Не удалось подготовить Hermes Agent. Проверьте доступ к официальному сайту Hermes и повторите запуск.'
+        Initialize-TiitHermes $hermesHome
+        $source = Get-TiitProfileSource
+        $checkout = Join-Path $root 'app'
+        if ($source) { $checkout = $source }
+
+        $fallback = 'Не удалось подготовить Git. Проверьте доступ к GitHub и повторите запуск.'
+        Initialize-TiitGit $root
+        Assert-TiitPlainEntry $checkout $true
+        if (Test-Path -LiteralPath $checkout) {
+            Assert-TiitCheckout $checkout
+            if (!(Test-TiitPublishedSupport $checkout)) {
+                # The existing updater can advance a legacy clone and then run the new setup.
+                # Confirm the published branch contains the new runtime before invoking legacy setup.
+                try {
+                    [void](Get-TiitAsset 'https://raw.githubusercontent.com/TIgranprogram/hermes-tiit-config/main/runtime.ps1' 'published-runtime.ps1')
+                } catch { Stop-TiitInstall $unsupported }
+            }
+        } elseif ($source) { Stop-TiitInstall 'Исходный клон профиля tiit недоступен. Восстановите его перед установкой.' }
+
+        $fallback = 'Не удалось подготовить Git Credential Manager. Проверьте доступ к GitHub и повторите запуск.'
+        Initialize-TiitGcm $root
+        if (!(Test-Path -LiteralPath $checkout)) {
+            Write-TiitInstallStatus 'Клонирую опубликованную ветку main из GitHub.'
+            $candidate = Join-Path $script:Scratch 'app'
+            $clone = Invoke-TiitGit @('clone', '--single-branch', '--branch', 'main', '--no-tags', '--', $script:TiitOrigin, $candidate) 180
+            if ($clone.Code -ne 0) { Stop-TiitInstall 'Не удалось получить публичный репозиторий Hermes TIIT с GitHub.' $clone.Code }
+            Assert-TiitCheckout $candidate
+            if (!(Test-TiitPublishedSupport $candidate)) { Stop-TiitInstall $unsupported }
+            [IO.Directory]::Move($candidate, $checkout)
+        }
+        Write-TiitInstallStatus 'Проверяю обновление и подготавливаю профиль tiit.'
+        $fallback = 'Не удалось подготовить профиль tiit. Повторите запуск после проверки Hermes и состояния клона.'
+        $updated = Invoke-TiitProcess $script:PowerShell @(
+            '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $checkout 'update.ps1')
+        ) 180 $script:PublicGitEnvironment
+        if ($updated.Code -ne 0) {
+            # Report an allowlisted reason from the updater, without printing its raw outputs.
+            $updateMessage = switch -Regex ($updated.Text) {
+                'локальная ветка разошлась' { 'Локальная ветка разошлась с origin/main. Разберите изменения в клоне и повторите установку.'; break }
+                'Обновление уже выполняется' { 'Пульт уже обновляет Hermes TIIT. Повторите установку позже.'; break }
+                'игнорируемые файлы' { 'Git не смог применить обновление. Проверьте локальные и игнорируемые файлы клона.'; break }
+                default { $fallback }
+            }
+            Stop-TiitInstall $updateMessage $updated.Code
+        }
+        $updateResult = ConvertFrom-Json -InputObject $updated.Text
+        if (!(Test-TiitPublishedSupport $checkout)) { Stop-TiitInstall $unsupported }
+        if ($updateResult.ok -ne $true) { Stop-TiitInstall $fallback }
+
+        Write-TiitInstallStatus 'Добавляю Hermes TIIT в меню «Пуск» и список приложений Windows.'
+        $fallback = 'Профиль подготовлен, но Windows не удалось зарегистрировать ярлык или запись удаления. Повторите установку.'
+        Register-TiitLaunch $root $checkout
+        Write-TiitInstallStatus 'Готово. Откройте Hermes TIIT из меню «Пуск». Для модели и приватной синхронизации нужен вход в соответствующие аккаунты.'
+        return 0
+    } catch {
+        $failureCode = $_.Exception.Data['TiitInstallExitCode']
+        if ($failureCode) {
+            Write-TiitInstallStatus $_.Exception.Message
+            return [int]$failureCode
+        }
+        Write-TiitInstallStatus $fallback
+        return 1
+    } finally {
+        if ($root -and $script:Scratch -and [IO.Directory]::Exists($script:Scratch)) {
+            $parent = Get-Item -LiteralPath $root -Force -ErrorAction SilentlyContinue
+            $scratch = Get-Item -LiteralPath $script:Scratch -Force -ErrorAction SilentlyContinue
+            if ($parent -and $scratch -and $scratch.Name -match '^install-[0-9a-f]{32}$' -and
+                !(($parent.Attributes -bor $scratch.Attributes) -band [IO.FileAttributes]::ReparsePoint) -and
+                (Split-Path -Parent $scratch.FullName) -eq $parent.FullName) {
+                Remove-Item -LiteralPath $scratch.FullName -Recurse -Force -ErrorAction SilentlyContinue
+            }
+        }
+        if ($lock) { $lock.Dispose() }
+        $env:Path = $originalPath
+        $env:LOCALAPPDATA = $originalLocalData
+    }
+}
+
+. (Join-Path $PSScriptRoot 'runtime.ps1')
+$script:PayloadDirectory = if (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'Launch.ps1') -PathType Leaf) { $PSScriptRoot }
+    else { Join-Path $PSScriptRoot 'packaging' }
+. (Join-Path $script:PayloadDirectory 'Launch.ps1')
+if ($MyInvocation.InvocationName -ne '.') { exit (Invoke-TiitInstaller) }

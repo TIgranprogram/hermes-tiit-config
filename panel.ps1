@@ -24,7 +24,6 @@ public static class TiitPanelWindow
 '@
 [System.Windows.Forms.Application]::EnableVisualStyles()
 
-$hermesAvailable = $null -ne (Get-Command hermes -ErrorAction SilentlyContinue)
 $localAppData = $env:LOCALAPPDATA
 if ([string]::IsNullOrWhiteSpace($localAppData)) {
     $localAppData = [Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)
@@ -37,7 +36,12 @@ $settingsFile = Join-Path $localAppData 'Hermes-TIIT-Panel\projects.json'
 $modelChoiceFile = Join-Path (Split-Path -Parent $settingsFile) 'model-choice.json'
 $panelScriptPath = [IO.Path]::GetFullPath($PSCommandPath)
 $panelDirectory = Split-Path -Parent $panelScriptPath
+. (Join-Path $panelDirectory 'runtime.ps1')
+Initialize-TiitProcessEnvironment
+$panelEnvironment = @{ HermesAvailable = $null -ne (Get-Command hermes -CommandType Application -ErrorAction SilentlyContinue) }
 $setupScriptPath = Join-Path $panelDirectory 'setup.ps1'
+$prepareScriptPath = Join-Path $panelDirectory 'prepare.ps1'
+$accountsScriptPath = Join-Path $panelDirectory 'accounts.ps1'
 $updateScriptPath = Join-Path $panelDirectory 'update.ps1'
 $experienceScriptPath = Join-Path $panelDirectory 'experience.ps1'
 $statusScriptPath = Join-Path $panelDirectory 'status.ps1'
@@ -284,6 +288,7 @@ function Remember-Project([string]$Path) {
 }
 
 $pendingChange = @{ Running = $false; Process = $null; Watch = $null }
+$prepareState = @{ Process = $null; Output = $null; Errors = $null; Watch = $null }
 $updateState = @{
     Running = $false
     Process = $null
@@ -316,25 +321,36 @@ $accountState = @{
     SelectionChecked = $false
     Flow = $null
     Refresh = $null
+    Reading = $false
+}
+$accountList = @{ Process = $null; Stdout = $null; Stderr = $null; Request = ''; Action = ''; Retry = $false; Result = $null }
+
+function ConvertTo-PanelCommandLine([string[]]$Arguments) {
+    return ($Arguments | ForEach-Object { Quote-TiitRuntimeArgument $_ }) -join ' '
 }
 
-function Start-PanelChange([string[]]$Arguments, [string]$WorkingDirectory) {
+function Start-PanelChange([string[]]$Arguments, [string]$WorkingDirectory, [string]$SuccessMessage = 'Настройка сохранена.') {
+    if ($prepareState.Process) { throw 'Дождитесь завершения подготовки Hermes TIIT.' }
     if ($pendingChange.Running) { throw 'Дождитесь сохранения предыдущей настройки.' }
     $startInfo = New-Object System.Diagnostics.ProcessStartInfo
     $startInfo.FileName = Get-PanelPowerShellPath
-    $startInfo.Arguments = $Arguments -join ' '
+    $startInfo.Arguments = ConvertTo-PanelCommandLine $Arguments
     $startInfo.WorkingDirectory = $WorkingDirectory
     $startInfo.UseShellExecute = $false
     $startInfo.CreateNoWindow = $true
+    $startInfo.RedirectStandardInput = $true
     $startInfo.RedirectStandardOutput = $true
     $startInfo.RedirectStandardError = $true
     $startInfo.StandardOutputEncoding = $utf8
     $startInfo.StandardErrorEncoding = $utf8
     $process = [System.Diagnostics.Process]::Start($startInfo)
+    $process.StandardInput.Close()
     $output = $process.StandardOutput.ReadToEndAsync()
     $errors = $process.StandardError.ReadToEndAsync()
     $pendingChange.Running = $true
     $pendingChange.Process = $process
+    foreach ($button in $toolActionButtons) { $button.Enabled = $false }
+    Update-AccountControls
     $panelMessage.Text = 'Сохраняю настройку…'
     $panelHints.SetToolTip($panelMessage, '')
     $watch = New-Object System.Windows.Forms.Timer
@@ -345,7 +361,7 @@ function Start-PanelChange([string[]]$Arguments, [string]$WorkingDirectory) {
         $watch.Stop()
         try {
             if ($process.ExitCode -eq 0) {
-                $panelMessage.Text = 'Настройка сохранена.'
+                $panelMessage.Text = $SuccessMessage
                 if ($accountState.Refresh) { & $accountState.Refresh }
             } else {
                 $detail = $errors.Result.Trim()
@@ -358,6 +374,8 @@ function Start-PanelChange([string[]]$Arguments, [string]$WorkingDirectory) {
             $pendingChange.Running = $false
             $pendingChange.Process = $null
             $pendingChange.Watch = $null
+            foreach ($button in $toolActionButtons) { $button.Enabled = $true }
+            Update-AccountControls
             $watch.Dispose()
             $process.Dispose()
         }
@@ -376,14 +394,19 @@ function Get-PanelPowerShellPath {
 
 function Start-PanelAction([string]$Action, [string[]]$Options = @()) {
     try {
+        if ($prepareState.Process) { throw 'Дождитесь завершения подготовки Hermes TIIT.' }
         if ($updateState.Running) { throw 'Дождитесь завершения обновления пульта и профиля Hermes.' }
+        if (!$panelEnvironment.HermesAvailable) { throw 'Сначала нажмите «Подготовить Hermes TIIT».' }
+        if ($accountList.Process -and $accountList.Action -eq 'Prefer') { throw 'Дождитесь сохранения основного аккаунта.' }
+        if ($Action -in 'Tools', 'Connect', 'Model', 'Chat' -and $pendingChange.Running) { throw 'Дождитесь сохранения предыдущей настройки.' }
+        if ($Action -eq 'Chat' -and $accountState.Flow) { throw 'Сначала завершите настройку аккаунта.' }
         $workingDirectory = $panelDirectory
-        $launchArguments = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File')
-        # Windows PowerShell joins ArgumentList; quote the script path before passing the array.
-        $launchArguments += ('"{0}"' -f $setupScriptPath)
+        $launchArguments = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $setupScriptPath)
         $launchArguments += @('-Action', $Action) + $Options
-        if ($Action -in 'SaveModel', 'EnableTool', 'DisableTool') {
-            Start-PanelChange $launchArguments $workingDirectory
+        if ($Action -in 'SaveModel', 'EnableTool', 'DisableTool', 'EnableAllTools') {
+            $successMessage = if ($Action -eq 'EnableAllTools') { 'Все группы инструментов включены для новых чатов CLI.' }
+                else { 'Настройка сохранена.' }
+            Start-PanelChange (@('-NonInteractive') + $launchArguments) $workingDirectory $successMessage
             return
         }
         $launchArguments += '-Pause'
@@ -397,7 +420,12 @@ function Start-PanelAction([string]$Action, [string[]]$Options = @()) {
             $workingDirectory = $project.FullName
 
             $id = $modelId.Text.Trim()
-            if ($id) {
+            if ($providerPicker.SelectedItem.NativeOnly) {
+                if ($accountState.Selection.Provider -cne $providerPicker.SelectedItem.Value -or
+                    !$accountState.Selection.Model -or $id -cne $accountState.Selection.Model) {
+                    throw 'Изменяйте эту модель через «Настроить модель…».'
+                }
+            } elseif ($id) {
                 if ($id -notmatch $modelIdPattern) { throw 'Проверьте идентификатор модели.' }
                 $providerId = $providerPicker.SelectedItem.Value
                 if ($accountState.Auth[$providerId] -eq 'SignedOut') {
@@ -425,13 +453,14 @@ function Start-PanelAction([string]$Action, [string[]]$Options = @()) {
         }
 
         $executable = Get-PanelPowerShellPath
+        $commandLine = ConvertTo-PanelCommandLine $launchArguments
         if ($Action -in 'Connect', 'Model') {
             if ($accountState.Flow) { return }
-            $accountState.Flow = Start-Process -FilePath $executable -ArgumentList $launchArguments -WorkingDirectory $workingDirectory -PassThru
+            $accountState.Flow = Start-Process -FilePath $executable -ArgumentList $commandLine -WorkingDirectory $workingDirectory -PassThru
             Update-AccountControls
             $accountWatch.Start()
         } else {
-            Start-Process -FilePath $executable -ArgumentList $launchArguments -WorkingDirectory $workingDirectory
+            Start-Process -FilePath $executable -ArgumentList $commandLine -WorkingDirectory $workingDirectory
         }
     } catch {
         [void][System.Windows.Forms.MessageBox]::Show($form, $_.Exception.Message, 'Hermes TIIT')
@@ -439,6 +468,8 @@ function Start-PanelAction([string]$Action, [string[]]$Options = @()) {
 }
 
 function Start-PanelUpdate([switch]$Startup) {
+    if ($prepareState.Process) { return }
+    if ($accountList.Process -and $accountList.Action -eq 'Prefer') { return }
     if ($updateState.Running -or (!$Startup -and !$updateState.InitialCompleted)) { return }
     if ($experienceState.Running) {
         $panelMessage.Text = 'Дождитесь синхронизации опыта перед обновлением.'
@@ -478,6 +509,7 @@ function Start-PanelUpdate([switch]$Startup) {
         $updateButton.Text = 'Обновление…'
         $panelMessage.Text = 'Проверяю обновления…'
         $panelHints.SetToolTip($panelMessage, 'Пульт и профиль Hermes временно недоступны для изменений.')
+        Update-AccountControls
         $updateState.Watch.Start()
     } catch {
         $updateState.Running = $false
@@ -500,7 +532,7 @@ function Invoke-PendingAutoRestart {
 }
 
 function Restart-PanelAfterUpdate {
-    if ($updateState.Running -or !$updateState.RestartRequired) { return }
+    if ($prepareState.Process -or $updateState.Running -or !$updateState.RestartRequired) { return }
     try {
         $executable = Get-PanelPowerShellPath
         $script = $panelScriptPath
@@ -522,6 +554,8 @@ function Update-ExperienceArchiveControl {
 }
 
 function Start-ExperienceSync([switch]$Automatic) {
+    if ($prepareState.Process) { return }
+    if ($accountList.Process -and $accountList.Action -eq 'Prefer') { return }
     if ($updateState.Running) {
         $experienceState.Queued = $true
         $experienceMessage.Text = 'Опыт будет синхронизирован после обновления.'
@@ -576,17 +610,149 @@ function Open-ExperienceArchive {
     }
 }
 
+function Show-PanelAccountChoices {
+    $provider = [string]$providerPicker.SelectedItem.Value
+    $snapshot = $accountList.Result
+    $selected = 0
+    $accountPicker.BeginUpdate()
+    try {
+        $accountPicker.Items.Clear()
+        [void]$accountPicker.Items.Add([pscustomobject]@{ Label = 'Автоматически (пул Hermes)'; Id = ''; Scope = ''; CanPrefer = $false; Preferred = $false })
+        if ($snapshot.provider -ceq $provider) {
+            foreach ($row in @($snapshot.accounts | Where-Object { $_ })) {
+                $label = switch ($row.state) {
+                    'saved' { $row.label }
+                    'cooling' { "$($row.label) — временно недоступен" }
+                    'needs_login' { "$($row.label) — нужен вход" }
+                    default { "$($row.label) — недоступен" }
+                }
+                if ($row.scope -ceq 'root') { $label += ' · основной профиль' }
+                if ($row.preferred) { $label = "Основной · $label" }
+                $index = $accountPicker.Items.Add([pscustomobject]@{
+                    Label = $label; Id = $row.id; Scope = $row.scope
+                    CanPrefer = $snapshot.canPrefer -and $row.canPrefer -and $row.state -ceq 'saved' -and $row.scope -ceq 'profile'
+                    Preferred = [bool]$row.preferred
+                })
+                if ($row.preferred) { $selected = $index }
+            }
+        }
+        $accountPicker.SelectedIndex = $selected
+    } finally { $accountPicker.EndUpdate() }
+    Update-AccountControls
+}
+
+function Request-PanelAccounts([ValidateSet('List', 'Prefer')][string]$Action = 'List', [string[]]$AccountOptions = @()) {
+    $provider = [string]$providerPicker.SelectedItem.Value
+    if ($provider -cnotin 'nous', 'openai-codex' -or !$panelEnvironment.HermesAvailable -or
+        !(Test-Path -LiteralPath $accountsScriptPath -PathType Leaf)) {
+        $accountList.Result = $null
+        Show-PanelAccountChoices
+        return
+    }
+    if ($accountList.Process) {
+        if ($Action -eq 'List') { $accountList.Retry = $true }
+        if ($accountList.Request -cne $provider) { Show-PanelAccountChoices }
+        return
+    }
+    if ($accountState.Flow -or $pendingChange.Running -or $prepareState.Process -or $updateState.Running) {
+        Show-PanelAccountChoices
+        return
+    }
+    $accountList.Request = $provider
+    $accountList.Action = $Action
+    $accountList.Retry = $false
+    try {
+        $startInfo = New-Object Diagnostics.ProcessStartInfo
+        $startInfo.FileName = Get-PanelPowerShellPath
+        $arguments = @(
+            '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File',
+            $accountsScriptPath, '-Action', $Action, '-Provider', $provider
+        ) + $AccountOptions
+        $startInfo.Arguments = ConvertTo-PanelCommandLine $arguments
+        $startInfo.WorkingDirectory = $panelDirectory
+        $startInfo.UseShellExecute = $false
+        $startInfo.CreateNoWindow = $true
+        $startInfo.RedirectStandardInput = $true
+        $startInfo.RedirectStandardOutput = $true
+        $startInfo.RedirectStandardError = $true
+        $startInfo.StandardOutputEncoding = $utf8
+        $accountList.Process = [Diagnostics.Process]::Start($startInfo)
+        $accountList.Process.StandardInput.Close()
+        $accountList.Stdout = $accountList.Process.StandardOutput.ReadToEndAsync()
+        $accountList.Stderr = $accountList.Process.StandardError.ReadToEndAsync()
+        $accountListWatch.Start()
+    } catch {
+        if ($accountList.Process) { $accountList.Process.Dispose() }
+        $accountList.Process = $null
+        $accountList.Result = $null
+    }
+    Show-PanelAccountChoices
+}
+
+function Get-PanelAccountLabel {
+    $dialog = New-Object System.Windows.Forms.Form
+    $dialog.Text = 'Добавить аккаунт ChatGPT / Codex'
+    $dialog.StartPosition = 'CenterParent'
+    $dialog.FormBorderStyle = 'FixedDialog'
+    $dialog.ClientSize = [Drawing.Size]::new(470, 172)
+    $dialog.Font = $form.Font
+    $dialog.MinimizeBox = $false
+    $dialog.MaximizeBox = $false
+    $dialog.ShowInTaskbar = $false
+    $layout = New-PanelGrid @(-100) @(-100, 30, 10, 36)
+    $layout.Padding = [Windows.Forms.Padding]::new(12)
+    $description = New-PanelLabel 'Введите название, по которому узнаете аккаунт. В браузере выберите нужный аккаунт. Повторный вход в тот же аккаунт может обновить его авторизацию.'
+    $layout.Controls.Add($description, 0, 0)
+    $label = New-Object System.Windows.Forms.TextBox
+    $label.AccessibleName = 'Название аккаунта'
+    $label.Dock = 'Fill'
+    $label.MaxLength = 48
+    $layout.Controls.Add($label, 0, 1)
+    $actions = New-PanelGrid @(-100, 112, 10, 100) @(-100)
+    $continue = New-PanelButton 'Продолжить' {} -Primary
+    $continue.DialogResult = 'OK'
+    $continue.Enabled = $false
+    $label.Add_TextChanged({
+        $continue.Enabled = $label.Text.Trim() -match '^[\p{L}\p{Nd}][\p{L}\p{Nd} ._()@-]{0,47}$'
+    }.GetNewClosure())
+    $cancel = New-PanelButton 'Отмена' {}
+    $cancel.DialogResult = 'Cancel'
+    $actions.Controls.Add($continue, 1, 0)
+    $actions.Controls.Add($cancel, 3, 0)
+    $layout.Controls.Add($actions, 0, 3)
+    $dialog.Controls.Add($layout)
+    $dialog.AcceptButton = $continue
+    $dialog.CancelButton = $cancel
+    $dialog.ActiveControl = $label
+    try {
+        if ($dialog.ShowDialog($form) -eq [Windows.Forms.DialogResult]::OK) { return $label.Text.Trim() }
+    } finally { $dialog.Dispose() }
+}
+
 function Update-AccountControls {
     $providerId = $providerPicker.SelectedItem.Value
     if (!$providerId) { return }
     $auth = $accountState.Auth[$providerId]
     $saved = $auth -eq 'Saved'
     $activeModel = $accountState.Selection
-    $connect.Text = if ($saved) { 'Добавить вход…' } else { 'Войти в браузере' }
-    $connect.Enabled = !$accountState.Flow -and $auth -in 'Saved', 'SignedOut', 'Guest'
-    $modelWizard.Enabled = !$accountState.Flow
+    $changingAccount = $accountList.Process -and $accountList.Action -eq 'Prefer'
+    $canChange = $panelEnvironment.HermesAvailable -and !$accountState.Flow -and !$prepareState.Process -and
+        !$pendingChange.Running -and !$updateState.Running -and !$changingAccount
+    $snapshot = $accountList.Result
+    $matchingList = $snapshot.provider -ceq $providerId -and !$accountList.Process
+    $connect.Text = if ($providerId -ceq 'openai-codex' -and $auth -ne 'SignedOut' -and
+        ($saved -or ($matchingList -and @($snapshot.accounts | Where-Object { $_ }).Count))) {
+        'Добавить аккаунт…'
+    } else { 'Войти в браузере' }
+    $connect.Enabled = $canChange -and ($providerId -ceq 'nous' -and $auth -in 'Saved', 'SignedOut', 'Guest' -or
+        $providerId -ceq 'openai-codex' -and $matchingList -and $snapshot.canAdd)
+    $providerPicker.Enabled = $canChange
+    $accountPicker.Enabled = $canChange -and !$accountList.Process -and $accountPicker.Items.Count -gt 1
+    $chatButton.Enabled = $canChange
+    $modelWizard.Enabled = $canChange
     $canInitialize = $saved -and $activeModel.CanInitialize
-    $saveModel.Enabled = !$accountState.Flow -and $accountState.SelectionChecked -and
+    $modelId.Enabled = $canChange -and !$providerPicker.SelectedItem.NativeOnly
+    $saveModel.Enabled = $canChange -and !$providerPicker.SelectedItem.NativeOnly -and $accountState.SelectionChecked -and
         ($activeModel.Provider -eq $providerId -or $canInitialize) -and $modelId.Text.Trim() -match $modelIdPattern
 
     $loginStatus = if ($accountState.Flow) { 'Завершите настройку в окне Hermes.' } else {
@@ -595,22 +761,173 @@ function Update-AccountControls {
             'Saved' { 'Вход сохранён. Повторно входить не нужно.' }
             'SignedOut' { 'Вход не настроен.' }
             'Guest' { 'Гостевой доступ. Можно войти в аккаунт.' }
-            'Unknown' { 'Не удалось проверить вход. Откройте мастер.' }
-            default { 'API-ключ настраивается в мастере.' }
+            'Unknown' { 'Не удалось проверить вход. Нажмите «Настроить модель…».' }
+            default { 'API-ключ можно задать через «Настроить модель…».' }
         }
     }
     $modelStatus = if (!$accountState.SelectionChecked) { 'Проверяю модель…' } elseif (!$activeModel) {
         'Модель не удалось проверить.'
     } elseif (!$activeModel.Model) {
         if ($canInitialize) { 'Выберите модель и нажмите «Сохранить модель».' }
-        else { 'Модель не выбрана: откройте мастер.' }
+        else { 'Модель не выбрана. Нажмите «Настроить модель…».' }
     } elseif ($activeModel.Provider -eq $providerId) {
         "Активная модель: $($activeModel.Model)"
     } else {
-        "Активная модель: $($activeModel.Model). Для смены провайдера откройте мастер."
+        "Активная модель: $($activeModel.Model). Чтобы сменить провайдера, нажмите «Настроить модель…»."
     }
-    $accountMessage.Text = "$loginStatus  $modelStatus"
+    $selectionStatus = if ($changingAccount) {
+        'Сохраняю основной аккаунт…'
+    } elseif ($accountList.Process) {
+        'Проверяю список аккаунтов…'
+    } elseif ($matchingList -and $snapshot.state -eq 'missing_profile') {
+        'Подготовьте Hermes TIIT, чтобы подключить аккаунт.'
+    } elseif ($matchingList -and $snapshot.state -eq 'unknown') {
+        'Не удалось прочитать список аккаунтов.'
+    } elseif ($matchingList -and $providerId -ceq 'openai-codex' -and !$snapshot.canPrefer -and $saved) {
+        'Hermes автоматически выбирает доступный аккаунт из пула.'
+    } else { '' }
+    $accountMessage.Text = (@($selectionStatus, $loginStatus, $modelStatus) | Where-Object { $_ }) -join '  '
+    $accountHint = 'Hermes сначала пробует основной аккаунт и при ошибке или лимите может переключиться на другой. После смены основного аккаунта откройте новый чат.'
+    if ($matchingList -and $snapshot.notice) { $accountHint += [Environment]::NewLine + $snapshot.notice }
+    $panelHints.SetToolTip($accountPicker, $accountHint)
     $panelHints.SetToolTip($accountMessage, $accountMessage.Text)
+}
+
+function Set-PanelPreparationMessage([string]$Message, [string]$Detail = '') {
+    $prepareMessage.Text = $Message
+    $panelHints.SetToolTip($prepareMessage, $(if ($Detail) { $Detail } else { $Message }))
+}
+
+function Start-PanelPreparation {
+    if ($prepareState.Process) { return }
+    if ($updateState.Running -or $experienceState.Running -or $pendingChange.Running -or $accountState.Reading -or
+        ($accountList.Process -and $accountList.Action -eq 'Prefer') -or
+        ($accountState.Flow -and !$accountState.Flow.HasExited)) {
+        Set-PanelPreparationMessage 'Дождитесь завершения текущей операции и повторите подготовку.'
+        return
+    }
+    if ($updateState.RestartRequired) {
+        Set-PanelPreparationMessage 'Сначала нажмите «Перезапустить пульт» в разделе «Состояние и архив».'
+        return
+    }
+    if (!(Test-Path -LiteralPath $prepareScriptPath -PathType Leaf)) {
+        Set-PanelPreparationMessage 'Обновите пульт, чтобы использовать подготовку Hermes TIIT.'
+        return
+    }
+
+    try {
+        $startInfo = New-Object Diagnostics.ProcessStartInfo
+        $startInfo.FileName = Get-PanelPowerShellPath
+        $startInfo.Arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}"' -f $prepareScriptPath
+        $startInfo.WorkingDirectory = $panelDirectory
+        $startInfo.UseShellExecute = $false
+        $startInfo.CreateNoWindow = $true
+        $startInfo.RedirectStandardOutput = $true
+        $startInfo.RedirectStandardError = $true
+        $startInfo.StandardOutputEncoding = $utf8
+        $startInfo.StandardErrorEncoding = $utf8
+        $prepareState.Process = [Diagnostics.Process]::Start($startInfo)
+        $prepareState.Output = $prepareState.Process.StandardOutput.ReadToEndAsync()
+        $prepareState.Errors = $prepareState.Process.StandardError.ReadToEndAsync()
+        $prepareButton.Enabled = $false
+        $chatButton.Enabled = $false
+        $updateButton.Enabled = $false
+        $restartButton.Enabled = $false
+        $experienceButton.Enabled = $false
+        $providerPicker.Enabled = $false
+        $modelId.Enabled = $false
+        Update-AccountControls
+        Set-PanelPreparationMessage 'Подготавливаю профиль, проверяю подключение и синхронизацию. Окно можно свернуть.'
+        $prepareState.Watch.Start()
+    } catch {
+        Finish-PanelPreparation
+        Set-PanelPreparationMessage 'Не удалось запустить подготовку Hermes TIIT.'
+    }
+}
+
+function Finish-PanelPreparation {
+    if ($prepareState.Process) { $prepareState.Process.Dispose() }
+    $prepareState.Process = $null
+    $prepareState.Output = $null
+    $prepareState.Errors = $null
+    $prepareButton.Enabled = $true
+    $chatButton.Enabled = $panelEnvironment.HermesAvailable
+    $updateButton.Enabled = $updateState.InitialCompleted -and !$updateState.Running
+    $restartButton.Enabled = $true
+    $experienceButton.Enabled = !$updateState.Running -and !$experienceState.Running
+    $providerPicker.Enabled = $true
+    $modelId.Enabled = $true
+    Update-AccountControls
+}
+
+function Show-PanelPreparationResult([object]$Result, [int]$ExitCode) {
+    if ($null -eq $Result -or $Result.ok -isnot [bool] -or $Result.ready -isnot [bool] -or
+        !$Result.message -or $Result.state -notin 'ready', 'needs_auth', 'needs_model', 'connection_unknown', 'tools_pending',
+            'sync_pending', 'restart_required', 'failed') {
+        throw 'Unexpected Hermes TIIT preparation result.'
+    }
+    $detail = @([string]$Result.message) + @($Result.checks | ForEach-Object { [string]$_.message } | Where-Object { $_ })
+    $detail = ($detail | Select-Object -Unique) -join [Environment]::NewLine
+    if ($ExitCode -ne 0 -or !$Result.ok) {
+        if ($Result.state -ne 'failed') { throw 'The Hermes TIIT preparation status did not match the exit code.' }
+        Set-PanelPreparationMessage ([string]$Result.message) $detail
+        return
+    }
+    $message = switch ($Result.state) {
+        'ready' {
+            if (!$Result.ready -or $Result.nextAction -ne 'None') { throw 'Unexpected ready status.' }
+            'Hermes TIIT готов. Можно открыть чат.'
+        }
+        'needs_auth' {
+            if ($Result.nextAction -eq 'Model') {
+                'Нажмите «Настроить модель…», чтобы подключить сохранённого провайдера.'
+                break
+            }
+            if ($Result.nextAction -ne 'Connect' -or $Result.provider -notin 'nous', 'openai-codex') { throw 'Unexpected login status.' }
+            if (!$providerPicker.Tag) {
+                for ($index = 0; $index -lt $providerPicker.Items.Count; $index++) {
+                    if ($providerPicker.Items[$index].Value -eq $Result.provider) {
+                        $providerPicker.SelectedIndex = $index
+                        break
+                    }
+                }
+            }
+            $accountState.Auth[[string]$Result.provider] = 'SignedOut'
+            if ($providerPicker.SelectedItem.Value -eq $Result.provider) {
+                'Нажмите «Войти в браузере» и повторите подготовку после входа.'
+            } else {
+                $providerName = if ($Result.provider -eq 'nous') { 'Nous Portal' } else { 'ChatGPT / Codex' }
+                "Выберите $providerName, нажмите «Войти в браузере» и повторите подготовку."
+            }
+        }
+        'needs_model' {
+            if ($Result.nextAction -ne 'Model') { throw 'Unexpected model status.' }
+            'Нажмите «Настроить модель…» и повторите подготовку после выбора модели.'
+        }
+        'connection_unknown' {
+            if ($Result.nextAction -ne 'Model') { throw 'Unexpected connection status.' }
+            [string]$Result.message
+        }
+        'tools_pending' {
+            if ($Result.nextAction -ne 'Tools') { throw 'Unexpected tool status.' }
+            'Профиль подготовлен. Проверьте ограничения в разделе «Инструменты».'
+        }
+        'sync_pending' {
+            if ($Result.nextAction -ne 'Sync') { throw 'Unexpected sync status.' }
+            $githubLogin = $Result.checks | Where-Object { $_.id -eq 'github_auth' -and $_.status -eq 'pending' }
+            if ($githubLogin) {
+                'Откройте «Пуск» → «Вход в GitHub — Hermes TIIT», затем повторите подготовку.'
+            } else {
+                [string]$Result.message
+            }
+        }
+        'restart_required' {
+            if ($Result.nextAction -ne 'Restart') { throw 'Unexpected restart status.' }
+            'Откройте подготовленный пульт «Hermes TIIT» через меню «Пуск».'
+        }
+        default { throw 'Unexpected Hermes TIIT preparation status.' }
+    }
+    Set-PanelPreparationMessage $message $detail
 }
 
 function Read-ModelChoice {
@@ -804,18 +1121,19 @@ function Add-PanelStatus {
     }.GetNewClosure())
     $sectionNames = @{ Summary = 'МОДЕЛЬ И ПОДКЛЮЧЕНИЯ'; Memory = 'ПАМЯТЬ'; Tools = 'ИНСТРУМЕНТЫ'; Mcp = 'MCP-СЕРВЕРЫ' }
     $loadStatus = {
+        if ($prepareState.Process) { return }
         if ($updateState.Running) { $updateState.ReloadStatus = $true; return }
         if ($state.Jobs.Count) { $state.Reload = $true; return }
         if ($updateButton) { $updateButton.Enabled = $false }
         $refresh.Enabled = $false
-        if (!$hermesAvailable) {
-            $message.Text = 'Hermes не найден в PATH.'
+        if (!$panelEnvironment.HermesAvailable) {
+            $message.Text = 'Hermes CLI не найден.'
             $accountState.Auth.nous = 'Unknown'
             $accountState.Auth['openai-codex'] = 'Unknown'
             $accountState.SelectionChecked = $true
             & $updateAccount
             $updateState.InitialCompleted = $true
-            if ($updateButton) { $updateButton.Enabled = $true }
+            if ($updateButton) { $updateButton.Enabled = !$prepareState.Process }
             $restartButton.Visible = $updateState.RestartRequired
             if (Invoke-PendingAutoRestart) { return }
             return
@@ -848,16 +1166,18 @@ function Add-PanelStatus {
             }
             & $updateAccount
             if ($state.Jobs.Count) {
+                $accountState.Reading = $true
                 $timer.Start()
             } else {
                 throw 'Не удалось запустить ни одной проверки.'
             }
         } catch {
+            $accountState.Reading = $false
             $message.Text = 'Не удалось запустить проверку статусов.'
             $progress.Visible = $false
             $refresh.Enabled = $true
             $updateState.InitialCompleted = $true
-            if ($updateButton) { $updateButton.Enabled = $true; $updateButton.Text = 'Проверить обновления' }
+            if ($updateButton) { $updateButton.Enabled = !$prepareState.Process; $updateButton.Text = 'Проверить обновления' }
             $restartButton.Visible = $updateState.RestartRequired
         }
     }.GetNewClosure()
@@ -880,6 +1200,13 @@ function Add-PanelStatus {
                     $firstLoad = !$accountState.SelectionChecked
                     $accountState.Selection = $lines | Select-Object -First 1
                     $accountState.SelectionChecked = $true
+                    $currentProvider = [string]$accountState.Selection.Provider
+                    if ($currentProvider -cmatch '^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$' -and
+                        $providerPicker.Items.Value -cnotcontains $currentProvider) {
+                        [void]$providerPicker.Items.Add([pscustomobject]@{
+                            Value = $currentProvider; Label = "Текущий · $currentProvider"; NativeOnly = $true
+                        })
+                    }
                     if ($firstLoad -and !$providerPicker.Tag -and $accountState.Selection.Provider) {
                         for ($i = 0; $i -lt $providerPicker.Items.Count; $i++) {
                             if ($providerPicker.Items[$i].Value -eq $accountState.Selection.Provider) {
@@ -933,13 +1260,14 @@ function Add-PanelStatus {
             & $renderStatus
         }
         if (!$state.Jobs.Count) {
+            $accountState.Reading = $false
             $timer.Stop()
             $progress.Visible = $false
             $refresh.Enabled = $true
             $message.Text = 'Обновлено: ' + (Get-Date -Format 'HH:mm:ss')
             $updateState.InitialCompleted = $true
             $updateState.ReloadStatus = $false
-            if ($updateButton) { $updateButton.Enabled = $true; $updateButton.Text = 'Проверить обновления' }
+            if ($updateButton) { $updateButton.Enabled = !$prepareState.Process; $updateButton.Text = 'Проверить обновления' }
             $restartButton.Visible = $updateState.RestartRequired
             if ($state.Reload) {
                 $state.Reload = $false
@@ -947,6 +1275,7 @@ function Add-PanelStatus {
                 return
             }
             if (Invoke-PendingAutoRestart) { return }
+            Request-PanelAccounts
         }
     }.GetNewClosure())
     $pane.Controls.Add($toolbar, 0, 1)
@@ -997,11 +1326,20 @@ function ConvertTo-StatusRows([string[]]$Lines, [string]$Project) {
     }
 }
 
-$projectLayout = New-PanelGrid @(-100) @(164, 12, 222)
+$projectLayout = New-PanelGrid @(-100) @(65, 12, 164, 12, 284)
 $projectLayout.Dock = 'Top'
-$projectLayout.Height = 398
+$projectLayout.Height = 537
+$prepareCard = New-PanelCard 'prepareCard' @(204, 12, -100) @(-100)
+$prepareButton = New-PanelButton 'Подготовить Hermes TIIT' { Start-PanelPreparation }
+$prepareButton.Name = 'prepareButton'
+$prepareButton.AccessibleDescription = 'Проверяет установку и профиль Hermes, вход, модель и синхронизацию опыта. Сохраняет память, ключи и выбранную модель.'
+$prepareCard.Controls.Add($prepareButton, 0, 0)
+$prepareMessage = New-PanelLabel 'Проверьте профиль, подключение и синхронизацию опыта.'
+$prepareMessage.Name = 'prepareMessage'
+$prepareMessage.AutoEllipsis = $true
+$prepareCard.Controls.Add($prepareMessage, 2, 0)
 $projectFolderCard = New-PanelCard 'projectFolderCard' @(-100, 12, 132) @(30, 38, 42, 34)
-$modelConnectCard = New-PanelCard 'modelConnectCard' @(-100, 10, 142, 10, 142) @(30, 22, 38, 22, 38, 52)
+$modelConnectCard = New-PanelCard 'modelConnectCard' @(-100, 10, 156, 10, 168) @(30, 22, 38, 22, 38, 22, 38, 52)
 $projectHeading = New-PanelLabel 'Папка проекта' -Heading
 $projectFolderCard.Controls.Add($projectHeading, 0, 0)
 $projectFolderCard.SetColumnSpan($projectHeading, 3)
@@ -1046,9 +1384,14 @@ $projectFolderCard.Controls.Add($pickProjectButton, 2, 1)
 $chatRow = New-PanelGrid @(156, 16, -100) @(-100)
 $chatButton = New-PanelButton 'Открыть чат' { Start-PanelAction 'Chat' } -Primary
 $chatButton.Name = 'chatButton'
+$chatButton.Enabled = $panelEnvironment.HermesAvailable
 $chatRow.Controls.Add($chatButton, 0, 0)
 $unattended = New-Object System.Windows.Forms.CheckBox
 $unattended.Text = 'Без подтверждений в этом чате'
+$unattended.AccessibleDescription = @(
+    'Hermes пропустит запросы подтверждения опасных команд в следующем чате. Флажок сбрасывается после запуска.'
+    'Чтобы вернуть подтверждения, закройте текущий чат и откройте новый со снятым флажком.'
+) -join [Environment]::NewLine
 $unattended.Dock = 'Fill'
 $unattended.Margin = [System.Windows.Forms.Padding]::Empty
 $chatRow.Controls.Add($unattended, 2, 0)
@@ -1087,11 +1430,18 @@ $providerPicker.DropDownWidth = 340
 $modelConnectCard.Controls.Add($providerPicker, 0, 2)
 $connect = New-PanelButton 'Войти в браузере' {
     $providerId = $providerPicker.SelectedItem.Value
+    if ($providerId -ceq 'openai-codex') {
+        if ($accountList.Process -or $accountList.Result.provider -cne $providerId -or !$accountList.Result.canAdd) { return }
+        $label = Get-PanelAccountLabel
+        if ($label) { Start-PanelAction 'Connect' @('-Provider', $providerId, '-AccountLabel', $label) }
+        return
+    }
+    if ($providerId -cne 'nous') { return }
     if ($accountState.Auth[$providerId] -eq 'Saved') {
         $confirm = [System.Windows.Forms.MessageBox]::Show(
             $form,
-            'Вход уже сохранён. Продолжайте только для добавления другого аккаунта. Повторный вход в тот же аккаунт может заменить предыдущую авторизацию.',
-            'Добавить аккаунт',
+            'У Nous Portal одно браузерное подключение. Новый вход заменит сохранённое подключение. Продолжить?',
+            'Заменить вход Nous Portal',
             [System.Windows.Forms.MessageBoxButtons]::YesNo,
             [System.Windows.Forms.MessageBoxIcon]::Question,
             [System.Windows.Forms.MessageBoxDefaultButton]::Button2
@@ -1101,16 +1451,43 @@ $connect = New-PanelButton 'Войти в браузере' {
     Start-PanelAction 'Connect' @('-Provider', $providerId)
 }
 $modelConnectCard.Controls.Add($connect, 2, 2)
-$modelWizard = New-PanelButton 'Мастер Hermes…' { Start-PanelAction 'Model' }
+$modelWizard = New-PanelButton 'Настроить модель…' { Start-PanelAction 'Model' }
 $modelConnectCard.Controls.Add($modelWizard, 4, 2)
-$modelConnectCard.Controls.Add((New-PanelLabel 'Модель'), 0, 3)
+$modelConnectCard.Controls.Add((New-PanelLabel 'Основной аккаунт'), 0, 3)
+$accountPicker = New-Object Windows.Forms.ComboBox
+$accountPicker.Name = 'accountPicker'
+$accountPicker.AccessibleName = 'Основной аккаунт'
+$accountPicker.DropDownStyle = 'DropDownList'
+$accountPicker.DisplayMember = 'Label'
+$accountPicker.Dock = 'Fill'
+$modelConnectCard.Controls.Add($accountPicker, 0, 4)
+$modelConnectCard.SetColumnSpan($accountPicker, 5)
+$accountPicker.Add_SelectionChangeCommitted({
+    $selection = $accountPicker.SelectedItem
+    if ($selection.CanPrefer -and !$selection.Preferred) {
+        $panelInteraction.UserInteracted = $true
+        Request-PanelAccounts -Action Prefer -AccountOptions @('-AccountId', $selection.Id, '-AccountScope', $selection.Scope)
+    } else {
+        Show-PanelAccountChoices
+    }
+    Show-PanelAccountChoices
+})
+$modelConnectCard.Controls.Add((New-PanelLabel 'Модель'), 0, 5)
 $modelId = New-PanelChoice
 $modelId.Name = 'modelId'
 $modelId.AccessibleName = 'Идентификатор модели'
-$modelConnectCard.Controls.Add($modelId, 0, 4)
+$modelConnectCard.Controls.Add($modelId, 0, 6)
 $modelConnectCard.SetColumnSpan($modelId, 3)
 $modelHint = New-Object System.Windows.Forms.ToolTip
-$modelHint.SetToolTip($modelId, 'Выберите модель или введите её идентификатор. Список для вашего аккаунта доступен в мастере Hermes.')
+$modelHint.AutoPopDelay = 15000
+$modelHint.SetToolTip($unattended, $unattended.AccessibleDescription)
+$modelWizard.AccessibleDescription = @(
+    'Открывает мастер Hermes в терминале. В нём можно выбрать провайдера и модель, а также настроить подключение.'
+    'Используйте мастер при первой настройке или смене провайдера или модели. Выбор сохраняется в профиле tiit.'
+    'Для обычного чата после настройки нажмите «Открыть чат».'
+) -join [Environment]::NewLine
+$modelHint.SetToolTip($modelWizard, $modelWizard.AccessibleDescription)
+$modelHint.SetToolTip($modelId, 'Выберите модель или введите её идентификатор. Чтобы посмотреть список для своего аккаунта, нажмите «Настроить модель…».')
 $providerPicker.Add_SelectionChangeCommitted({ $providerPicker.Tag = $true; $panelInteraction.UserInteracted = $true })
 $modelId.Add_SelectionChangeCommitted({ $providerPicker.Tag = $true; $panelInteraction.UserInteracted = $true })
 $modelId.Add_TextUpdate({ $providerPicker.Tag = $true; $panelInteraction.UserInteracted = $true })
@@ -1124,7 +1501,7 @@ $providerPicker.Add_SelectedIndexChanged({
     if ($accountState.Selection.Provider -eq $providerId) {
         $modelId.Text = $accountState.Selection.Model
     }
-    Update-AccountControls
+    Request-PanelAccounts
 })
 $saveModel = New-PanelButton 'Сохранить модель' {
     $id = $modelId.Text.Trim()
@@ -1134,10 +1511,10 @@ $saveModel = New-PanelButton 'Сохранить модель' {
     }
     Start-PanelAction 'SaveModel' @('-Provider', $providerPicker.SelectedItem.Value, '-ModelId', $id)
 }
-$modelConnectCard.Controls.Add($saveModel, 4, 4)
+$modelConnectCard.Controls.Add($saveModel, 4, 6)
 $accountMessage = New-PanelLabel ''
 $accountMessage.AutoEllipsis = $true
-$modelConnectCard.Controls.Add($accountMessage, 0, 5)
+$modelConnectCard.Controls.Add($accountMessage, 0, 7)
 $modelConnectCard.SetColumnSpan($accountMessage, 5)
 $accountWatch = New-Object System.Windows.Forms.Timer
 $accountWatch.Interval = 300
@@ -1147,15 +1524,80 @@ $accountWatch.Add_Tick({
     $accountState.Flow.Dispose()
     $accountState.Flow = $null
     if ($accountState.Refresh) { & $accountState.Refresh }
+    Request-PanelAccounts
     Update-AccountControls
+})
+$accountListWatch = New-Object Windows.Forms.Timer
+$accountListWatch.Interval = 200
+$accountListWatch.Add_Tick({
+    $process = $accountList.Process
+    if (!$process -or !$process.HasExited -or !$accountList.Stdout.IsCompleted -or !$accountList.Stderr.IsCompleted) { return }
+    $accountListWatch.Stop()
+    $provider = [string]$providerPicker.SelectedItem.Value
+    $isPreference = $accountList.Action -eq 'Prefer'
+    try {
+        if ($provider -ceq $accountList.Request) {
+            $result = ConvertFrom-Json -InputObject $accountList.Stdout.Result -ErrorAction Stop
+            if ($result.provider -cne $provider -or $result.canAdd -isnot [bool] -or $result.canPrefer -isnot [bool] -or
+                $result.state -cnotin 'saved', 'missing', 'unknown', 'unsupported', 'missing_profile') {
+                throw 'Invalid Hermes account metadata.'
+            }
+            if ($isPreference -and ($process.ExitCode -ne 0 -or $result.ok -ne $true)) {
+                throw 'Hermes did not confirm the account preference.'
+            }
+            $entries = foreach ($entry in @($result.accounts)) {
+                if ($entry.id -cmatch '^[A-Za-z0-9_-]{1,64}$' -and $entry.scope -cin 'profile', 'root' -and
+                    $entry.provider -ceq $provider -and $entry.state -cin 'saved', 'cooling', 'needs_login', 'unsupported') {
+                    $label = ([string]$entry.label -replace '[\p{Cc}\p{Cf}]', '').Trim()
+                    if (!$label) { $label = 'Аккаунт Hermes' }
+                    [pscustomobject]@{
+                        id = [string]$entry.id; scope = [string]$entry.scope; state = [string]$entry.state
+                        label = $label.Substring(0, [Math]::Min(120, $label.Length))
+                        canPrefer = $entry.canPrefer -eq $true; preferred = $entry.preferred -eq $true
+                    }
+                }
+            }
+            $accountList.Result = @{
+                provider = $provider; state = [string]$result.state; accounts = @($entries)
+                notice = ([string]$result.message -replace '[\p{Cc}\p{Cf}]', ' ').Trim()
+                canAdd = $process.ExitCode -eq 0 -and $result.canAdd
+                canPrefer = $process.ExitCode -eq 0 -and $result.canPrefer -and $result.selectionMode -ceq 'preferred'
+            }
+            if ($isPreference) { $panelMessage.Text = 'Приоритет аккаунта сохранён.' }
+        }
+    } catch {
+        if ($isPreference) { $panelMessage.Text = 'Не удалось подтвердить выбор основного аккаунта.' }
+        else { $accountList.Result = @{ provider = $provider; state = 'unknown'; accounts = @(); canAdd = $false; canPrefer = $false } }
+    } finally {
+        $accountList.Process = $null
+        $accountList.Stdout = $null
+        $accountList.Stderr = $null
+        $process.Dispose()
+        Show-PanelAccountChoices
+    }
+    if ($isPreference -or $accountList.Retry -or $provider -cne $accountList.Request) { Request-PanelAccounts }
 })
 $projectPicker.Add_KeyDown({ if ($_.KeyCode -eq 'Enter') { $_.Handled = $true; $_.SuppressKeyPress = $true } })
 $modelId.Add_KeyDown({ if ($_.KeyCode -eq 'Enter') { $_.Handled = $true; $_.SuppressKeyPress = $true } })
-$projectLayout.Controls.Add($projectFolderCard, 0, 0)
-$projectLayout.Controls.Add($modelConnectCard, 0, 2)
+$projectLayout.Controls.Add($prepareCard, 0, 0)
+$projectLayout.Controls.Add($projectFolderCard, 0, 2)
+$projectLayout.Controls.Add($modelConnectCard, 0, 4)
 $pageProject.Controls.Add($projectLayout)
 
 $form.Add_FormClosing({
+    param($sender, $eventArgs)
+    if ($prepareState.Process -and $eventArgs.CloseReason -eq 'UserClosing') {
+        $eventArgs.Cancel = $true
+        $sender.Activate()
+        Set-PanelPreparationMessage 'Дождитесь завершения подготовки. Окно можно свернуть.'
+        return
+    }
+    if ($accountList.Process -and $accountList.Action -eq 'Prefer' -and $eventArgs.CloseReason -eq 'UserClosing') {
+        $eventArgs.Cancel = $true
+        $sender.Activate()
+        $panelMessage.Text = 'Дождитесь сохранения основного аккаунта.'
+        return
+    }
     $accountWatch.Stop()
     if ($experienceState.Watch) {
         $experienceState.Watch.Stop()
@@ -1186,21 +1628,34 @@ $tools = @(
     [pscustomobject]@{ Value = 'terminal'; Label = 'Терминал и процессы' }
     [pscustomobject]@{ Value = 'memory'; Label = 'Память' }
 )
-$toolsLayout = New-PanelGrid @(-100) @(92, 12, 92)
+$toolsLayout = New-PanelGrid @(-100) @(132, 12, 92)
 $toolsLayout.Dock = 'Top'
-$toolsLayout.Height = 196
-$toolsCard = New-PanelCard 'toolsCard' @(-100, 10, 100, 10, 104, 10, 72) @(32, 40)
+$toolsLayout.Height = 236
+$toolsCard = New-PanelCard 'toolsCard' @(-100, 10, 100, 10, 104) @(32, 40, 40)
 $toolsTitle = New-PanelLabel 'Группы инструментов' -Heading
 $toolsCard.Controls.Add($toolsTitle, 0, 0)
-$toolsCard.SetColumnSpan($toolsTitle, 7)
+$toolsCard.SetColumnSpan($toolsTitle, 5)
 $toolPicker = New-ListChoice $tools
 $toolPicker.Name = 'toolPicker'
 $toolPicker.AccessibleName = 'Группа инструментов'
 $toolPicker.DropDownWidth = 274
 $toolsCard.Controls.Add($toolPicker, 0, 1)
-$toolsCard.Controls.Add((New-PanelButton 'Включить' { Start-PanelAction 'EnableTool' @('-Tool', $toolPicker.SelectedItem.Value) }), 2, 1)
-$toolsCard.Controls.Add((New-PanelButton 'Выключить' { Start-PanelAction 'DisableTool' @('-Tool', $toolPicker.SelectedItem.Value) }), 4, 1)
-$toolsCard.Controls.Add((New-PanelButton 'Все…' { Start-PanelAction 'Tools' }), 6, 1)
+$toolEnableButton = New-PanelButton 'Включить' { Start-PanelAction 'EnableTool' @('-Tool', $toolPicker.SelectedItem.Value) }
+$toolDisableButton = New-PanelButton 'Выключить' { Start-PanelAction 'DisableTool' @('-Tool', $toolPicker.SelectedItem.Value) }
+$toolsCard.Controls.Add($toolEnableButton, 2, 1)
+$toolsCard.Controls.Add($toolDisableButton, 4, 1)
+$toolBulkRow = New-PanelGrid @(138, 10, 172, -100) @(-100)
+$enableAllToolsButton = New-PanelButton 'Включить всё' { Start-PanelAction 'EnableAllTools' }
+$enableAllToolsButton.Name = 'enableAllToolsButton'
+$enableAllToolsButton.AccessibleDescription = 'Включает все группы инструментов для новых чатов CLI. Подтверждения действий сохраняются. Ключи внешних сервисов вводятся отдельно.'
+$manualToolsButton = New-PanelButton 'Ручная настройка…' { Start-PanelAction 'Tools' }
+$manualToolsButton.Name = 'manualToolsButton'
+$manualToolsButton.AccessibleDescription = 'Открывает мастер выбора групп инструментов Hermes в терминале.'
+$toolBulkRow.Controls.Add($enableAllToolsButton, 0, 0)
+$toolBulkRow.Controls.Add($manualToolsButton, 2, 0)
+$toolsCard.Controls.Add($toolBulkRow, 0, 2)
+$toolsCard.SetColumnSpan($toolBulkRow, 5)
+$toolActionButtons = @($toolEnableButton, $toolDisableButton, $enableAllToolsButton, $manualToolsButton)
 $connectionsCard = New-PanelCard 'connectionsCard' @(120, 10, 156, -100) @(32, 40)
 $connectionsTitle = New-PanelLabel 'Подключения' -Heading
 $connectionsCard.Controls.Add($connectionsTitle, 0, 0)
@@ -1259,6 +1714,9 @@ $experienceMessage.Name = 'experienceMessage'
 $experienceMessage.Margin = [System.Windows.Forms.Padding]::new(8, 0, 10, 0)
 $experienceMessage.AutoEllipsis = $true
 $panelHints = New-Object System.Windows.Forms.ToolTip
+$panelHints.SetToolTip($prepareButton, $prepareButton.AccessibleDescription)
+$panelHints.SetToolTip($enableAllToolsButton, $enableAllToolsButton.AccessibleDescription)
+$panelHints.SetToolTip($manualToolsButton, $manualToolsButton.AccessibleDescription)
 $messageGrid = New-PanelGrid @(-50, -50) @(-100)
 $messageGrid.Name = 'globalMessageBar'
 $messageGrid.Margin = [System.Windows.Forms.Padding]::new(0, 4, 0, 4)
@@ -1266,6 +1724,25 @@ $messageGrid.BackColor = [System.Drawing.Color]::FromArgb(228, 235, 244)
 $messageGrid.Controls.Add($panelMessage, 0, 0)
 $messageGrid.Controls.Add($experienceMessage, 1, 0)
 $contentHost.Controls.Add($messageGrid, 0, 2)
+$prepareState.Watch = New-Object System.Windows.Forms.Timer
+$prepareState.Watch.Interval = 200
+$prepareState.Watch.Add_Tick({
+    $process = $prepareState.Process
+    if (!$process -or !$process.HasExited -or !$prepareState.Output.IsCompleted -or !$prepareState.Errors.IsCompleted) { return }
+    $prepareState.Watch.Stop()
+    $response = $null
+    try {
+        $response = ConvertFrom-Json -InputObject $prepareState.Output.Result -ErrorAction Stop
+        Initialize-TiitProcessEnvironment
+        $panelEnvironment.HermesAvailable = $null -ne (Get-Command hermes -CommandType Application -ErrorAction SilentlyContinue)
+        Show-PanelPreparationResult $response $process.ExitCode
+    } catch {
+        Set-PanelPreparationMessage 'Не удалось прочитать результат подготовки Hermes TIIT.'
+    } finally {
+        Finish-PanelPreparation
+    }
+    Request-PanelAccounts
+})
 $updateState.Watch = New-Object System.Windows.Forms.Timer
 $updateState.Watch.Interval = 250
 $updateState.Watch.Add_Tick({
@@ -1386,16 +1863,17 @@ if ($lastChoice) {
 }
 $modelId.Add_TextChanged({ Update-AccountControls })
 Update-AccountControls
+Show-PanelAccountChoices
 Add-PanelStatus
 Set-PanelPage 'Project'
 $form.ActiveControl = $projectPicker
 foreach ($control in $form.Controls) { Watch-PanelInteraction $control }
 
-if (!$hermesAvailable) {
+if (!$panelEnvironment.HermesAvailable -and !(Test-Path -LiteralPath $prepareScriptPath -PathType Leaf)) {
     $form.Add_Shown({
         [void][System.Windows.Forms.MessageBox]::Show(
             $form,
-            'Команда hermes не найдена в PATH. Установите Hermes CLI, добавьте его в PATH и перезапустите пульт.',
+            'Hermes CLI не найден. Установите Hermes Agent и перезапустите пульт.',
             'Hermes TIIT',
             [System.Windows.Forms.MessageBoxButtons]::OK,
             [System.Windows.Forms.MessageBoxIcon]::Warning
@@ -1410,13 +1888,27 @@ try {
             [TiitPanelWindow]::Reveal($form.Handle)
             $form.Activate()
         })
-        Start-PanelUpdate -Startup
+        if ($panelEnvironment.HermesAvailable) {
+            Start-PanelUpdate -Startup
+        } else {
+            $panelMessage.Text = 'Hermes CLI не найден.'
+            if ($updateState.StatusRefresh) { & $updateState.StatusRefresh }
+            if (Test-Path -LiteralPath $prepareScriptPath -PathType Leaf) {
+                Set-PanelPreparationMessage 'Нажмите «Подготовить Hermes TIIT», чтобы установить недостающий Hermes.'
+            }
+        }
     })
     [void]$form.ShowDialog()
 } finally {
     try { Save-ModelChoice } catch { Write-Warning 'Не удалось сохранить последний выбор модели.' }
     $accountWatch.Stop()
     $accountWatch.Dispose()
+    $accountListWatch.Stop()
+    $accountListWatch.Dispose()
+    if ($accountList.Process) { $accountList.Process.Dispose() }
+    $prepareState.Watch.Stop()
+    $prepareState.Watch.Dispose()
+    if ($prepareState.Process) { $prepareState.Process.Dispose() }
     if ($accountState.Flow) { $accountState.Flow.Dispose() }
     $modelHint.Dispose()
     $panelHints.Dispose()

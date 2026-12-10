@@ -1,0 +1,327 @@
+#requires -Version 5.1
+$ErrorActionPreference = 'Stop'
+. (Join-Path (Split-Path -Parent $PSScriptRoot) 'install.ps1')
+. (Join-Path (Split-Path -Parent $PSScriptRoot) 'packaging\Uninstall.ps1')
+
+function Assert-TiitFixture([bool]$Condition, [string]$Message) {
+    if (!$Condition) { throw $Message }
+}
+
+function New-TiitFixtureFile([string]$File, [string]$Content = '') {
+    [void][IO.Directory]::CreateDirectory((Split-Path -Parent $File))
+    [IO.File]::WriteAllText($File, $Content, $script:Utf8)
+}
+
+function New-TiitFixtureCheckout([string]$Directory, [bool]$Supported = $true) {
+    foreach ($name in 'update.ps1', 'setup.ps1', 'distribution.yaml', 'Hermes-TIIT.vbs') {
+        New-TiitFixtureFile (Join-Path $Directory $name)
+    }
+    if ($Supported) {
+        New-TiitFixtureFile (Join-Path $Directory 'runtime.ps1')
+        New-TiitFixtureFile (Join-Path $Directory 'packaging\Launch.ps1')
+    }
+}
+
+$temp = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\', '/')
+$fixtureRoot = Join-Path $temp ('Hermes TIIT test ' + [guid]::NewGuid().ToString('N'))
+[void][IO.Directory]::CreateDirectory($fixtureRoot)
+$oldLocalData = $env:LOCALAPPDATA
+$oldHermesHome = $env:HERMES_HOME
+$script:Scratch = $fixtureRoot
+$script:FixtureRegistry = 'HKCU:\Software\Hermes-TIIT-Fixture-' + [guid]::NewGuid().ToString('N')
+try {
+    $nativeFixture = Join-Path $fixtureRoot 'native child.ps1'
+    New-TiitFixtureFile $nativeFixture 'param([string]$PathValue) [Console]::Out.WriteLine($PathValue); exit 37'
+    $shell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $expectedPath = Join-Path $fixtureRoot 'with space\'
+    $child = Invoke-TiitProcess $shell @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $nativeFixture, $expectedPath)
+    Assert-TiitFixture ($child.Code -eq 37 -and $child.Text -ceq $expectedPath) 'Native exit code or Windows argument quoting was lost.'
+
+    function Get-TiitProgramsDirectory { Join-Path $fixtureRoot 'test Programs' }
+    function Get-TiitUninstallKey { $script:FixtureRegistry }
+    $testPrograms = Get-TiitProgramsDirectory
+    [void][IO.Directory]::CreateDirectory($testPrograms)
+    $integrationRoot = Join-Path $fixtureRoot 'integration'
+    $integrationCheckout = Join-Path $integrationRoot 'app'
+    New-TiitFixtureCheckout $integrationCheckout
+    New-TiitFixtureFile (Join-Path $integrationRoot 'install.lock')
+    $script:PowerShell = $shell
+    $script:Hermes = $shell
+    $script:Git = $shell
+    $script:UsesManagedHermesGit = $false
+    Register-TiitLaunch $integrationRoot $integrationCheckout
+    Register-TiitLaunch $integrationRoot $integrationCheckout
+    $links = @(Get-ChildItem -LiteralPath $testPrograms -Filter '*.lnk')
+    Assert-TiitFixture ($links.Count -eq 2) 'The real COM registration did not create both shortcuts.'
+    $wscript = New-Object -ComObject WScript.Shell
+    $shortcuts = @($links | ForEach-Object { $wscript.CreateShortcut($_.FullName) })
+    Assert-TiitFixture (@($shortcuts | Where-Object TargetPath -ne $shell).Count -eq 0) 'A shortcut has the wrong target.'
+    Assert-TiitFixture (@($shortcuts | Where-Object Arguments -match '-GitHubLogin$').Count -eq 1) 'The interactive login shortcut is missing.'
+    Assert-TiitFixture ((Get-ItemPropertyValue -LiteralPath $script:FixtureRegistry -Name InstallLocation) -eq $integrationRoot) 'The real Windows Apps registration is missing.'
+
+    $updatedLauncher = @'
+param([string]$InstallRoot, [switch]$GitHubLogin)
+[Console]::Out.WriteLine([int]$GitHubLogin.IsPresent)
+[Console]::Out.WriteLine($InstallRoot)
+'@
+    New-TiitFixtureFile (Join-Path $integrationCheckout 'packaging\Launch.ps1') $updatedLauncher
+    $launched = Invoke-TiitProcess $shell @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $integrationRoot 'Launch.ps1'), '-GitHubLogin')
+    Assert-TiitFixture ($launched.Code -eq 0 -and $launched.Text -match ('^1\r?\n' + [regex]::Escape($integrationRoot) + '$')) 'Installed shim did not run the current checkout launcher.'
+    Remove-TiitIntegration $integrationRoot $script:FixtureRegistry $testPrograms
+    Assert-TiitFixture (!(Test-Path -LiteralPath $script:FixtureRegistry) -and @(Get-ChildItem -LiteralPath $testPrograms).Count -eq 0) 'Windows removal left registrations.'
+    Assert-TiitFixture ((Test-Path -LiteralPath $integrationCheckout) -and !(Test-Path -LiteralPath (Join-Path $integrationRoot 'Launch.ps1'))) 'Windows removal did not preserve the checkout and remove its integration.'
+
+    function Reset-TiitFixture([string]$Name) {
+        $env:LOCALAPPDATA = Join-Path $fixtureRoot $Name
+        $env:HERMES_HOME = Join-Path $env:LOCALAPPDATA 'hermes'
+        $script:FixtureHermes = Join-Path $env:HERMES_HOME 'bin\hermes.exe'
+        $script:FixtureGit = Join-Path $env:LOCALAPPDATA 'external\cmd\git.exe'
+        $script:InstallRoot = Join-Path $env:LOCALAPPDATA 'Programs\Hermes-TIIT'
+        $script:ManagedCheckout = Join-Path $script:InstallRoot 'app'
+        $script:Version = '0.23.6'
+        $script:PythonExists = $true
+        $script:ProfileSource = ''
+        $script:ForeignOrigin = $false
+        $script:Dirty = $false
+        $script:Branch = 'main'
+        $script:GcmExists = $true
+        $script:GcmAssetFails = $false
+        $script:FixtureSupported = $true
+        $script:LegacyRemoteSupports = $false
+        $script:BootstrapCode = 0
+        $script:UpdateCode = 0
+        $script:Calls = New-Object 'Collections.Generic.List[string]'
+        New-TiitFixtureFile $script:FixtureGit
+    }
+
+    function Get-TiitApplication([string]$Name) {
+        if ($Name -eq 'git' -and (Test-Path -LiteralPath $script:FixtureGit)) { return $script:FixtureGit }
+    }
+
+    function Get-TiitHermesPython([string]$InstallDirectory) {
+        if ($script:PythonExists -and $InstallDirectory -eq (Join-Path $env:HERMES_HOME 'hermes-agent')) {
+            return (Join-Path $InstallDirectory 'tools\python.exe')
+        }
+    }
+
+    function Get-TiitAsset([string]$Url, [string]$Name, [string]$Sha256 = '') {
+        $script:Calls.Add($Name)
+        $file = Join-Path $script:Scratch $Name
+        if ($Url -ceq $script:HermesBootstrap -and $Name -eq 'hermes-bootstrap.ps1') { New-TiitFixtureFile $file }
+        elseif ($Name -match '^gcm-win-(x64|arm64)-3\.0\.1\.zip$' -and $Sha256 -match '^[a-f0-9]{64}$') {
+            if ($script:GcmAssetFails) { throw 'fake output with secret CANARY-CREDENTIAL' }
+            $fakePackage = Join-Path $script:Scratch 'fake-gcm\git-credential-manager.exe'
+            New-TiitFixtureFile $fakePackage
+            Compress-Archive -LiteralPath $fakePackage -DestinationPath $file
+        } elseif ($Name -match '^PortableGit-2\.56\.1-(64-bit|arm64)\.7z\.exe$' -and $Sha256 -match '^[a-f0-9]{64}$') {
+            New-TiitFixtureFile $file
+        } elseif ($Url -match '^https://raw\.githubusercontent\.com/' -and $script:LegacyRemoteSupports) {
+            New-TiitFixtureFile $file
+        } else { throw "Unexpected fixture download: $Url" }
+        return $file
+    }
+
+    function Invoke-TiitProcess([string]$File, [string[]]$Arguments, [int]$Seconds = 35, [hashtable]$Environment = @{},
+        [switch]$PortableGitExtractor) {
+        Assert-TiitFixture ($Seconds -gt 0) 'A child process has no deadline.'
+        if ($PortableGitExtractor) {
+            New-TiitFixtureFile (Join-Path $Arguments[0] 'cmd\git.exe')
+            return @{ Code = 0; Text = '' }
+        }
+        if ($File -eq $script:FixtureHermes) {
+            if ($Arguments[0] -eq '--version') {
+                return @{ Code = 0; Text = "Hermes Agent v$script:Version (fixture)`nInstall directory: $env:HERMES_HOME\hermes-agent" }
+            }
+            if ($Arguments[2] -eq '--help') { return @{ Code = 0; Text = "usage: hermes profile $($Arguments[1]) --yes" } }
+            if ($Arguments[1] -eq 'show' -and !$script:ProfileSource) {
+                return @{ Code = 1; Text = "Error: Profile 'tiit' does not exist." }
+            }
+            return @{ Code = 0; Text = "Source: $script:ProfileSource" }
+        }
+        if ($File -eq $script:PowerShell) {
+            if ($Arguments[5] -like '*hermes-bootstrap.ps1') {
+                $script:Calls.Add('bootstrap')
+                Assert-TiitFixture ($Arguments[6..8] -join ' ' -eq '-NonInteractive -Channel stable') 'Unexpected Hermes bootstrap flags.'
+                Assert-TiitFixture ($env:LOCALAPPDATA -eq (Split-Path -Parent $env:HERMES_HOME)) 'Bootstrap child would inherit the wrong local application data directory.'
+                if ($script:BootstrapCode -eq 0) { New-TiitFixtureFile $script:FixtureHermes }
+                return @{ Code = $script:BootstrapCode; Text = 'CANARY-CREDENTIAL' }
+            }
+            if ($Arguments[5] -like '*update.ps1') {
+                $script:Calls.Add('updater')
+                Assert-TiitFixture ($Environment['GIT_ALLOW_PROTOCOL'] -eq 'https') 'Updater is missing the restricted public Git environment.'
+                if ($script:LegacyRemoteSupports) { New-TiitFixtureCheckout (Split-Path -Parent $Arguments[5]) }
+                return @{ Code = $script:UpdateCode; Text = '{"ok":true}' }
+            }
+        }
+        if ((Split-Path -Leaf $File) -eq 'git.exe') {
+            if ($Arguments[0] -eq '--version') { return @{ Code = 0; Text = 'git version 2.56.1' } }
+            if ($Arguments[0] -eq 'credential-manager') {
+                $capability = $script:GcmExists -or (
+                    (Test-Path -LiteralPath (Join-Path $script:InstallRoot 'gcm\git-credential-manager.exe')) -and
+                    ($env:Path -split ';') -contains (Join-Path $script:InstallRoot 'gcm'))
+                if ($capability) { return @{ Code = 0; Text = '3.0.1' } }
+                return @{ Code = 1; Text = '' }
+            }
+            if ($Arguments[0] -eq 'clone') {
+                Assert-TiitFixture ($Arguments[-2] -ceq $script:TiitOrigin) 'Clone was not targeted at the canonical origin.'
+                Assert-TiitFixture ($Environment['GIT_CONFIG_NOSYSTEM'] -eq '1' -and $Environment['GIT_CONFIG_GLOBAL'] -eq 'NUL') 'Clone trusts external Git URL rewrites.'
+                $script:Calls.Add('clone')
+                New-TiitFixtureCheckout $Arguments[-1] $script:FixtureSupported
+                return @{ Code = 0; Text = '' }
+            }
+            if ($Arguments[0] -eq '-C') {
+                $directory = $Arguments[1]
+                switch ($Arguments[2]) {
+                    'rev-parse' { return @{ Code = 0; Text = $directory } }
+                    { $_ -in 'config', 'remote' } {
+                        if ($script:ForeignOrigin) { return @{ Code = 0; Text = 'https://github.com/example/not-tiit.git' } }
+                        return @{ Code = 0; Text = $script:TiitOrigin }
+                    }
+                    'branch' { return @{ Code = 0; Text = $script:Branch } }
+                    'status' {
+                        if ($script:Dirty) { return @{ Code = 0; Text = ' M SOUL.md' } }
+                        return @{ Code = 0; Text = '' }
+                    }
+                    'ls-files' {
+                        if (Test-Path -LiteralPath (Join-Path $directory $Arguments[-1])) { return @{ Code = 0; Text = $Arguments[-1] } }
+                        return @{ Code = 1; Text = '' }
+                    }
+                }
+            }
+        }
+        throw 'Unexpected child process in installer fixture.'
+    }
+
+    function Register-TiitLaunch([string]$Root, [string]$Checkout) {
+        Assert-TiitFixture ($Root -eq $script:InstallRoot) 'Launcher target escaped fixture.'
+        $script:Calls.Add('shortcut')
+        $script:LaunchCheckout = $Checkout
+    }
+
+    function Write-TiitInstallStatus([string]$Message) {
+        Assert-TiitFixture ($Message -notmatch 'CANARY-CREDENTIAL') 'A raw process or exception escaped into the log.'
+        $script:LastMessage = $Message
+    }
+
+    Reset-TiitFixture 'new-install'
+    $script:GcmExists = $false
+    Assert-TiitFixture ((Invoke-TiitInstaller) -eq 0) "New installation failed: $script:LastMessage"
+    Assert-TiitFixture (($script:Calls -join ',') -match 'hermes-bootstrap\.ps1,bootstrap,gcm-win-(x64|arm64)-3\.0\.1\.zip,clone,updater,shortcut') 'First install did not complete dependency and clone steps.'
+    Assert-TiitFixture ($script:LaunchCheckout -eq $script:ManagedCheckout) 'Managed checkout did not reach the launcher.'
+    Assert-TiitFixture (@(Get-ChildItem -LiteralPath $script:InstallRoot -Directory -Filter 'install-*').Count -eq 0) 'A staging directory was left after successful install.'
+
+    $script:Calls.Clear()
+    $script:ProfileSource = $script:ManagedCheckout
+    Assert-TiitFixture ((Invoke-TiitInstaller) -eq 0) 'Repeat installation failed.'
+    Assert-TiitFixture (($script:Calls -join ',') -eq 'updater,shortcut') 'Repeat installation duplicated dependencies or the clone.'
+
+    $script:Calls.Clear()
+    $lock = [IO.File]::Open((Join-Path $script:InstallRoot 'install.lock'), 'Open', 'ReadWrite', 'None')
+    try { Assert-TiitFixture ((Invoke-TiitInstaller) -eq 1 -and $script:Calls.Count -eq 0) 'Concurrent installation was not stopped.' }
+    finally { $lock.Dispose() }
+
+    $script:Dirty = $true
+    Assert-TiitFixture ((Invoke-TiitInstaller) -eq 1 -and $script:Calls.Count -eq 0) 'Dirty checkout reached updater.'
+    $script:Dirty = $false
+    $script:Branch = 'feature'
+    Assert-TiitFixture ((Invoke-TiitInstaller) -eq 1 -and $script:Calls.Count -eq 0) 'Non-main checkout reached updater.'
+    $script:Branch = 'main'
+    $script:ForeignOrigin = $true
+    Assert-TiitFixture ((Invoke-TiitInstaller) -eq 1 -and $script:Calls.Count -eq 0) 'Foreign origin reached updater.'
+
+    Reset-TiitFixture 'local-data-fallback'
+    $script:FixtureLocalData = $env:LOCALAPPDATA
+    function Get-TiitWindowsLocalDataDirectory { $script:FixtureLocalData }
+    $env:LOCALAPPDATA = $null
+    Assert-TiitFixture ((Invoke-TiitInstaller) -eq 0 -and !$env:LOCALAPPDATA) 'Windows known-folder fallback did not prepare and restore LOCALAPPDATA.'
+
+    Reset-TiitFixture 'owner-source'
+    New-TiitFixtureFile $script:FixtureHermes
+    $script:ProfileSource = Join-Path $env:LOCALAPPDATA 'existing clone'
+    New-TiitFixtureCheckout $script:ProfileSource
+    Assert-TiitFixture ((Invoke-TiitInstaller) -eq 0 -and $script:LaunchCheckout -eq $script:ProfileSource) 'Owned profile source was not reused.'
+    Assert-TiitFixture (($script:Calls -join ',') -eq 'updater,shortcut') 'A second clone was created for an existing profile.'
+
+    Reset-TiitFixture 'foreign-profile'
+    New-TiitFixtureFile $script:FixtureHermes
+    $script:ProfileSource = 'https://github.com/example/foreign-profile.git'
+    Assert-TiitFixture ((Invoke-TiitInstaller) -eq 1 -and $script:Calls.Count -eq 0) 'A foreign profile was changed.'
+
+    Reset-TiitFixture 'foreign-directory'
+    $sentinel = Join-Path $script:InstallRoot 'foreign.txt'
+    New-TiitFixtureFile $sentinel 'keep'
+    Assert-TiitFixture ((Invoke-TiitInstaller) -eq 1 -and [IO.File]::ReadAllText($sentinel) -eq 'keep') 'Foreign installation files were changed.'
+    Assert-TiitFixture ($script:Calls.Count -eq 0) 'Foreign installation triggered dependency setup.'
+
+    Reset-TiitFixture 'old-hermes'
+    New-TiitFixtureFile $script:FixtureHermes
+    $script:Version = '0.23.3'
+    Assert-TiitFixture ((Invoke-TiitInstaller) -eq 1 -and $script:Calls.Count -eq 0) 'Existing incompatible Hermes was overwritten.'
+
+    Reset-TiitFixture 'missing-python'
+    New-TiitFixtureFile $script:FixtureHermes
+    $script:PythonExists = $false
+    Assert-TiitFixture ((Invoke-TiitInstaller) -eq 1 -and $script:Calls.Count -eq 0) 'Missing Hermes Python was accepted.'
+
+    Reset-TiitFixture 'bootstrap-fail'
+    $script:BootstrapCode = 29
+    Assert-TiitFixture ((Invoke-TiitInstaller) -eq 29) 'Hermes bootstrap failure code was lost.'
+    Assert-TiitFixture (($script:Calls -join ',') -eq 'hermes-bootstrap.ps1,bootstrap') 'Installation continued after Hermes failure.'
+
+    Reset-TiitFixture 'missing-gcm'
+    New-TiitFixtureFile $script:FixtureHermes
+    $script:GcmExists = $false
+    $script:GcmAssetFails = $true
+    Assert-TiitFixture ((Invoke-TiitInstaller) -eq 1 -and $script:Calls.Count -eq 1) 'GCM dependency failure was accepted.'
+
+    Reset-TiitFixture 'managed-git'
+    New-TiitFixtureFile $script:FixtureHermes
+    Remove-Item -LiteralPath $script:FixtureGit
+    New-TiitFixtureFile (Join-Path $env:HERMES_HOME 'tools\facts.json') '{"packages":{"git":{"entry":"git-fixture"}}}'
+    New-TiitFixtureFile (Join-Path $env:HERMES_HOME 'tools\git-fixture\cmd\git.exe')
+    Assert-TiitFixture ((Invoke-TiitInstaller) -eq 0 -and ($script:Calls -join ',') -eq 'clone,updater,shortcut') 'Managed Git alongside hermes-agent was not reused.'
+    Assert-TiitFixture $script:UsesManagedHermesGit 'Managed Git was recorded as a static dependency.'
+    $state = @{ managedHermesInstallDirectory = (Join-Path $env:HERMES_HOME 'hermes-agent') }
+    New-TiitFixtureFile (Join-Path $env:HERMES_HOME 'tools\facts.json') '{"packages":{"git":{"entry":"git-replaced"}}}'
+    $gitDirectory = Join-Path $env:HERMES_HOME 'tools\git-replaced\cmd'
+    New-TiitFixtureFile (Join-Path $gitDirectory 'git.exe')
+    Assert-TiitFixture ((Get-TiitLaunchPaths $state) -eq $gitDirectory) 'Launcher did not follow the current Hermes Git entry.'
+
+    Reset-TiitFixture 'portable-git'
+    New-TiitFixtureFile $script:FixtureHermes
+    Remove-Item -LiteralPath $script:FixtureGit
+    Assert-TiitFixture ((Invoke-TiitInstaller) -eq 0) 'Portable Git fallback did not work.'
+    Assert-TiitFixture (($script:Calls -join ',') -match '^PortableGit-.*\.7z\.exe,clone,updater,shortcut$') 'Portable Git fallback did not get its release.'
+
+    Reset-TiitFixture 'published-unsupported'
+    New-TiitFixtureFile $script:FixtureHermes
+    $script:FixtureSupported = $false
+    Assert-TiitFixture ((Invoke-TiitInstaller) -eq 1 -and ($script:Calls -join ',') -eq 'clone') 'Legacy published main reached profile setup.'
+    Assert-TiitFixture (!(Test-Path -LiteralPath $script:ManagedCheckout)) 'Unsupported clone was installed at the stable path.'
+
+    Reset-TiitFixture 'legacy-existing'
+    New-TiitFixtureFile $script:FixtureHermes
+    $script:ProfileSource = Join-Path $env:LOCALAPPDATA 'existing clone'
+    New-TiitFixtureCheckout $script:ProfileSource $false
+    $script:LegacyRemoteSupports = $true
+    Assert-TiitFixture ((Invoke-TiitInstaller) -eq 0) 'Legacy installed clone did not reach its existing updater.'
+    Assert-TiitFixture (($script:Calls -join ',') -eq 'published-runtime.ps1,updater,shortcut') 'Legacy clone was not updated by the normal entry point.'
+
+    Reset-TiitFixture 'updater-fail'
+    New-TiitFixtureFile $script:FixtureHermes
+    $script:UpdateCode = 31
+    Assert-TiitFixture ((Invoke-TiitInstaller) -eq 31 -and $script:Calls -notcontains 'shortcut') 'Updater failure did not propagate.'
+    Assert-TiitFixture (Test-Path -LiteralPath $script:ManagedCheckout -PathType Container) 'Installer lost a staged app required for retry.'
+
+    Write-Output 'Installer checks passed: fresh install, retry, lock, managed dependencies, conflicts, legacy upgrade, exit codes, and Windows integration.'
+} finally {
+    if (Test-Path -LiteralPath $script:FixtureRegistry) { Remove-Item -LiteralPath $script:FixtureRegistry -Force }
+    $env:LOCALAPPDATA = $oldLocalData
+    $env:HERMES_HOME = $oldHermesHome
+    $target = Get-Item -LiteralPath $fixtureRoot -Force -ErrorAction SilentlyContinue
+    if ($target -and (Split-Path -Parent $target.FullName) -eq $temp -and
+        $target.Name -match '^Hermes TIIT test [a-f0-9]{32}$' -and
+        !($target.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        Remove-Item -LiteralPath $target.FullName -Recurse -Force
+    }
+}

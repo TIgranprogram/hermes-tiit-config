@@ -3,14 +3,16 @@
 param(
     [switch]$Update,
     [switch]$CheckProfile,
-    [ValidateSet('Install', 'Chat', 'Nous', 'Model', 'Tools', 'Mcp', 'Gateway', 'Sync', 'Connect', 'SaveModel', 'EnableTool', 'DisableTool', 'Skills')]
+    [ValidateSet('Install', 'Chat', 'Nous', 'Model', 'Tools', 'Mcp', 'Gateway', 'Sync', 'Connect', 'SaveModel', 'EnableTool', 'DisableTool', 'EnableAllTools', 'Skills')]
     [string]$Action = 'Install',
     [ValidateSet(7, 30, 90)]
     [int]$Days = 30,
-    [ValidateSet('nous', 'openai-codex', 'openrouter', 'deepseek', 'anthropic')]
+    [ValidatePattern('\A(?-i:[a-z0-9][a-z0-9_-]{0,63})\z')]
     [string]$Provider,
     [ValidatePattern('^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,159}$')]
     [string]$ModelId,
+    [ValidatePattern('\A(?=[\p{L}\p{Nd} ._()@-]*[\p{L}\p{Nd}._()@-])[\p{L}\p{Nd} ._()@-]{1,48}\z')]
+    [string]$AccountLabel,
     [ValidateSet('web', 'terminal', 'file', 'memory', 'browser')]
     [string]$Tool,
     [switch]$Yolo,
@@ -18,6 +20,9 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+$runtimeResolver = Join-Path $PSScriptRoot 'runtime.ps1'
+if (!(Test-Path -LiteralPath $runtimeResolver -PathType Leaf)) { throw 'Не найден общий обработчик Python runtime.ps1.' }
+. $runtimeResolver
 if ([Console]::IsOutputRedirected -and [Console]::IsErrorRedirected) {
     [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 }
@@ -30,6 +35,71 @@ function Invoke-HermesChecked([string[]]$Command, [string]$Failure, [switch]$Qui
         & hermes @Command
     }
     if ($LASTEXITCODE -ne 0) { throw "$Failure (код Hermes: $LASTEXITCODE)." }
+}
+
+function Read-TiitModelLogin([string]$ProviderId, [string]$ProfileDirectory) {
+    try {
+        $accountsScript = Join-Path $PSScriptRoot 'accounts.ps1'
+        $shell = (Get-Process -Id $PID).Path
+        $probe = Invoke-TiitRuntimeProcess $shell @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+            '-File', $accountsScript, '-Action', 'Status', '-Provider', $ProviderId, '-ProfileDirectory', $ProfileDirectory) 70
+        if ($probe.Started -and !$probe.TimedOut -and $probe.ExitCode -eq 0) {
+            $status = ConvertFrom-Json -InputObject $probe.Stdout
+            if ($status.provider -ceq $ProviderId -and $status.state -cin 'saved', 'missing') { return $status }
+        }
+    } catch { }
+    throw 'Не удалось проверить сохранённый вход выбранного провайдера.'
+}
+
+function Enable-TiitBuiltinTools {
+    # Hermes's native writer drops no_mcp when saving the toolset selection.
+    $rawConfig = @(Invoke-HermesChecked @('-p', 'tiit', 'config', 'get', 'platform_toolsets.cli', '--json') `
+        'Не удалось проверить настройки инструментов CLI' -Quiet)
+    try { $saved = @(ConvertFrom-Json -InputObject ($rawConfig -join "`n")) } catch {
+        throw 'Не удалось прочитать настройки групп инструментов CLI.'
+    }
+    if ($saved -match '(?:^|["''\[\s,])no_mcp(?:$|["''\]\s,])') {
+        throw 'Hermes снимает блокировку MCP при массовом включении. Профиль tiit явно блокирует MCP, поэтому настройка групп не применена.'
+    }
+
+    # The same writer can clear global agent.disabled_toolsets and affect other platforms.
+    $rawRestrictions = @(Invoke-HermesChecked @('-p', 'tiit', 'config', 'get', 'agent.disabled_toolsets', '--json') `
+        'Не удалось проверить общие ограничения инструментов' -Quiet)
+    try { $restrictions = @(ConvertFrom-Json -InputObject ($rawRestrictions -join "`n")) } catch {
+        throw 'Не удалось прочитать общие ограничения инструментов.'
+    }
+    if (@($restrictions | Where-Object { $null -ne $_ -and [string]$_ -notmatch '^\s*(?:\[\s*\])?\s*$' }).Count) {
+        throw 'Массовое включение Hermes меняет общие ограничения для всех платформ. Общие ограничения сохранены, настройки CLI не изменены.'
+    }
+
+    # The installed CLI has no --all switch or JSON for tools list. Its separate built-in section
+    # reports the keys it can enable for this platform, without treating plugin or MCP rows as targets.
+    $escape = '\x1b\[[0-?]*[ -/]*[@-~]'
+    $listing = @(Invoke-HermesChecked @('-p', 'tiit', 'tools', 'list', '--platform', 'cli') `
+        'Не удалось получить список групп инструментов CLI' -Quiet) -replace $escape, ''
+    $header = [Array]::IndexOf([string[]]$listing, 'Built-in toolsets (cli):')
+    if ($header -lt 0) { throw 'Установленный Hermes не сообщил список встроенных групп CLI.' }
+    $toolsets = @(foreach ($line in ($listing | Select-Object -Skip ($header + 1))) {
+        if ($line -match '^(?:Plugin toolsets \(cli\)|MCP servers):\s*$') { break }
+        if (!$line.Trim() -or $line -match '^ {6}\S.* removed by agent\.disabled_toolsets:') { continue }
+        if ($line -cnotmatch '^ {2}\S+\s+(?:enabled|disabled)\s+(?<name>[a-z][a-z0-9_-]*)\s{2,}\S') {
+            throw 'Формат списка встроенных групп CLI изменился. Настройка групп не применена.'
+        }
+        $name = $Matches['name']
+        # Speech-to-text has a separate provider setting (stt.enabled), not a CLI group switch.
+        if ($name -ne 'stt') { $name }
+    })
+    if (!$toolsets.Count) { throw 'Hermes не сообщил группы CLI для включения.' }
+
+    $rawReceipt = @(Invoke-HermesChecked (@('-p', 'tiit', 'tools', 'enable', '--platform', 'cli') + $toolsets) `
+        'Не удалось включить встроенные группы инструментов CLI' -Quiet)
+    # Some Hermes versions print rejection details but still return an exit code of zero.
+    $receipt = [regex]::Match((($rawReceipt -join "`n") -replace $escape, ''), '(?m)^(?:\S+ )?Enabled: (?<names>[^\r\n]+)\r?$')
+    $confirmed = $receipt.Groups['names'].Value -split ',\s*'
+    if (!$receipt.Success -or $confirmed.Count -ne $toolsets.Count -or @(Compare-Object $toolsets $confirmed -CaseSensitive).Count) {
+        throw 'Hermes не подтвердил включение всех встроенных групп CLI.'
+    }
+    Write-Output ('Встроенные группы CLI включены для новых сеансов ({0}). Сервисы без нужного подключения останутся недоступны.' -f $toolsets.Count)
 }
 
 function Get-TiitProfileState([ref]$Path) {
@@ -80,32 +150,29 @@ function Install-TiitLearning([string]$ProfileDirectory) {
     $installDirectory = Join-Path (Split-Path -Parent $binDirectory) 'hermes-agent'
     $pythonPath = Get-TiitHermesPython $installDirectory
     if (!$pythonPath) {
-        $versionOutput = Invoke-HermesChecked @('--version') 'Не удалось определить расположение Hermes' -Quiet
-        $installMatch = [regex]::Match(($versionOutput -join "`n"), '(?m)^Install directory:\s*(?<path>.+?)\s*$')
-        if ($installMatch.Success) {
-            $installDirectory = $installMatch.Groups['path'].Value.Trim().Trim('"')
+        $reportedInstallDirectory = Get-TiitHermesInstallDirectory $hermesPath
+        if ($reportedInstallDirectory) {
+            $installDirectory = $reportedInstallDirectory
             $pythonPath = Get-TiitHermesPython $installDirectory
         }
     }
     if (!$pythonPath) { throw 'Не найден Python установленного Hermes для настройки обучения TIIT.' }
-    # Add the checkout used by the Windows launcher to isolated Python.
-    $invokeInstaller = "import runpy, sys; sys.path.insert(0, sys.argv.pop(1)); runpy.run_path(sys.argv.pop(1), run_name='__main__')"
+    # Match Hermes' launcher contract: boot from its checkout, then let hermes_bootstrap
+    # select the managed dependency generation before importing hermes_cli.
+    $pythonLayout = Get-TiitHermesPythonLayout $installDirectory $pythonPath
+    if ($pythonLayout -eq 'Managed' -and !(Test-Path -LiteralPath (Join-Path $installDirectory 'hermes_bootstrap.py') -PathType Leaf)) {
+        throw 'Не найден bootstrap Hermes для управляемого Python.'
+    }
+    $bootstrapMode = if ($pythonLayout -eq 'Managed') { 'required' } else { 'legacy' }
+    $invokeInstaller = Get-TiitHermesBootstrapCode
     $experienceScript = Join-Path $PSScriptRoot 'experience.ps1'
     $stableShell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
     $installerArgs = @('--profile', $ProfileDirectory)
     if ((Test-Path -LiteralPath $experienceScript -PathType Leaf) -and (Test-Path -LiteralPath $stableShell -PathType Leaf)) {
         $installerArgs += @('--experience-script', $experienceScript, '--powershell-path', $stableShell)
     }
-    & $pythonPath -I -B -c $invokeInstaller $installDirectory $installer @installerArgs
+    & $pythonPath -I -B -c $invokeInstaller $bootstrapMode $installDirectory $installer @installerArgs
     if ($LASTEXITCODE -ne 0) { throw 'Не удалось обновить настройки обучения TIIT.' }
-}
-
-function Get-TiitHermesPython([string]$InstallDirectory) {
-    if (!(Test-Path -LiteralPath (Join-Path $InstallDirectory 'hermes_cli\config.py') -PathType Leaf)) { return }
-    foreach ($relativePath in @('venv\Scripts\python.exe', '.venv\Scripts\python.exe')) {
-        $candidate = Join-Path $InstallDirectory $relativePath
-        if (Test-Path -LiteralPath $candidate -PathType Leaf) { return $candidate }
-    }
 }
 
 function Read-TiitSkillCatalog([int]$Days) {
@@ -116,11 +183,11 @@ function Read-TiitSkillCatalog([int]$Days) {
     $helper = Join-Path $PSScriptRoot 'skill-catalog.py'
     if (!(Test-Path -LiteralPath $helper -PathType Leaf)) { throw 'Не найден обработчик каталога навыков.' }
     $hermesPath = (Get-Command hermes -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
-    $installDirectory = Join-Path (Split-Path -Parent (Split-Path -Parent $hermesPath)) 'hermes-agent'
+    $installDirectory = Get-TiitHermesInstallDirectory $hermesPath
     $pythonPath = Get-TiitHermesPython $installDirectory
     if (!$pythonPath) {
-        $pythonPath = (Get-Command python, python3 -CommandType Application -ErrorAction SilentlyContinue |
-            Where-Object { $_.Source -notmatch '(?i)\\WindowsApps\\' } | Select-Object -First 1).Source
+        $systemPython = @(Get-TiitSystemPythonCandidates | Select-Object -First 1)
+        if ($systemPython.Count) { $pythonPath = $systemPython[0].Executable }
     }
     if (!$pythonPath) { throw 'Не найден Python для чтения каталога навыков.' }
 
@@ -221,7 +288,8 @@ $chatStarted = $false
 $chatReadyAfterTicks = [DateTime]::UtcNow.Ticks
 $experiencePath = Join-Path $PSScriptRoot 'experience.ps1'
 try {
-    Get-Command hermes -ErrorAction Stop | Out-Null
+    Initialize-TiitProcessEnvironment
+    if (!(Get-Command hermes -CommandType Application -ErrorAction SilentlyContinue)) { throw 'Hermes CLI не найден.' }
     if ($CheckProfile) {
         Write-Output (Get-TiitProfileState)
     } elseif ($Update) {
@@ -262,22 +330,30 @@ try {
             'Nous' { Invoke-HermesChecked @('-p', 'tiit', 'auth', 'add', 'nous', '--type', 'oauth') 'Не удалось завершить вход в Nous' }
             'Model' { Invoke-HermesChecked @('-p', 'tiit', 'model') 'Не удалось настроить модель' }
             'Tools' { Invoke-HermesChecked @('-p', 'tiit', 'setup', 'tools') 'Не удалось настроить инструменты' }
+            'EnableAllTools' { Enable-TiitBuiltinTools }
             'Connect' {
+                if ($AccountLabel -and $Provider -ne 'openai-codex') { throw 'Подпись нового аккаунта доступна для ChatGPT / Codex.' }
                 switch ($Provider) {
                     'nous' { Invoke-HermesChecked @('-p', 'tiit', 'auth', 'add', 'nous', '--type', 'oauth') 'Не удалось завершить вход в Nous' }
-                    'openai-codex' { Invoke-HermesChecked @('-p', 'tiit', 'auth', 'add', 'openai-codex', '--type', 'oauth', '--browser') 'Не удалось подключить ChatGPT / Codex' }
+                    'openai-codex' {
+                        $connect = @('-p', 'tiit', 'auth', 'add', 'openai-codex', '--type', 'oauth', '--browser')
+                        if ($AccountLabel) { $connect += "--label=$($AccountLabel.Trim())" }
+                        Invoke-HermesChecked $connect 'Не удалось подключить ChatGPT / Codex'
+                    }
                     default { throw 'Для подключения по API-ключу откройте мастер Hermes.' }
                 }
             }
             'SaveModel' {
                 if (!$Provider -or !$ModelId) { throw 'Выберите провайдера и укажите имя модели.' }
                 $rawConfig = Invoke-HermesChecked @('-p', 'tiit', 'config', 'get', 'model', '--json') 'Не удалось прочитать текущие настройки модели' -Quiet
-                $modelConfig = ConvertFrom-Json -InputObject ($rawConfig -join "`n")
+                try { $modelConfig = ConvertFrom-Json -InputObject ($rawConfig -join "`n") } catch {
+                    throw 'Не удалось разобрать сохранённые настройки модели.'
+                }
                 if ($modelConfig.provider -eq $Provider) {
                     Invoke-HermesChecked @('-p', 'tiit', 'config', 'set', 'model.default', $ModelId) 'Не удалось сохранить модель'
                 } elseif ($modelConfig -is [string] -and !$modelConfig -and $Provider -in 'nous', 'openai-codex') {
-                    $loginStatus = Invoke-HermesChecked @('-p', 'tiit', 'auth', 'status', $Provider) 'Не удалось проверить сохранённый вход' -Quiet
-                    if (!($loginStatus -match ('^' + [regex]::Escape($Provider) + ': logged in\b'))) {
+                    $loginStatus = Read-TiitModelLogin $Provider $profileDirectory
+                    if ($loginStatus.state -ne 'saved' -or $loginStatus.guest) {
                         throw 'Сначала войдите в аккаунт выбранного провайдера.'
                     }
                     # A single atomic CLI write into a blank model setting. No --force: existing routes stay protected.

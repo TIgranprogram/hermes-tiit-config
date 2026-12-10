@@ -5,7 +5,10 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$hermesPath = (Get-Command hermes -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+. (Join-Path $PSScriptRoot 'runtime.ps1')
+Initialize-TiitProcessEnvironment
+$hermesPath = (Get-Command hermes -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+if (!$hermesPath -and $Section -notin 'AuthNous', 'AuthCodex') { throw 'Hermes CLI не найден.' }
 
 function Read-HermesStatus([string[]]$Command) {
     $startInfo = New-Object System.Diagnostics.ProcessStartInfo
@@ -158,13 +161,21 @@ if ($Section -eq 'Paths') {
 
 if ($Section -in 'AuthNous', 'AuthCodex') {
     $providerId = if ($Section -eq 'AuthNous') { 'nous' } else { 'openai-codex' }
-    $line = Read-StatusField (Read-HermesStatus @('auth', 'status', $providerId)) $providerId ''
-    switch -Regex ($line) {
-        '^logged in\b' { 'Saved'; break }
-        '^logged out\b' { 'SignedOut'; break }
-        'free tier|guest' { 'Guest'; break }
-        default { 'Unknown' }
-    }
+    $authView = 'Unknown'
+    try {
+        $accountsScript = Join-Path $PSScriptRoot 'accounts.ps1'
+        $shell = (Get-Process -Id $PID).Path
+        $probe = Invoke-TiitRuntimeProcess $shell @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+            '-File', $accountsScript, '-Action', 'Status', '-Provider', $providerId) 70
+        if ($probe.Started -and !$probe.TimedOut -and $probe.ExitCode -eq 0) {
+            $status = ConvertFrom-Json -InputObject $probe.Stdout
+            if ($status.provider -ceq $providerId) {
+                if ($status.state -ceq 'missing') { $authView = 'SignedOut' }
+                elseif ($status.state -ceq 'saved') { $authView = if ($status.guest) { 'Guest' } else { 'Saved' } }
+            }
+        }
+    } catch { }
+    $authView
 }
 
 if ($Section -eq 'ModelSelection') {

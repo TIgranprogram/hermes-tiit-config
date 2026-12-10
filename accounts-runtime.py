@@ -1,0 +1,310 @@
+"""Read-only account metadata and a profile-owned Codex priority operation."""
+
+import argparse
+import json
+import os
+import re
+import sys
+import time
+from pathlib import Path
+
+
+CODEX = "openai-codex"
+PREFERENCE = "Основной аккаунт используется первым. Если он недоступен, Hermes может использовать другой."
+ROOT_POOL = "Аккаунты унаследованы из общего пула. Первый вход в tiit создаст собственный пул профиля."
+STRATEGY = "Основной аккаунт можно задать при стратегии fill_first. Текущая стратегия Hermes сохранена."
+API_VARS = {
+    "anthropic": ("ANTHROPIC_API_KEY", "ANTHROPIC_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"),
+    "openrouter": ("OPENROUTER_API_KEY",),
+    "deepseek": ("DEEPSEEK_API_KEY",),
+}
+ACCOUNT_ID = re.compile(r"[A-Za-z0-9_-]{1,64}\Z")
+
+
+def value_present(value):
+    return isinstance(value, str) and bool(value.strip())
+
+
+def read_store(path):
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
+        return {}
+    if not isinstance(data, dict):
+        raise ValueError("Invalid auth store")
+    return data
+
+
+def provider_rows(store, provider):
+    pool = store.get("credential_pool", {})
+    if not isinstance(pool, dict):
+        raise ValueError("Invalid pool")
+    rows = pool.get(provider, [])
+    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+        raise ValueError("Invalid credential rows")
+    return rows
+
+
+def provider_state(store, provider):
+    providers = store.get("providers", store.get("systems", {}))
+    if not isinstance(providers, dict):
+        raise ValueError("Invalid provider state")
+    name = "nous_portal" if provider == "nous" and "providers" not in store else provider
+    state = providers.get(name, {})
+    if not isinstance(state, dict):
+        raise ValueError("Invalid provider state")
+    return state
+
+
+def account_state(row, sole_credential):
+    if row.get("last_status") == "dead" or not value_present(row.get("access_token")):
+        return "needs_login"
+    if row.get("last_status") == "exhausted":
+        # An explicit epoch is the normal on-disk form. Other times and legacy rows
+        # without a reset use the installed runtime's own quota-window calculation.
+        until = row.get("last_error_reset_at")
+        if not isinstance(until, (float, int)):
+            from agent.credential_pool import PooledCredential, _exhausted_until
+            until = _exhausted_until(PooledCredential.from_dict(CODEX, row), sole_credential=sole_credential)
+        if until is not None and until > time.time():
+            return "cooling"
+    return "saved"
+
+
+def inherited_copy_ids(rows, root_rows):
+    # Hermes heals old clones on load_pool when local and root OAuth rows share an
+    # ID or a generation of the same grant. A copied row isn't an independent preference.
+    root_identity = {(key, row[key]) for row in root_rows if row.get("auth_type") == "oauth"
+                     for key in ("id", "access_token", "refresh_token") if value_present(row.get(key))}
+    return {row["id"] for row in rows if value_present(row.get("id"))
+            and any((key, row.get(key)) in root_identity for key in ("id", "access_token", "refresh_token")
+                    if value_present(row.get(key)))}
+
+
+def display_accounts(rows, provider, scope, strategy, writable, copied_ids=()):
+    accounts = []
+    seen = set()
+    secrets = {row[key] for row in rows for key in ("access_token", "refresh_token", "agent_key")
+               if value_present(row.get(key))}
+    ranks = [row.get("priority", 0) for row in rows]
+    if not all(type(rank) is int and rank >= 0 for rank in ranks):
+        raise ValueError("Invalid priorities")
+    first = min(ranks, default=None)
+    sole = sum(row.get("last_status") != "dead" for row in rows) <= 1
+    for row in rows:
+        if row.get("auth_type") != "oauth":
+            continue
+        account_id = row.get("id")
+        if not isinstance(account_id, str) or not ACCOUNT_ID.fullmatch(account_id) or account_id in secrets:
+            raise ValueError("Invalid account ID")
+        if account_id in seen:
+            raise ValueError("Ambiguous account ID")
+        seen.add(account_id)
+        label = row.get("label")
+        if not isinstance(label, str) or any(secret in label for secret in secrets):
+            label = ""
+        label = " ".join("".join(c if c.isprintable() else " " for c in label).split())[:80]
+        state = account_state(row, sole)
+        preferred = (strategy == "fill_first" and row.get("priority", 0) == first and ranks.count(first) == 1
+                     and account_id not in copied_ids)
+        accounts.append(dict(id=account_id, label=label or account_id, provider=provider, scope=scope,
+                             state=state, preferred=preferred,
+                             canPrefer=writable and scope == "profile" and strategy == "fill_first"
+                             and state == "saved" and account_id not in copied_ids))
+    return accounts
+
+
+def payload(provider, state, message, *, can_add=False, accounts=()):
+    return dict(provider=provider, state=state, message=message, canAdd=can_add,
+                canSelect=False, canPrefer=any(row["canPrefer"] for row in accounts), guest=False,
+                selectionMode="preferred" if provider == CODEX else "none", accounts=list(accounts))
+
+
+def inspect_accounts(action, profile, root, provider, *, supports_add, env_value, guest_active, strategy="unknown"):
+    if provider not in (CODEX, "nous", *API_VARS):
+        return payload(provider, "unknown" if action == "Status" else "unsupported",
+                       "Локальная проверка этого провайдера недоступна.")
+    if action == "List" and provider != CODEX:
+        return payload(provider, "unsupported", "Список отдельных аккаунтов поддерживается для ChatGPT / Codex.")
+    local = read_store(profile / "auth.json")
+    local_rows = provider_rows(local, provider)
+    state = provider_state(local, provider)
+    scope = "profile" if local_rows else "root"
+    root_store = read_store(root / "auth.json") if action == "List" or not local_rows or not state else {}
+    rows = local_rows or provider_rows(root_store, provider)
+    if not state:
+        state = provider_state(root_store, provider)
+    if action == "List":
+        copied_ids = inherited_copy_ids(local_rows, provider_rows(root_store, provider))
+        accounts = display_accounts(rows, provider, scope, strategy, supports_add, copied_ids)
+        message = ROOT_POOL if accounts and scope == "root" else STRATEGY if strategy != "fill_first" else PREFERENCE
+        if not accounts:
+            tokens = state.get("tokens")
+            if isinstance(tokens, dict) and value_present(tokens.get("access_token")):
+                message = "Вход ChatGPT сохранён без отдельного ID в пуле. Новый вход может добавить отдельную запись."
+            else:
+                message = "В пуле нет отдельных аккаунтов ChatGPT."
+        elif copied_ids:
+            message = "В профиле есть копия общей авторизации. Для отдельного аккаунта выполните новый вход."
+        return payload(provider, "saved" if accounts else "missing", message,
+                       can_add=supports_add, accounts=accounts)
+    guest = False
+    if provider == CODEX:
+        tokens = state.get("tokens", {})
+        if not isinstance(tokens, dict):
+            raise ValueError("Invalid token record")
+        saved = value_present(tokens.get("access_token")) and value_present(tokens.get("refresh_token"))
+        saved = saved or any(value_present(row.get("access_token")) for row in rows)
+    elif provider == "nous":
+        has_named_grant = any(row.get("auth_method") != "anonymous" and value_present(row.get("access_token"))
+                              for row in rows)
+        if state.get("auth_method") == "anonymous":
+            guest = guest_active(state) and not has_named_grant
+            saved = guest
+        else:
+            saved = any(value_present(state.get(key)) for key in ("access_token", "refresh_token"))
+        saved = saved or has_named_grant
+    else:
+        saved = any(value_present(row.get("access_token")) for row in rows)
+        for name in API_VARS[provider]:
+            value = env_value(name)
+            if value_present(value) and not value.lstrip().startswith("op://"):
+                saved = True
+                break
+    message = "Подключение сохранено локально." if saved else "Сохранённое подключение не найдено."
+    result = payload(provider, "saved" if saved else "missing", message,
+                     can_add=supports_add and (provider == CODEX or (provider == "nous" and not saved)))
+    result["guest"] = guest
+    return result
+
+
+def read_strategy(profile):
+    # load_config_readonly() creates profile directories and a last-known-good backup.
+    # For display read the single local setting and its managed override without touching either.
+    import hermes_yaml as yaml
+    from hermes_cli import managed_scope
+    try:
+        try:
+            config = yaml.safe_load((profile / "config.yaml").read_text(encoding="utf-8-sig")) or {}
+        except FileNotFoundError:
+            config = {}
+        strategy = "fill_first"
+        for source in (config, managed_scope.load_managed_config(strict=True)):
+            setting = source.get("credential_pool_strategies", {}).get(CODEX, strategy)
+            strategy = setting.strip().lower()
+        return strategy
+    except (OSError, ValueError, AttributeError, yaml.YAMLError):
+        return "unknown"
+
+
+def prefer_account(profile, account_id, scope, writable):
+    from agent.credential_pool import CredentialPool, PooledCredential
+    from hermes_cli import auth
+
+    if not writable or scope != "profile" or not ACCOUNT_ID.fullmatch(account_id or ""):
+        return False, "Выберите доступный аккаунт из собственного пула профиля tiit."
+    # Lock before checking ownership/identity. A deletion must never turn a numeric ID into
+    # an index or turn an empty local pool into a write to the inherited root pool.
+    if auth._auth_file_path().resolve() != (profile / "auth.json").resolve():
+        return False, "Не удалось подтвердить хранилище профиля tiit."
+    with auth._auth_store_lock():
+        raw = read_store(profile / "auth.json")
+        rows = provider_rows(raw, CODEX)
+        strategy = read_strategy(profile)
+        root_path = auth._global_auth_file_path()
+        if root_path is None or root_path.resolve() == (profile / "auth.json").resolve():
+            return False, "Не удалось подтвердить отдельное хранилище профиля tiit."
+        copied_ids = inherited_copy_ids(rows, provider_rows(read_store(root_path), CODEX))
+        selectable = display_accounts(rows, CODEX, "profile", strategy, writable, copied_ids)
+        match = next((row for row in selectable if row["id"] == account_id), None)
+        if not match:
+            return False, "Аккаунт больше не найден в профиле tiit."
+        if account_id in copied_ids:
+            return False, "Эта запись дублирует общую авторизацию. Добавьте собственный аккаунт профиля."
+        if strategy != "fill_first":
+            return False, STRATEGY
+        if not match["canPrefer"]:
+            return False, "Этот аккаунт сейчас недоступен. Проверьте вход или дождитесь окончания ограничения."
+        # Use the same native move_entry operation as auth priority; never run load_pool's
+        # heal/seed across the shared root just to move an existing, exact local ID.
+        entries = [PooledCredential.from_dict(CODEX, row) for row in rows]
+        ids = [entry.id for entry in entries]
+        if len(set(ids)) != len(rows) or any(entry.id != row.get("id") for entry, row in zip(entries, rows)):
+            return False, "Hermes не подтвердил однозначный список аккаунтов."
+        # The native writer may migrate older store formats. Defer that unrelated change
+        # to Hermes itself; moving a priority should preserve every existing credential.
+        if auth._load_auth_store().get("providers", {}) != raw.get("providers", {}):
+            return False, "Для изменения порядка сначала обновите формат подключений через Hermes."
+        for entry, original in zip(entries, rows):
+            serialized = entry.to_dict()
+            if any(serialized.get(key) != value for key, value in original.items()):
+                return False, "Текущая версия Hermes меняет формат этой записи. Порядок не изменён."
+        native = CredentialPool(CODEX, entries)
+        if native._strategy != "fill_first":
+            return False, STRATEGY
+        if match["preferred"]:
+            return True, PREFERENCE
+        native._persisted_token_pairs = auth._token_pairs_by_id(rows)
+        moved = native.move_entry(account_id, 0)
+        after = provider_rows(read_store(profile / "auth.json"), CODEX)
+        if (moved is None or moved.id != account_id or moved.priority != 0
+                or set(ids) != {row.get("id") for row in after}
+                or not any(row.get("id") == account_id and row.get("priority") == 0 for row in after)):
+            return False, "Hermes не подтвердил порядок аккаунтов. Обновите список."
+        return True, PREFERENCE
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("action", choices=["List", "Status", "Prefer"])
+    parser.add_argument("--provider", required=True)
+    parser.add_argument("--profile", type=Path)
+    parser.add_argument("--account-id")
+    parser.add_argument("--scope")
+    args = parser.parse_args()
+    provider = args.provider if re.fullmatch("[a-z0-9][a-z0-9_-]{0,63}", args.provider) else "unknown"
+    try:
+        from hermes_constants import get_default_hermes_root, named_profile_is_live
+
+        root = get_default_hermes_root()
+        profile = root / "profiles" / "tiit"
+        if args.profile and args.profile.resolve() != profile.resolve():
+            raise ValueError("Unexpected profile")
+        if not named_profile_is_live(profile):
+            result = payload(provider, "missing_profile" if args.action == "List" else "unknown",
+                             "Профиль tiit не установлен.")
+        else:
+            os.environ["HERMES_HOME"] = str(profile)
+            from hermes_cli import __version__
+            from hermes_cli.anon_auth import free_inference_active
+            from hermes_cli.config import get_env_value_prefer_dotenv
+            from hermes_cli.profile_distribution import read_manifest
+            manifest = read_manifest(profile)
+            owned = bool(manifest and manifest.source and Path(manifest.source).is_absolute()
+                         and Path(manifest.source).resolve() == Path(__file__).resolve().parent)
+            writable = __version__ == "0.23.6" and owned
+            if args.action == "Prefer":
+                if provider == CODEX:
+                    ok, message = prefer_account(profile, args.account_id, args.scope, writable)
+                else:
+                    ok, message = False, "Этот провайдер не поддерживает выбор основного аккаунта."
+            action = "List" if args.action == "Prefer" else args.action
+            strategy = read_strategy(profile) if action == "List" and provider == CODEX else "unknown"
+            result = inspect_accounts(action, profile, root, provider, supports_add=writable, strategy=strategy,
+                                      env_value=get_env_value_prefer_dotenv, guest_active=free_inference_active)
+            if action == "List" and provider == CODEX and not writable:
+                result["message"] = ("Изменения доступны из пульта, которому принадлежит профиль tiit." if not owned
+                                     else "Изменение приоритета проверено в Hermes 0.23.6. Сейчас доступен просмотр.")
+            if args.action == "Prefer":
+                result.update(ok=ok, message=message)
+    except Exception:
+        # Native diagnostic text can contain credential material. Only return fixed messages to the UI.
+        result = payload(provider, "unknown", "Не удалось прочитать локальные данные подключения.")
+    if args.action == "Prefer":
+        result.setdefault("ok", False)
+    print(json.dumps(result, ensure_ascii=True, separators=(",", ":")))
+    return int(result.get("ok") is False)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

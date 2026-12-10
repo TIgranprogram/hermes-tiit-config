@@ -299,7 +299,7 @@ $skillCatalogWatch.Add_Tick({
     }
 })
 $skillCatalogWatch.Start()
-$form.Add_FormClosing({
+$form.Add_FormClosed({
     $skillCatalogWatch.Stop()
     $skillCatalogWatch.Dispose()
     if ($skillCatalogState.Process) { $skillCatalogState.Process.Dispose() }

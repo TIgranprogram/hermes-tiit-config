@@ -132,7 +132,7 @@ switch ($argv[1]) {
     [IO.File]::WriteAllText((Join-Path $fakeBin 'hermes.cmd'), $shim, [Text.Encoding]::ASCII)
     $env:PATH = $fakeBin + ';' + $originalPath
 
-    foreach ($relative in @('setup.ps1', 'update.ps1', 'distribution.yaml', 'config.yaml', 'SOUL.md', 'AGENTS.md')) {
+    foreach ($relative in @('setup.ps1', 'runtime.ps1', 'update.ps1', 'distribution.yaml', 'config.yaml', 'SOUL.md', 'AGENTS.md')) {
         Copy-Item -LiteralPath (Join-Path $repoRoot $relative) -Destination (Join-Path $seed $relative)
     }
     $seedSkill = Join-Path $seed 'skills/project-start'

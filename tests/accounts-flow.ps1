@@ -1,0 +1,122 @@
+﻿#requires -Version 5.1
+$ErrorActionPreference = 'Stop'
+$repo = Split-Path -Parent $PSScriptRoot
+$tempParent = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\')
+$fixture = Join-Path $tempParent ('TIIT account flow ' + [guid]::NewGuid().ToString('N'))
+$originalPath = $env:Path
+$originalTest = $env:TIIT_TEST_INSTALLED_ACCOUNTS
+$originalRepo = $env:TIIT_ACCOUNTS_TEST_REPO
+$originalRoot = $env:TIIT_ACCOUNTS_TEST_ROOT
+$utf8 = [Text.UTF8Encoding]::new($true)
+
+function Assert-AccountFlow($Condition, [string]$Message) {
+    if (!$Condition) { throw $Message }
+}
+
+function Invoke-AccountFacade([string]$Script, [string[]]$Options, [int]$ExpectedCode) {
+    $processResult = Invoke-TiitRuntimeProcess (Get-Process -Id $PID).Path (
+        @('-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $Script) + $Options) 60
+    Assert-AccountFlow ($processResult.ExitCode -eq $ExpectedCode -and !$processResult.Stderr -and
+        $processResult.Stdout.Trim() -notmatch '[\r\n]|synthetic-secret') 'Account facade leaked data, failed, or timed out.'
+    return ConvertFrom-Json -InputObject $processResult.Stdout
+}
+
+try {
+    . (Join-Path $repo 'runtime.ps1')
+    [void][IO.Directory]::CreateDirectory($fixture)
+    $app = Join-Path $fixture 'checkout with spaces'
+    $bin = Join-Path $fixture 'bin'
+    [void][IO.Directory]::CreateDirectory($app)
+    [void][IO.Directory]::CreateDirectory($bin)
+    $facade = Join-Path $app 'accounts.ps1'
+    Copy-Item -LiteralPath (Join-Path $repo 'accounts.ps1') -Destination $facade
+    [IO.File]::WriteAllText((Join-Path $bin 'hermes.cmd'), '@exit /b 99', [Text.Encoding]::ASCII)
+    $env:Path = "$bin;$originalPath"
+    [IO.File]::WriteAllText((Join-Path $app 'runtime.ps1'), @'
+function Initialize-TiitProcessEnvironment {}
+function Get-TiitHermesInstallDirectory($Executable) { return $PSScriptRoot }
+function Get-TiitHermesPython($InstallDirectory) { return 'synthetic Python' }
+function Get-TiitHermesPythonLayout($InstallDirectory, $Executable) { return 'Managed' }
+function Get-TiitHermesBootstrapCode { return 'bootstrap' }
+function Invoke-TiitRuntimeProcess($FileName, $Arguments, $TimeoutSeconds) {
+    if ($FileName -cne 'synthetic Python' -or $Arguments[0] -cne '-I' -or $Arguments[6] -cne 'required' -or
+        $Arguments[7] -ne $PSScriptRoot -or $Arguments[8] -ne (Join-Path $PSScriptRoot 'accounts-runtime.py')) {
+        throw 'Unexpected runtime contract'
+    }
+    $result = @{provider='openai-codex';state='saved';canSelect=$false;canPrefer=$true;canAdd=$true;accounts=@()}
+    $code = 0
+    if ($Arguments[9] -eq 'Prefer') {
+        $result.ok = $Arguments -ccontains '--account-id=beta' -and $Arguments[-1] -ceq 'profile'
+        $code = [int](!$result.ok)
+    }
+    return @{Started=$true;TimedOut=$false;ExitCode=$code;Stdout=($result | ConvertTo-Json -Compress);Stderr='synthetic-secret'}
+}
+'@, $utf8)
+    $listed = Invoke-AccountFacade $facade @('-Action','List') 0
+    Assert-AccountFlow ($listed.state -eq 'saved' -and $listed.canPrefer -and !$listed.canSelect) 'List capabilities changed.'
+    $preferred = Invoke-AccountFacade $facade @('-Action','Prefer','-AccountId','beta','-AccountScope','profile') 0
+    Assert-AccountFlow ($preferred.ok) 'Profile account preference did not reach the runtime.'
+    $refused = Invoke-AccountFacade $facade @('-Action','Prefer','-AccountId','beta','-AccountScope','root') 1
+    Assert-AccountFlow (!$refused.ok) 'Root preference was reported as saved.'
+
+    $env:Path = $originalPath
+    Initialize-TiitProcessEnvironment
+    $installed = Get-TiitHermesInstallDirectory
+    $python = Get-TiitHermesPython $installed
+    if ($python -and (Test-Path -LiteralPath (Join-Path $installed 'install-stamp.json'))) {
+        $stamp = [IO.File]::ReadAllText((Join-Path $installed 'install-stamp.json')) | ConvertFrom-Json
+        if ($stamp.baseVersion -eq '0.23.6') {
+            $env:TIIT_ACCOUNTS_TEST_ROOT = Join-Path $fixture '.hermes'
+            $env:TIIT_ACCOUNTS_TEST_REPO = $repo
+            [void][IO.Directory]::CreateDirectory($env:TIIT_ACCOUNTS_TEST_ROOT)
+            $env:TIIT_TEST_INSTALLED_ACCOUNTS = '1'
+            $mode = if ((Get-TiitHermesPythonLayout $installed $python) -eq 'Managed') { 'required' } else { 'legacy' }
+            & $python -I -B -c (Get-TiitHermesBootstrapCode) $mode $installed (Join-Path $PSScriptRoot 'test_accounts_runtime.py')
+            Assert-AccountFlow ($LASTEXITCODE -eq 0) 'Installed Hermes gateway preference regression failed.'
+            # Bootstrap the existing installation first. Starting Hermes with a brand new data root
+            # can provision dependencies into it before our account helper has even been imported.
+            Copy-Item -LiteralPath (Join-Path $repo 'accounts-runtime.py') -Destination $app
+            [IO.File]::WriteAllText((Join-Path $app 'runtime.ps1'), @'
+. (Join-Path $env:TIIT_ACCOUNTS_TEST_REPO 'runtime.ps1')
+$upstreamBootstrap = Get-TiitHermesBootstrapCode
+function Get-TiitHermesBootstrapCode {
+    return $upstreamBootstrap.Replace('script = sys.argv.pop(1)', "os.environ['HERMES_HOME'] = os.environ['TIIT_ACCOUNTS_TEST_ROOT']; script = sys.argv.pop(1)")
+}
+'@, $utf8)
+            $missing = Invoke-AccountFacade $facade @('-Action','List') 0
+            Assert-AccountFlow ($missing.state -eq 'missing_profile' -and !$missing.canPrefer) 'Missing profile was materialized.'
+
+            $profile = Join-Path $env:TIIT_ACCOUNTS_TEST_ROOT 'profiles\tiit'
+            [void][IO.Directory]::CreateDirectory($profile)
+            [IO.File]::WriteAllText((Join-Path $profile 'config.yaml'), '{}', $utf8)
+            $manifest = @{name='tiit';source=$app;version='0.6.0'} | ConvertTo-Json -Compress
+            [IO.File]::WriteAllText((Join-Path $profile 'distribution.yaml'), $manifest, $utf8)
+            $store = @{version=1; providers=@{};credential_pool=@{'openai-codex'=@(
+                @{id='alpha';label='Alpha';source='manual:loopback_pkce';priority=0;auth_type='oauth';access_token='synthetic-secret-A';refresh_token='grant-alpha'},
+                @{id='beta';label='Beta';source='manual:loopback_pkce';priority=1;auth_type='oauth';access_token='synthetic-secret-B';refresh_token='grant-beta'}
+            )}}
+            $storePath = Join-Path $profile 'auth.json'
+            [IO.File]::WriteAllText($storePath, ($store | ConvertTo-Json -Depth 6), $utf8)
+            $fingerprint = (Get-FileHash -LiteralPath $storePath).Hash
+            $listed = Invoke-AccountFacade $facade @('-Action','List','-ProfileDirectory',$profile) 0
+            Assert-AccountFlow ($listed.canPrefer -and $listed.accounts.Count -eq 2 -and
+                (Get-FileHash -LiteralPath $storePath).Hash -eq $fingerprint) 'Native listing changed the store or lost accounts.'
+            $preferred = Invoke-AccountFacade $facade @('-Action','Prefer','-AccountId','beta','-AccountScope','profile') 0
+            Assert-AccountFlow ($preferred.ok -and @($preferred.accounts | Where-Object preferred)[0].id -eq 'beta') 'Native preference was not confirmed.'
+            Write-Output 'Installed Hermes gateway and account facade passed against synthetic stores.'
+        }
+    } else {
+        Write-Output 'Installed Hermes regression skipped (managed runtime unavailable).'
+    }
+    Write-Output 'Account facade contract passed.'
+} finally {
+    $env:Path = $originalPath
+    $env:TIIT_TEST_INSTALLED_ACCOUNTS = $originalTest
+    $env:TIIT_ACCOUNTS_TEST_ROOT = $originalRoot
+    $env:TIIT_ACCOUNTS_TEST_REPO = $originalRepo
+    $resolvedFixture = [IO.Path]::GetFullPath($fixture)
+    if ([IO.Path]::GetDirectoryName($resolvedFixture) -eq $tempParent -and
+        [IO.Path]::GetFileName($resolvedFixture) -match '^TIIT account flow [a-f0-9]{32}$' -and (Test-Path -LiteralPath $resolvedFixture)) {
+        Remove-Item -LiteralPath $resolvedFixture -Recurse -Force
+    }
+}

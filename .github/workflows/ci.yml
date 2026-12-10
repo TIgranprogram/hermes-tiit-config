@@ -24,6 +24,12 @@ jobs:
         shell: pwsh
         run: ./tests/update-flow.ps1
 
+      - name: Resolve managed Python and validate installer (PowerShell 7)
+        shell: pwsh
+        run: |
+          ./tests/runtime-discovery.ps1
+          ./tests/installer-flow.ps1
+
       - name: Run private experience transfer regression (PowerShell 7)
         shell: pwsh
         run: ./tests/experience-flow.ps1
@@ -31,6 +37,18 @@ jobs:
       - name: Run isolated panel startup regression (PowerShell 7)
         shell: pwsh
         run: ./tests/panel-startup.ps1
+
+      - name: Run preparation workflow regression (PowerShell 7)
+        shell: pwsh
+        run: ./tests/prepare-flow.ps1
+
+      - name: Run tool configuration regression (PowerShell 7)
+        shell: pwsh
+        run: ./tests/tools-flow.ps1
+
+      - name: Run account configuration regression (PowerShell 7)
+        shell: pwsh
+        run: ./tests/accounts-flow.ps1
 
       - name: Run learning and first-chat sync regression (PowerShell 7)
         shell: pwsh
@@ -49,6 +67,16 @@ jobs:
         shell: powershell
         run: .\tests\update-flow.ps1
 
+      - name: Resolve managed Python and validate installer (Windows PowerShell 5.1)
+        shell: powershell
+        run: |
+          .\tests\runtime-discovery.ps1
+          .\tests\installer-flow.ps1
+
+      - name: Build Windows installer
+        shell: powershell
+        run: .\packaging\build.ps1
+
       - name: Run private experience transfer regression (Windows PowerShell 5.1)
         shell: powershell
         run: .\tests\experience-flow.ps1
@@ -56,6 +84,18 @@ jobs:
       - name: Run isolated panel startup regression (Windows PowerShell 5.1)
         shell: powershell
         run: .\tests\panel-startup.ps1
+
+      - name: Run preparation workflow regression (Windows PowerShell 5.1)
+        shell: powershell
+        run: .\tests\prepare-flow.ps1
+
+      - name: Run tool configuration regression (Windows PowerShell 5.1)
+        shell: powershell
+        run: .\tests\tools-flow.ps1
+
+      - name: Run account configuration regression (Windows PowerShell 5.1)
+        shell: powershell
+        run: .\tests\accounts-flow.ps1
 
       - name: Run learning and first-chat sync regression (Windows PowerShell 5.1)
         shell: powershell
@@ -92,6 +132,10 @@ jobs:
         shell: pwsh
         run: python -B -m unittest discover -s tests -p test_learning.py
 
+      - name: Run account metadata tests
+        shell: pwsh
+        run: python -B -m unittest discover -s tests -p test_accounts_runtime.py
+
       - name: Compile TIIT learning modules
         shell: pwsh
         run: python -B -c "from pathlib import Path; import ast; [ast.parse(Path(p).read_text(encoding='utf-8'), filename=p) for p in ('learning-profile.py','skill-catalog.py','plugins/tiit-learning/__init__.py','tests/test_learning.py')]"
@@ -114,7 +158,7 @@ jobs:
               print(f"Validated {name}")
 
           manifest = yaml.safe_load(Path("distribution.yaml").read_text(encoding="utf-8-sig"))
-          if manifest.get("version") != "0.5.0":
+          if manifest.get("version") != "0.6.0":
               raise SystemExit(f"unexpected distribution version: {manifest.get('version')!r}")
           expected_owned = ["SOUL.md", "config.yaml", "skills/project-start", "plugins/tiit-learning/__init__.py", "plugins/tiit-learning/plugin.yaml", "distribution.yaml"]
           owned = manifest.get("distribution_owned")
@@ -130,7 +174,9 @@ jobs:
               ".git", "AGENTS.md", "README.md", "LEAK-CANARY.txt",
               "experience.ps1", "experience-data.py", "docs/private-003.md",
               "learning-profile.py", "skill-catalog.py", "panel-skills.ps1",
-              "docs/learning-005.md", "tests/test_learning.py", "tests/learning-flow.ps1"
+              "docs/learning-005.md", "tests/test_learning.py", "tests/learning-flow.ps1",
+              "prepare.ps1", "tests/prepare-flow.ps1", "tests/tools-flow.ps1",
+              "accounts.ps1", "accounts-runtime.py", "tests/accounts-flow.ps1", "tests/test_accounts_runtime.py"
           }
           if excluded.intersection(owned):
               raise SystemExit("repository-only or test data appears in the profile allowlist")

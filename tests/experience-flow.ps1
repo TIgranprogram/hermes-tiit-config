@@ -13,6 +13,16 @@ if (!(Test-Path -LiteralPath $runner)) { $runner = (Get-Process -Id $PID).Path }
 $oldLocalAppData = $env:LOCALAPPDATA
 $oldPath = $env:PATH
 
+# Give the isolated child process the installed Hermes Python only when this test host has it.
+# The test data still lives exclusively in TEMP; the real profile is never opened.
+. (Join-Path $sourceRepo 'runtime.ps1')
+$testHermes = Get-Command hermes -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+if ($testHermes) {
+    $testInstall = Get-TiitHermesInstallDirectory $testHermes.Source
+    $testPython = if ($testInstall) { Get-TiitHermesPython $testInstall } else { $null }
+    if ($testPython) { $env:PATH = (Split-Path -Parent $testHermes.Source) + ';' + (Split-Path -Parent $testPython) + ';' + $oldPath }
+}
+
 function Invoke-TestGit([string]$Directory, [string[]]$Arguments) {
     $output = & git -c core.autocrlf=false -c core.longpaths=true -C $Directory @Arguments 2>&1
     if ($LASTEXITCODE -ne 0) { throw "Git fixture command failed ($LASTEXITCODE)." }
@@ -60,6 +70,7 @@ try {
     Invoke-TestGit $seed @('push','-q',$origin,'HEAD:main') | Out-Null
 
     Copy-Item -LiteralPath (Join-Path $sourceRepo 'experience-data.py') -Destination $app
+    Copy-Item -LiteralPath (Join-Path $sourceRepo 'runtime.ps1') -Destination $app
     Copy-Item -LiteralPath (Join-Path $sourceRepo 'skills') -Destination $app -Recurse
     $production = Get-Content -LiteralPath (Join-Path $sourceRepo 'experience.ps1') -Raw
     $tokens = $null; $parseErrors = $null

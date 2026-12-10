@@ -4,6 +4,7 @@ param()
 
 $ErrorActionPreference = 'Stop'
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+. (Join-Path $repoRoot 'prepare.ps1')
 $temporaryRoot = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\') + '\'
 $testRoot = Join-Path $temporaryRoot ('hermes-tiit-learning-' + [guid]::NewGuid().ToString('N'))
 $distribution = Join-Path $testRoot 'fixture distribution'
@@ -15,7 +16,7 @@ function Assert-True([bool]$Condition, [string]$Message) {
     if (!$Condition) { throw $Message }
 }
 
-function Invoke-ChatFixture([string]$Mode) {
+function Invoke-ChatFixture([string]$Mode, [string]$ProviderId = 'openai-codex') {
     $state = Join-Path $testRoot $Mode
     $profile = Join-Path $state 'profile'
     $skills = Join-Path $profile 'skills'
@@ -28,7 +29,7 @@ function Invoke-ChatFixture([string]$Mode) {
 
     $startInfo = New-Object Diagnostics.ProcessStartInfo
     $startInfo.FileName = $engine
-    $startInfo.Arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}" -Action Chat -Provider openai-codex -ModelId fixture-model' -f (Join-Path $distribution 'setup.ps1')
+    $startInfo.Arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}" -Action Chat -Provider {1} -ModelId fixture-model' -f (Join-Path $distribution 'setup.ps1'), $ProviderId
     $startInfo.WorkingDirectory = $project
     $startInfo.UseShellExecute = $false
     $startInfo.CreateNoWindow = $true
@@ -39,6 +40,7 @@ function Invoke-ChatFixture([string]$Mode) {
     $startInfo.EnvironmentVariables['TIIT_LEARNING_TEST_DISTRIBUTION'] = $distribution
     $startInfo.EnvironmentVariables['TIIT_LEARNING_TEST_STATE'] = $state
     $startInfo.EnvironmentVariables['TIIT_LEARNING_TEST_MODE'] = $Mode
+    $startInfo.EnvironmentVariables['TIIT_LEARNING_TEST_PROVIDER'] = $ProviderId
     $process = [Diagnostics.Process]::Start($startInfo)
     try {
         $stdout = $process.StandardOutput.ReadToEndAsync()
@@ -56,7 +58,7 @@ function Invoke-ChatFixture([string]$Mode) {
     Assert-True (Test-Path -LiteralPath $snapshotPath -PathType Leaf) "${Mode}: Hermes did not start."
     $snapshot = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($snapshotPath))
     Assert-True ($snapshot.local -and $snapshot.requested -and $snapshot.correctFolder -and $snapshot.correctModel) "${Mode}: local profile, startup sync request, workspace or model did not reach Hermes."
-    Assert-True ($snapshot.imported -eq ($Mode -eq 'online')) "${Mode}: skill visibility at Hermes startup did not match sync outcome."
+    Assert-True ($snapshot.imported -eq ($Mode -ne 'offline')) "${Mode}: skill visibility at Hermes startup did not match sync outcome."
 
     $queued = Join-Path $state 'after-chat.queued'
     $wait = [Diagnostics.Stopwatch]::StartNew()
@@ -78,11 +80,49 @@ function Invoke-ChatFixture([string]$Mode) {
     }
 }
 
+function Invoke-AccountFixture([string]$Mode, [string]$Script, [string[]]$Options, [int]$ExpectedCode) {
+    $state = Join-Path $testRoot $Mode
+    $profile = Join-Path $state 'profile'
+    [void][IO.Directory]::CreateDirectory($profile)
+    [IO.File]::WriteAllText((Join-Path $profile 'distribution.yaml'), 'name: tiit')
+    $environment = @{
+        Path = "$fakeBin;$env:Path"
+        TIIT_LEARNING_TEST_ENGINE = $engine
+        TIIT_LEARNING_TEST_DISTRIBUTION = $distribution
+        TIIT_LEARNING_TEST_STATE = $state
+        TIIT_LEARNING_TEST_MODE = $Mode
+    }
+    $result = Invoke-TiitPrepareScript $engine (Join-Path $distribution $Script) 25 $environment $Options
+    Assert-True ($result.Code -eq $ExpectedCode) "$Mode returned exit $($result.Code). $($result.ErrorText)"
+    Assert-True (!(Test-Path -LiteralPath (Join-Path $state 'unexpected-hermes'))) "$Mode ran an unexpected Hermes command."
+    [pscustomobject]@{ Directory = $state; Text = $result.Text }
+}
+
 try {
     foreach ($directory in @($testRoot, $distribution, $fakeBin, $project)) {
         New-Item -ItemType Directory -Path $directory -Force | Out-Null
     }
     Copy-Item -LiteralPath (Join-Path $repoRoot 'setup.ps1') -Destination $distribution
+    Copy-Item -LiteralPath (Join-Path $repoRoot 'runtime.ps1') -Destination $distribution
+    Copy-Item -LiteralPath (Join-Path $repoRoot 'status.ps1') -Destination $distribution
+    @'
+param([string]$Action, [string]$Provider, [string]$ProfileDirectory)
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+$mode = $env:TIIT_LEARNING_TEST_MODE
+$state = $env:TIIT_LEARNING_TEST_STATE
+if ($Action -ne 'Status' -or $args.Count -or
+    ($mode -like 'save-*' -and $ProfileDirectory -ne (Join-Path $state 'profile'))) { exit 3 }
+[IO.File]::WriteAllText((Join-Path $state 'account-probe'), "$Action $Provider")
+$login = switch ($mode) {
+    'save-missing' { 'missing' }
+    'status-missing' { 'missing' }
+    'save-unknown' { 'unknown' }
+    'status-unknown' { 'unknown' }
+    default { 'saved' }
+}
+[Console]::Out.WriteLine((@{provider=$Provider; state=$login; guest=$mode -like '*-guest'} | ConvertTo-Json -Compress))
+'@ | Set-Content -LiteralPath (Join-Path $distribution 'accounts.ps1') -Encoding UTF8
     @'
 $state = $env:TIIT_LEARNING_TEST_STATE
 $profile = Join-Path $state 'profile'
@@ -95,7 +135,21 @@ if ($arguments[0] -eq 'profile' -and $arguments[1] -eq 'info') {
     "Source: $env:TIIT_LEARNING_TEST_DISTRIBUTION"
     exit 0
 }
+if (($arguments -join ' ') -eq '-p tiit config get model --json') {
+    if ($env:TIIT_LEARNING_TEST_MODE -eq 'save-other-provider') { '{"provider":"qwen-oauth","default":"previous-fixture-model"}' }
+    else { '""' }
+    exit 0
+}
+if (($arguments | Select-Object -First 4) -join ' ' -eq '-p tiit config set') {
+    [IO.File]::WriteAllText((Join-Path $state 'applied-model'), (($arguments | Select-Object -Skip 4) -join ' '))
+    exit 0
+}
+if (($arguments | Select-Object -First 8) -join ' ' -eq '-p tiit auth add openai-codex --type oauth --browser') {
+    [IO.File]::WriteAllText((Join-Path $state 'account-label'), [string]$arguments[8])
+    exit 0
+}
 if ($arguments[0] -ne '-p' -or $arguments[1] -ne 'tiit' -or $arguments[2] -ne '--cli') {
+    [IO.File]::WriteAllText((Join-Path $state 'unexpected-hermes'), ($arguments -join ' '))
     [Console]::Error.WriteLine('Unexpected Hermes operation in the isolated fixture.')
     exit 2
 }
@@ -105,7 +159,7 @@ $skills = Join-Path $profile 'skills'
     imported = Test-Path -LiteralPath (Join-Path $skills 'imported-fixture/SKILL.md') -PathType Leaf
     requested = Test-Path -LiteralPath (Join-Path $state 'before-chat.started') -PathType Leaf
     correctFolder = ($arguments[3] -eq '--in' -and $arguments[4] -eq (Get-Location).ProviderPath)
-    correctModel = ($arguments[5] -eq '--provider' -and $arguments[6] -eq 'openai-codex' -and
+    correctModel = ($arguments[5] -eq '--provider' -and $arguments[6] -eq $env:TIIT_LEARNING_TEST_PROVIDER -and
                     $arguments[7] -eq '--model' -and $arguments[8] -eq 'fixture-model')
 } | ConvertTo-Json -Compress | Set-Content -LiteralPath (Join-Path $state 'chat-start.json') -Encoding UTF8
 [IO.File]::WriteAllText((Join-Path $state 'chat-completed'), 'completed')
@@ -143,6 +197,39 @@ exit 0
 
     Invoke-ChatFixture 'online'
     Invoke-ChatFixture 'offline'
+    Invoke-ChatFixture 'other-provider' 'qwen-oauth'
+
+    $saveOptions = @('-Action', 'SaveModel', '-Provider', 'openai-codex', '-ModelId', 'fixture-model')
+    $account = Invoke-AccountFixture 'save-saved' 'setup.ps1' $saveOptions 0
+    Assert-True ((Get-Content -LiteralPath (Join-Path $account.Directory 'account-probe')) -eq 'Status openai-codex' -and
+        (Get-Content -LiteralPath (Join-Path $account.Directory 'applied-model')) -match '^model .*openai-codex.+fixture-model') 'First model did not use the read-only account facade.'
+    foreach ($unconfirmed in 'save-missing', 'save-unknown', 'save-guest') {
+        $options = if ($unconfirmed -eq 'save-guest') { @('-Action', 'SaveModel', '-Provider', 'nous', '-ModelId', 'fixture-model') }
+            else { $saveOptions }
+        $account = Invoke-AccountFixture $unconfirmed 'setup.ps1' $options 1
+        Assert-True (!(Test-Path -LiteralPath (Join-Path $account.Directory 'applied-model'))) "$unconfirmed changed the model."
+    }
+    $account = Invoke-AccountFixture 'save-other-provider' 'setup.ps1' @('-Action','SaveModel','-Provider','qwen-oauth','-ModelId','fixture-model') 0
+    Assert-True ((Get-Content -LiteralPath (Join-Path $account.Directory 'applied-model')) -eq 'model.default fixture-model' -and
+        !(Test-Path -LiteralPath (Join-Path $account.Directory 'account-probe'))) 'An existing provider could not save a model without changing its route.'
+
+    $label = 'Work Codex (secondary)'
+    $account = Invoke-AccountFixture 'label' 'setup.ps1' @('-Action','Connect','-Provider','openai-codex','-AccountLabel',$label) 0
+    Assert-True ((Get-Content -LiteralPath (Join-Path $account.Directory 'account-label')) -ceq "--label=$label") 'The Codex account label was not passed as one argument.'
+    $account = Invoke-AccountFixture 'unsafe-label' 'setup.ps1' @('-Action','Connect','-Provider','openai-codex','-AccountLabel','unsafe&label') 1
+    Assert-True (!(Test-Path -LiteralPath (Join-Path $account.Directory 'account-label'))) 'An unsafe account label reached Hermes.'
+    $account = Invoke-AccountFixture 'unsafe-provider' 'setup.ps1' @('-Action','Chat','-Provider','qwen-oauth/unsafe','-ModelId','fixture-model') 1
+    Assert-True (!(Test-Path -LiteralPath (Join-Path $account.Directory 'chat-start.json'))) 'An unsafe provider reached Hermes.'
+
+    foreach ($item in @(
+        @{Mode='status-saved'; Section='AuthCodex'; Text='Saved'}
+        @{Mode='status-missing'; Section='AuthCodex'; Text='SignedOut'}
+        @{Mode='status-unknown'; Section='AuthCodex'; Text='Unknown'}
+        @{Mode='status-guest'; Section='AuthNous'; Text='Guest'}
+    )) {
+        $view = Invoke-AccountFixture $item.Mode 'status.ps1' @('-Section', $item.Section) 0
+        Assert-True ($view.Text -ceq $item.Text) "$($item.Mode) did not preserve the auth view contract."
+    }
     "TIIT learning startup and post-exit sync passed with PowerShell $($PSVersionTable.PSVersion)."
 } finally {
     if (Test-Path -LiteralPath $testRoot -PathType Container) {
