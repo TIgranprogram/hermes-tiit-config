@@ -1,53 +1,57 @@
 [CmdletBinding()]
 param(
     [switch]$Update,
-    [switch]$Menu
+    [ValidateSet('Install', 'Chat', 'Nous', 'Model', 'Tools', 'Mcp', 'Gateway', 'Sync')]
+    [string]$Action = 'Install',
+    [switch]$Yolo,
+    [switch]$Pause
 )
 
 $ErrorActionPreference = 'Stop'
-Get-Command hermes -ErrorAction Stop | Out-Null
 
 function Install-TiitIfMissing {
+    $ErrorActionPreference = 'Continue'
     & hermes profile info tiit 2>$null | Out-Null
     if ($LASTEXITCODE -eq 0) { return }
 
+    $ErrorActionPreference = 'Stop'
     & hermes profile install $PSScriptRoot --yes
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    if ($LASTEXITCODE -ne 0) { throw 'TIIT profile installation failed.' }
 }
 
-if (!$Menu) {
+$result = 0
+try {
+    Get-Command hermes -ErrorAction Stop | Out-Null
     if ($Update) {
         & hermes profile update tiit
-    } else {
+    } elseif ($Action -eq 'Install') {
         & hermes profile install $PSScriptRoot
+    } else {
+        if ($Action -eq 'Sync') {
+            & git -C $PSScriptRoot pull --ff-only
+            if ($LASTEXITCODE -ne 0) { throw 'Git update failed.' }
+        }
+        Install-TiitIfMissing
+        switch ($Action) {
+            'Chat' {
+                $chatOptions = @('--cli', '--in', (Get-Location).ProviderPath)
+                if ($Yolo) { $chatOptions += '--yolo' }
+                & hermes -p tiit @chatOptions
+            }
+            'Nous' { & hermes -p tiit portal login }
+            'Model' { & hermes -p tiit model }
+            'Tools' { & hermes -p tiit setup tools }
+            'Mcp' { & hermes -p tiit mcp picker }
+            'Gateway' { & hermes -p tiit setup gateway }
+            'Sync' { & hermes profile update tiit --yes }
+        }
     }
-    exit $LASTEXITCODE
+    $result = $LASTEXITCODE
+} catch {
+    [Console]::Error.WriteLine($_.Exception.Message)
+    $result = 1
 }
-
-Write-Host 'Hermes TIIT'
-Write-Host '1. Open chat'
-Write-Host '2. Set up model (first run)'
-Write-Host '3. Get updates from GitHub'
-$choice = Read-Host 'Choose 1, 2 or 3 (Enter = 1)'
-
-switch ($choice) {
-    { $_ -in '', '1' } {
-        Install-TiitIfMissing
-        & hermes -p tiit chat
-        exit $LASTEXITCODE
-    }
-    '2' {
-        Install-TiitIfMissing
-        & hermes -p tiit setup
-        exit $LASTEXITCODE
-    }
-    '3' {
-        & git -C $PSScriptRoot pull --ff-only
-        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-        Install-TiitIfMissing
-        & hermes profile update tiit --yes
-        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-        Read-Host 'Update complete. Press Enter to close' | Out-Null
-    }
-    default { throw 'Choose 1, 2 or 3.' }
+if ($Pause -and ($Action -eq 'Sync' -or $result -ne 0)) {
+    Read-Host 'Press Enter to close' | Out-Null
 }
+exit $result
