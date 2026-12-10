@@ -160,6 +160,16 @@ $updateState = @{
     ReloadStatus = $false
     InitialCompleted = $false
 }
+$experienceState = @{
+    Running = $false
+    Process = $null
+    Output = $null
+    Errors = $null
+    Watch = $null
+    StorePath = Join-Path (Split-Path -Parent $settingsFile) 'experience\repo'
+    ArchivePath = ''
+    Queued = $false
+}
 $accountState = @{
     Auth = @{ nous = 'Pending'; 'openai-codex' = 'Pending' }
     Selection = $null
@@ -290,6 +300,10 @@ function Start-PanelAction([string]$Action, [string[]]$Options = @()) {
 
 function Start-PanelUpdate([switch]$Startup) {
     if ($updateState.Running -or (!$Startup -and !$updateState.InitialCompleted)) { return }
+    if ($experienceState.Running) {
+        $panelMessage.Text = 'Дождитесь синхронизации опыта перед обновлением.'
+        return
+    }
     if ($pendingChange.Running -or ($accountState.Flow -and !$accountState.Flow.HasExited)) {
         $panelMessage.Text = 'Завершите текущую настройку Hermes перед обновлением.'
         return
@@ -298,6 +312,8 @@ function Start-PanelUpdate([switch]$Startup) {
     if (!(Test-Path -LiteralPath $updateScript -PathType Leaf)) {
         $panelMessage.Text = 'Файл update.ps1 не найден.'
         $panelHints.SetToolTip($panelMessage, $updateScript)
+        Start-ExperienceSync -Automatic
+        if ($updateState.StatusRefresh) { & $updateState.StatusRefresh }
         return
     }
     try {
@@ -329,6 +345,7 @@ function Start-PanelUpdate([switch]$Startup) {
         $updateButton.Text = 'Проверить обновления'
         $panelMessage.Text = 'Не удалось запустить обновление.'
         $panelHints.SetToolTip($panelMessage, $_.Exception.Message)
+        Start-ExperienceSync -Automatic
         if ($updateState.StatusRefresh) { & $updateState.StatusRefresh }
     }
 }
@@ -353,6 +370,69 @@ function Restart-PanelAfterUpdate {
     } catch {
         $panelMessage.Text = 'Не удалось перезапустить пульт.'
         $panelHints.SetToolTip($panelMessage, $_.Exception.Message)
+    }
+}
+
+function Update-ExperienceArchiveControl {
+    if (!$experienceState.ArchivePath) {
+        $experienceState.ArchivePath = Join-Path $experienceState.StorePath 'archives'
+    }
+    $experienceArchiveButton.Enabled = [bool](Test-Path -LiteralPath $experienceState.ArchivePath -PathType Container -ErrorAction SilentlyContinue)
+    $panelHints.SetToolTip($experienceArchiveButton, $(if ($experienceArchiveButton.Enabled) { $experienceState.ArchivePath } else { 'Локальный архив появится после первой синхронизации.' }))
+}
+
+function Start-ExperienceSync([switch]$Automatic) {
+    if ($updateState.Running) {
+        $experienceState.Queued = $true
+        $experienceMessage.Text = 'Опыт будет синхронизирован после обновления.'
+        return
+    }
+    if ($experienceState.Running) { return }
+    $scriptPath = Join-Path $PSScriptRoot 'experience.ps1'
+    if (!(Test-Path -LiteralPath $scriptPath -PathType Leaf)) {
+        $experienceMessage.Text = 'Синхронизация опыта пока недоступна.'
+        $panelHints.SetToolTip($experienceMessage, $scriptPath)
+        Update-ExperienceArchiveControl
+        return
+    }
+    try {
+        $startInfo = New-Object System.Diagnostics.ProcessStartInfo
+        $startInfo.FileName = Get-PanelPowerShellPath
+        $startInfo.Arguments = '-NoProfile -ExecutionPolicy Bypass -File "{0}"' -f $scriptPath
+        $startInfo.WorkingDirectory = $PSScriptRoot
+        $startInfo.UseShellExecute = $false
+        $startInfo.CreateNoWindow = $true
+        $startInfo.RedirectStandardOutput = $true
+        $startInfo.RedirectStandardError = $true
+        $startInfo.StandardOutputEncoding = $utf8
+        $startInfo.StandardErrorEncoding = $utf8
+        $process = [Diagnostics.Process]::Start($startInfo)
+        $experienceState.Process = $process
+        $experienceState.Output = $process.StandardOutput.ReadToEndAsync()
+        $experienceState.Errors = $process.StandardError.ReadToEndAsync()
+        $experienceState.Running = $true
+        $experienceState.Queued = $false
+        $experienceButton.Enabled = $false
+        $experienceMessage.Text = if ($Automatic) { 'Синхронизирую опыт…' } else { 'Проверяю синхронизацию опыта…' }
+        $panelHints.SetToolTip($experienceMessage, 'Пульт остаётся доступен; синхронизация выполняется в фоне.')
+        Update-ExperienceArchiveControl
+        $experienceState.Watch.Start()
+    } catch {
+        $experienceState.Running = $false
+        $experienceButton.Enabled = $true
+        $experienceMessage.Text = 'Не удалось запустить синхронизацию опыта.'
+        $panelHints.SetToolTip($experienceMessage, $_.Exception.Message)
+    }
+}
+
+function Open-ExperienceArchive {
+    Update-ExperienceArchiveControl
+    if (!$experienceArchiveButton.Enabled) { return }
+    try {
+        Invoke-Item -LiteralPath $experienceState.ArchivePath -ErrorAction Stop
+    } catch {
+        $experienceMessage.Text = 'Не удалось открыть локальный архив.'
+        $panelHints.SetToolTip($experienceMessage, $_.Exception.Message)
     }
 }
 
@@ -910,6 +990,11 @@ $accountWatch.Add_Tick({
 
 $form.Add_FormClosing({
     $accountWatch.Stop()
+    if ($experienceState.Watch) {
+        $experienceState.Watch.Stop()
+        $experienceState.Watch.Dispose()
+        $experienceState.Watch = $null
+    }
     if ($updateState.Watch) {
         $updateState.Watch.Stop()
         $updateState.Watch.Dispose()
@@ -938,6 +1023,9 @@ $toolPicker = Add-Choice $tools 20 424 305
 [void](Add-Button 'Мессенджеры…' 157 475 167 { Start-PanelAction 'Gateway' })
 $restartButton = Add-Button 'Перезапустить пульт' 20 510 192 { Restart-PanelAfterUpdate }
 $restartButton.Visible = $false
+$experienceButton = Add-Button 'Синхронизировать опыт' 224 510 200 { Start-ExperienceSync }
+$experienceArchiveButton = Add-Button 'Открыть архив' 436 510 208 { Open-ExperienceArchive }
+$experienceArchiveButton.Enabled = $false
 $updateButton = Add-Button 'Проверить обновления' 20 549 192 { Start-PanelUpdate }
 $updateButton.Enabled = $false
 [void](Add-Button 'Очистить список проектов' 224 549 236 {
@@ -955,8 +1043,12 @@ $panelMessage = New-Object System.Windows.Forms.Label
 $panelMessage.SetBounds(20, 585, 620, 23)
 $panelMessage.AutoEllipsis = $true
 $panelMessage.ForeColor = [System.Drawing.Color]::FromArgb(70, 88, 125)
+$experienceMessage = New-Object System.Windows.Forms.Label
+$experienceMessage.SetBounds(20, 611, 620, 23)
+$experienceMessage.AutoEllipsis = $true
+$experienceMessage.ForeColor = [System.Drawing.Color]::FromArgb(70, 88, 125)
 $panelHints = New-Object System.Windows.Forms.ToolTip
-$form.Controls.Add($panelMessage)
+$form.Controls.AddRange(@($panelMessage, $experienceMessage))
 $updateState.Watch = New-Object System.Windows.Forms.Timer
 $updateState.Watch.Interval = 250
 $updateState.Watch.Add_Tick({
@@ -1003,9 +1095,52 @@ $updateState.Watch.Add_Tick({
         $updateState.Errors = $null
         $process.Dispose()
         $updateButton.Text = 'Проверить обновления'
+        Start-ExperienceSync -Automatic
         if ($updateState.StatusRefresh) { & $updateState.StatusRefresh }
     }
 })
+$experienceState.Watch = New-Object System.Windows.Forms.Timer
+$experienceState.Watch.Interval = 250
+$experienceState.Watch.Add_Tick({
+    $process = $experienceState.Process
+    if (!$process -or !$process.HasExited -or !$experienceState.Output.IsCompleted -or !$experienceState.Errors.IsCompleted) { return }
+    $experienceState.Watch.Stop()
+    $response = $null
+    $detail = ''
+    try {
+        $raw = $experienceState.Output.Result.Trim()
+        $stderr = $experienceState.Errors.Result.Trim()
+        if ($raw) { $response = ConvertFrom-Json -InputObject $raw -ErrorAction Stop }
+        if ($process.ExitCode -eq 0 -and $response -and $response.ok) {
+            $detail = [string]$response.message
+            if (!$detail) { $detail = 'Синхронизация завершена.' }
+            $experienceMessage.Text = $detail
+            $panelHints.SetToolTip($experienceMessage, $detail)
+        } else {
+            if ($response -and $response.message) { $detail = [string]$response.message }
+            if ($stderr) { $detail = (@($detail, $stderr) | Where-Object { $_ }) -join "`r`n" }
+            if (!$detail) { $detail = 'Не удалось синхронизировать опыт.' }
+            $experienceMessage.Text = ($detail -split '\r?\n', 2)[0]
+            $panelHints.SetToolTip($experienceMessage, $detail)
+        }
+    } catch {
+        $detail = $_.Exception.Message
+        if ($experienceState.Errors -and $experienceState.Errors.IsCompleted -and $experienceState.Errors.Result.Trim()) {
+            $detail += "`r`n" + $experienceState.Errors.Result.Trim()
+        }
+        $experienceMessage.Text = 'Не удалось прочитать результат синхронизации.'
+        $panelHints.SetToolTip($experienceMessage, $detail)
+    } finally {
+        $experienceState.Running = $false
+        $experienceState.Process = $null
+        $experienceState.Output = $null
+        $experienceState.Errors = $null
+        $process.Dispose()
+        $experienceButton.Enabled = !$updateState.Running
+        Update-ExperienceArchiveControl
+    }
+})
+Update-ExperienceArchiveControl
 $lastChoice = Read-ModelChoice
 if ($lastChoice) {
     for ($i = 0; $i -lt $providerPicker.Items.Count; $i++) {

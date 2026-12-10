@@ -176,6 +176,19 @@ try {
     [Console]::Error.WriteLine($_.Exception.Message)
     $result = 1
 }
+if ($Action -eq 'Chat') {
+    # Keep the CLI result intact; synchronization is detached and never delays offline chat work.
+    $experiencePath = Join-Path $PSScriptRoot 'experience.ps1'
+    if (Test-Path -LiteralPath $experiencePath -PathType Leaf) {
+        try {
+            $shellPath = (Get-Process -Id $PID -ErrorAction Stop).Path
+            $arguments = '-NoProfile -ExecutionPolicy Bypass -File "{0}"' -f $experiencePath
+            Start-Process -FilePath $shellPath -ArgumentList $arguments -WorkingDirectory $PSScriptRoot -WindowStyle Hidden -ErrorAction Stop | Out-Null
+        } catch {
+            Write-Verbose 'Не удалось запустить фоновую синхронизацию опыта.'
+        }
+    }
+}
 if ($Pause -and ($Action -in 'Sync', 'SaveModel', 'EnableTool', 'DisableTool' -or $result -ne 0)) {
     Read-Host 'Нажмите Enter, чтобы закрыть окно' | Out-Null
 }
