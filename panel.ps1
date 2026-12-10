@@ -91,6 +91,49 @@ function Start-PanelAction([string]$Action) {
     }
 }
 
+function Show-PanelStatus {
+    $dialog = New-Object System.Windows.Forms.Form
+    $dialog.Text = 'Hermes TIIT — статусы'
+    $dialog.ClientSize = [System.Drawing.Size]::new(660, 480)
+    $dialog.StartPosition = 'CenterParent'
+    $dialog.Font = $form.Font
+    $details = New-Object System.Windows.Forms.TextBox
+    $details.Multiline = $true
+    $details.ReadOnly = $true
+    $details.ScrollBars = 'Vertical'
+    $details.Dock = 'Fill'
+    $refresh = New-Object System.Windows.Forms.Button
+    $refresh.Text = 'Обновить статусы'
+    $refresh.Height = 36
+    $refresh.Dock = 'Bottom'
+
+    $loadStatus = {
+        $refresh.Enabled = $false
+        $details.Text = 'Читаю текущее состояние профиля tiit…'
+        $details.Refresh()
+        try {
+            $sections = @(& (Join-Path $PSScriptRoot 'status.ps1'))
+            $projectPath = $projectPicker.Text.Trim()
+            if ($projectPath) { $sections = @("Рабочая папка: $projectPath", '') + $sections }
+            $details.Text = $sections -join "`r`n"
+            $details.Select(0, 0)
+        } catch {
+            $details.Text = 'Не удалось прочитать статусы Hermes. Проверьте, что Hermes установлен и доступен в PATH.'
+        } finally {
+            $refresh.Enabled = $true
+        }
+    }
+    $dialog.Controls.Add($details)
+    $dialog.Controls.Add($refresh)
+    $dialog.Add_Shown($loadStatus)
+    $refresh.Add_Click($loadStatus)
+    try {
+        [void]$dialog.ShowDialog($form)
+    } finally {
+        $dialog.Dispose()
+    }
+}
+
 Add-Label 'Рабочая папка проекта' 16 24
 $projectPicker = New-Object System.Windows.Forms.ComboBox
 $projectPicker.SetBounds(18, 46, 392, 28)
@@ -132,6 +175,7 @@ Add-Label 'Подключения и обслуживание' 167 23
 [void](Add-Button 'MCP' 193 243 162 { Start-PanelAction 'Mcp' })
 [void](Add-Button 'Мессенджеры' 367 243 161 { Start-PanelAction 'Gateway' })
 [void](Add-Button 'Обновить из GitHub' 18 288 190 { Start-PanelAction 'Sync' })
+[void](Add-Button 'Статусы' 220 288 135 { Show-PanelStatus })
 
 try {
     [void]$form.ShowDialog()
