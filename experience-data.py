@@ -620,9 +620,9 @@ def main():
         result = run(args)
     except Exception:
         result = {"ok": False, "message": "Experience reconcile failed safely", "changed": 0, "conflicts": 0}
-        print(json.dumps(result, separators=(",", ":"), ensure_ascii=False))
+        print(json.dumps(result, separators=(",", ":"), ensure_ascii=True))
         return 1
-    print(json.dumps(result, separators=(",", ":"), ensure_ascii=False))
+    print(json.dumps(result, separators=(",", ":"), ensure_ascii=True))
     return 0
 
 

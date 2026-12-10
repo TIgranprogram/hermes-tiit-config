@@ -27,8 +27,13 @@ class ExperienceDataTests(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def run_sync(self, profile, state):
-        proc = subprocess.run([sys.executable, str(SCRIPT), "--profile", str(profile), "--store", str(self.store), "--state", str(state)], text=True, capture_output=True)
+    def run_sync(self, profile, state, *, encoding=None, isolated=False):
+        command = [sys.executable]
+        if isolated: command.append("-I")
+        command.extend([str(SCRIPT), "--profile", str(profile), "--store", str(self.store), "--state", str(state)])
+        env = os.environ.copy()
+        if encoding: env["PYTHONIOENCODING"] = encoding
+        proc = subprocess.run(command, text=True, capture_output=True, env=env)
         self.assertEqual(proc.stdout.count("\n"), 1, proc.stderr)
         self.assertEqual(proc.stderr, "")
         return proc.returncode, json.loads(proc.stdout)
@@ -80,6 +85,7 @@ class ExperienceDataTests(unittest.TestCase):
         code, result = self.run_sync(self.profile_a, self.state_a)
         self.assertEqual((code, result["ok"]), (0, True))
         self.assertEqual(result["preparedPaths"], [])
+
         archive = next((self.store / "archives").glob("*.md"))
         archive_text = archive.read_text(encoding="utf-8")
         self.assertIn("Please keep this preference.", archive_text)
@@ -182,6 +188,14 @@ class ExperienceDataTests(unittest.TestCase):
         code, result = self.run_sync(self.profile_a, self.state_a)
         self.assertEqual(code, 0)
         self.assertEqual(result["preparedPaths"], [])
+        self.write(self.profile_a / "skills/проект/МойНавык/ресурсы/новый.md", "ascii output path test\n")
+        code, result = self.run_sync(self.profile_a, self.state_a, encoding="cp1252")
+        self.assertEqual(code, 0)
+        self.assertIn("skills/проект/МойНавык/ресурсы/новый.md", result["preparedPaths"])
+        self.write(self.profile_a / "skills/проект/МойНавык/ресурсы/ещё.md", "isolated output path test\n")
+        code, result = self.run_sync(self.profile_a, self.state_a, encoding="cp1252", isolated=True)
+        self.assertEqual(code, 0)
+        self.assertIn("skills/проект/МойНавык/ресурсы/ещё.md", result["preparedPaths"])
 
     def test_hermes_authored_skill_requires_positive_provenance(self):
         skills = self.profile_a / "skills"
