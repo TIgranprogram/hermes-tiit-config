@@ -41,6 +41,8 @@ $setupScriptPath = Join-Path $panelDirectory 'setup.ps1'
 $updateScriptPath = Join-Path $panelDirectory 'update.ps1'
 $experienceScriptPath = Join-Path $panelDirectory 'experience.ps1'
 $statusScriptPath = Join-Path $panelDirectory 'status.ps1'
+$skillsPanelPath = Join-Path $panelDirectory 'panel-skills.ps1'
+$skillsPanelAvailable = Test-Path -LiteralPath $skillsPanelPath -PathType Leaf
 $modelIdPattern = '^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,159}$'
 $recentProjects = @()
 if (Test-Path -LiteralPath $settingsFile -PathType Leaf) {
@@ -119,7 +121,7 @@ $form.ForeColor = [System.Drawing.Color]::FromArgb(35, 44, 58)
 $panelInteraction = @{ UserInteracted = $false }
 
 $shellGrid = New-PanelGrid @(172, -100) @(-100)
-$navigationPanel = New-PanelGrid @(-100) @(64, 10, 46, 46, 46, -100)
+$navigationPanel = New-PanelGrid @(-100) @(64, 10, 46, 46, 46, 46, -100)
 $navigationPanel.Name = 'navigationPanel'
 $navigationPanel.Padding = [System.Windows.Forms.Padding]::new(10, 0, 10, 0)
 $navigationPanel.BackColor = [System.Drawing.Color]::FromArgb(27, 38, 58)
@@ -131,8 +133,9 @@ $contentHost.Name = 'contentHost'
 $contentHost.Padding = [System.Windows.Forms.Padding]::new(18, 0, 18, 0)
 $pageProject = New-Object System.Windows.Forms.Panel
 $pageTools = New-Object System.Windows.Forms.Panel
+$pageSkills = New-Object System.Windows.Forms.Panel
 $pageState = New-Object System.Windows.Forms.Panel
-$pages = [ordered]@{ Project = $pageProject; Tools = $pageTools; State = $pageState }
+$pages = [ordered]@{ Project = $pageProject; Tools = $pageTools; Skills = $pageSkills; State = $pageState }
 foreach ($key in $pages.Keys) {
     $page = $pages[$key]
     $page.Name = 'page' + $key
@@ -144,7 +147,7 @@ $pageContainer = New-Object System.Windows.Forms.Panel
 $pageContainer.Name = 'pageContainer'
 $pageContainer.Dock = 'Fill'
 $pageContainer.Margin = [System.Windows.Forms.Padding]::Empty
-$pageContainer.Controls.AddRange(@($pageProject, $pageTools, $pageState))
+$pageContainer.Controls.AddRange(@($pageProject, $pageTools, $pageSkills, $pageState))
 $contentHost.Controls.Add($pageContainer, 0, 1)
 $shellGrid.Controls.Add($navigationPanel, 0, 0)
 $shellGrid.Controls.Add($contentHost, 1, 0)
@@ -181,7 +184,7 @@ $heading.ForeColor = [System.Drawing.Color]::White
 $brand.Controls.Add($heading, 1, 0)
 
 $navButtons = @()
-foreach ($nav in @(@('Рабочий проект','navProjectButton'), @('Инструменты','navToolsButton'), @('Состояние и архив','navStateButton'))) {
+foreach ($nav in @(@('Рабочий проект','navProjectButton'), @('Инструменты','navToolsButton'), @('Навыки','navSkillsButton'), @('Состояние и архив','navStateButton'))) {
     $button = New-Object System.Windows.Forms.Button
     $button.Name = $nav[1]
     $button.Text = $nav[0]
@@ -198,24 +201,32 @@ foreach ($nav in @(@('Рабочий проект','navProjectButton'), @('Ин�
 }
 $navProjectButton = $navButtons[0]
 $navToolsButton = $navButtons[1]
-$navStateButton = $navButtons[2]
+$navSkillsButton = $navButtons[2]
+$navStateButton = $navButtons[3]
 $pageHeading = New-PanelLabel 'Рабочий проект' -Heading
 $pageHeading.Name = 'pageHeading'
 $pageHeading.Font = [System.Drawing.Font]::new('Segoe UI Semibold', 21)
 $contentHost.Controls.Add($pageHeading, 0, 0)
 $navProjectButton.Add_Click({ Set-PanelPage 'Project' })
 $navToolsButton.Add_Click({ Set-PanelPage 'Tools' })
+$navSkillsButton.Add_Click({ Set-PanelPage 'Skills' })
 $navStateButton.Add_Click({ Set-PanelPage 'State' })
 
 function Set-PanelPage([string]$Page) {
     foreach ($key in $pages.Keys) { $pages[$key].Visible = $key -eq $Page }
-    $selected = switch ($Page) { 'Project' { $navProjectButton } 'Tools' { $navToolsButton } 'State' { $navStateButton } }
+    $selected = switch ($Page) {
+        'Project' { $navProjectButton }
+        'Tools' { $navToolsButton }
+        'Skills' { $navSkillsButton }
+        'State' { $navStateButton }
+    }
     $pageHeading.Text = $selected.Text
     foreach ($button in $navButtons) {
         $button.BackColor = if ($button -eq $selected) { [System.Drawing.Color]::FromArgb(56, 76, 110) } else { $navigationPanel.BackColor }
         $button.ForeColor = if ($button -eq $selected) { [System.Drawing.Color]::White } else { [System.Drawing.Color]::FromArgb(205, 214, 228) }
     }
     $form.AcceptButton = if ($Page -eq 'Project') { $chatButton } else { $null }
+    if ($Page -eq 'Skills' -and $skillsPanelAvailable) { Start-TiitSkillCatalog -Force }
 }
 
 function New-PanelButton([string]$Text, [scriptblock]$Click, [switch]$Primary) {
@@ -292,6 +303,10 @@ $experienceState = @{
     Errors = $null
     Watch = $null
     StorePath = Join-Path (Split-Path -Parent $settingsFile) 'experience\repo'
+    PendingPath = Join-Path (Split-Path -Parent $settingsFile) 'experience\pending-sync'
+    RetryWatch = $null
+    RetryDelaySeconds = 60
+    RetryAfter = [DateTime]::MinValue
     ArchivePath = ''
     Queued = $false
 }
@@ -1147,6 +1162,11 @@ $form.Add_FormClosing({
         $experienceState.Watch.Dispose()
         $experienceState.Watch = $null
     }
+    if ($experienceState.RetryWatch) {
+        $experienceState.RetryWatch.Stop()
+        $experienceState.RetryWatch.Dispose()
+        $experienceState.RetryWatch = $null
+    }
     if ($updateState.Watch) {
         $updateState.Watch.Stop()
         $updateState.Watch.Dispose()
@@ -1190,6 +1210,11 @@ $connectionsCard.Controls.Add((New-PanelButton 'Мессенджеры…' { Sta
 $toolsLayout.Controls.Add($toolsCard, 0, 0)
 $toolsLayout.Controls.Add($connectionsCard, 0, 2)
 $pageTools.Controls.Add($toolsLayout)
+if ($skillsPanelAvailable) {
+    . $skillsPanelPath
+} else {
+    $pageSkills.Controls.Add((New-PanelLabel 'Каталог навыков недоступен.'))
+}
 
 $stateLayout = New-PanelGrid @(-100) @(100, 12, -100)
 $stateLayout.Dock = 'Top'
@@ -1304,6 +1329,7 @@ $experienceState.Watch.Add_Tick({
         $stderr = $experienceState.Errors.Result.Trim()
         if ($raw) { $response = ConvertFrom-Json -InputObject $raw -ErrorAction Stop }
         if ($process.ExitCode -eq 0 -and $response -and $response.ok) {
+            $experienceState.RetryDelaySeconds = 60
             $detail = [string]$response.message
             if (!$detail) { $detail = 'Синхронизация завершена.' }
             $experienceMessage.Text = $detail
@@ -1323,6 +1349,10 @@ $experienceState.Watch.Add_Tick({
         $experienceMessage.Text = 'Не удалось прочитать результат синхронизации.'
         $panelHints.SetToolTip($experienceMessage, $detail)
     } finally {
+        $experienceState.RetryAfter = [DateTime]::UtcNow.AddSeconds($experienceState.RetryDelaySeconds)
+        if ($process.ExitCode -ne 0 -or !$response -or !$response.ok) {
+            $experienceState.RetryDelaySeconds = [Math]::Min($experienceState.RetryDelaySeconds * 2, 900)
+        }
         $experienceState.Running = $false
         $experienceState.Process = $null
         $experienceState.Output = $null
@@ -1332,6 +1362,16 @@ $experienceState.Watch.Add_Tick({
         Update-ExperienceArchiveControl
     }
 })
+$experienceState.RetryWatch = New-Object System.Windows.Forms.Timer
+$experienceState.RetryWatch.Interval = 60000
+$experienceState.RetryWatch.Add_Tick({
+    if (!$updateState.Running -and !$experienceState.Running -and
+        [DateTime]::UtcNow -ge $experienceState.RetryAfter -and
+        (Test-Path -LiteralPath $experienceState.PendingPath -PathType Leaf -ErrorAction SilentlyContinue)) {
+        Start-ExperienceSync -Automatic
+    }
+})
+$experienceState.RetryWatch.Start()
 Update-ExperienceArchiveControl
 $lastChoice = Read-ModelChoice
 if ($lastChoice) {

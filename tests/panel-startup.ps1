@@ -1,4 +1,4 @@
-#requires -Version 5.1
+﻿#requires -Version 5.1
 [CmdletBinding()]
 param()
 
@@ -45,9 +45,69 @@ try {
     $showDialog = '[void]$form.ShowDialog()'
     $showIndex = $source.LastIndexOf($showDialog, [StringComparison]::Ordinal)
     if ($showIndex -lt 0) { throw 'Could not locate the panel message loop.' }
-    $closeTimer = '$smokeState = @{ StartedAt = [DateTime]::UtcNow; ReadyAt = $null }; $smokeCloseTimer = New-Object System.Windows.Forms.Timer; $smokeCloseTimer.Interval = 100; $smokeCloseTimer.Add_Tick({ $bothStarted = (Test-Path (Join-Path $env:HERMES_TIIT_PANEL_TEST_ROOT ''update.started'')) -and (Test-Path (Join-Path $env:HERMES_TIIT_PANEL_TEST_ROOT ''experience.started'')); if ($bothStarted -and !$smokeState.ReadyAt) { $smokeState.ReadyAt = [DateTime]::UtcNow }; $readyLongEnough = $smokeState.ReadyAt -and (([DateTime]::UtcNow - $smokeState.ReadyAt).TotalMilliseconds -ge 500); $timedOut = (([DateTime]::UtcNow - $smokeState.StartedAt).TotalSeconds -ge 18); if ($readyLongEnough -or $timedOut) { $smokeCloseTimer.Stop(); $form.Close() } }.GetNewClosure()); $smokeCloseTimer.Start()'
-    $source = $source.Insert($showIndex, $closeTimer + "`r`n    ")
+    $catalogSmoke = @'
+$smokeState = @{ StartedAt = [DateTime]::UtcNow; Stage = 0 }
+$smokeWatch = New-Object System.Windows.Forms.Timer
+$smokeWatch.Interval = 100
+$smokeWatch.Add_Tick({
+    if (([DateTime]::UtcNow - $smokeState.StartedAt).TotalSeconds -ge 18) {
+        $smokeWatch.Stop()
+        $form.Close()
+        return
+    }
+    if ($smokeState.Stage -eq 0) {
+        $experienceStarted = Test-Path -LiteralPath (Join-Path $env:HERMES_TIIT_PANEL_TEST_ROOT 'experience.started')
+        if ($experienceStarted -and !$updateState.Running) {
+            Set-PanelPage 'Skills'
+            $smokeState.Stage = 1
+        }
+        return
+    }
+    if (!$skillCatalogState.Loaded -or $skillCatalogState.Process) { return }
+    if ($smokeState.Stage -eq 1) {
+        if ($skillList -isnot [System.Windows.Forms.TreeView] -or $skillList.Nodes.Count -ne 2) {
+            throw 'The catalogue did not render two category branches in a TreeView.'
+        }
+        $skillCategory.SelectedItem = 'Inventor'
+        if ($skillList.Nodes.Count -ne 1 -or $skillList.SelectedNode.Tag.id -ne 'assembly' -or
+            $skillSteps.Text -notmatch 'Check interference' -or !$skillSteps.ReadOnly -or $skillSteps.ScrollBars -ne 'Vertical') {
+            throw 'The category filter or selected read-only details did not render.'
+        }
+        if ($skillUsageCost.Text -notmatch 'нет данных') { throw 'Unknown cost was not marked as unavailable.' }
+        $skillDays.SelectedIndex = 0
+        $smokeState.Stage = 2
+        return
+    }
+    if ($smokeState.Stage -eq 2) {
+        if ($skillUsageTitle.Text -notmatch '7 дней' -or $skillUsageCost.Text -notmatch 'включено в подписку') {
+            throw 'Changing the period did not show the included subscription cost.'
+        }
+        $skillReload.PerformClick()
+        $smokeState.Stage = 3
+        return
+    }
+    if ($smokeState.Stage -eq 3) {
+        if ($skillCategory.SelectedItem -ne 'Inventor' -or $skillList.SelectedNode.Tag.id -ne 'assembly' -or
+            $skillList.Nodes[0].Nodes.Count -ne 2 -or $skillUsageCost.Text -notmatch '0[.,]00 USD') {
+            throw 'Refresh did not show the new skill and preserve the filter, selection and measured zero.'
+        }
+        $skillCatalogState.RefreshAfter = [DateTime]::MinValue
+        $smokeState.Stage = 4
+        return
+    }
+    if ($skillList.Nodes[0].Nodes.Count -ne 3) { return }
+    if ($skillCategory.SelectedItem -ne 'Inventor' -or $skillList.SelectedNode.Tag.id -ne 'assembly') {
+        throw 'Scheduled refresh did not preserve the filter and selection.'
+    }
+    [IO.File]::WriteAllText((Join-Path $env:HERMES_TIIT_PANEL_TEST_ROOT 'skills.checked'), 'pass')
+    $smokeWatch.Stop()
+    $form.Close()
+})
+$smokeWatch.Start()
+'@
+    $source = $source.Insert($showIndex, $catalogSmoke + "`r`n    ")
     [IO.File]::WriteAllText($scriptPath, $source, [Text.UTF8Encoding]::new($true))
+    Copy-Item -LiteralPath (Join-Path $repoRoot 'panel-skills.ps1') -Destination $testRoot
 
     @'
 param([string]$Section = 'All')
@@ -69,8 +129,30 @@ if ($env:LOCALAPPDATA -ne $env:HERMES_TIIT_PANEL_TEST_EXPECTED_LOCALAPPDATA) {
 [IO.File]::WriteAllText((Join-Path $env:HERMES_TIIT_PANEL_TEST_ROOT 'experience.started'), $env:LOCALAPPDATA)
 [ordered]@{ok=$true;message='synthetic experience'} | ConvertTo-Json -Compress
 '@ | Set-Content -LiteralPath (Join-Path $testRoot 'experience.ps1') -Encoding UTF8
-    "[ordered]@{ok=`$true;message='synthetic setup'} | ConvertTo-Json -Compress" |
-        Set-Content -LiteralPath (Join-Path $testRoot 'setup.ps1') -Encoding UTF8
+    $setupFixture = @'
+param([string]$Action, [int]$Days)
+if ($Action -ne 'Skills') { exit 2 }
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+$requests = Join-Path $env:HERMES_TIIT_PANEL_TEST_ROOT 'skills.requests'
+$count = if (Test-Path -LiteralPath $requests) { @(Get-Content -LiteralPath $requests).Count } else { 0 }
+Add-Content -LiteralPath $requests -Value $Days
+$skills = @(
+    @{id='assembly'; title='Check the assembly'; category='Inventor'; scope='portable'; description='Review the fit.'; steps='Check interference in the assembly.'}
+    @{id='layers'; title='Review the drawing layers'; category='AutoCAD'; scope='project'; description='Review the layers.'; steps='Compare with the project template.'}
+)
+$status = if ($Days -eq 30) { 'unknown' } else { 'included' }
+$cost = if ($status -eq 'unknown') { $null } else { 0 }
+if ($count -ge 2) {
+    $skills += @{id='export'; title='Export STEP'; category='Inventor'; scope='portable'; description='Export a model.'; steps='Check the target version.'}
+    $status = 'actual'
+}
+if ($count -ge 3) {
+    $skills += @{id='report'; title='Write the report'; category='Inventor'; scope='portable'; description='Summarize the check.'; steps='Include verified changes.'}
+}
+@{skills=$skills;usage=@{days=$Days;input_tokens=280;output_tokens=20;cache_read_tokens=0;cache_write_tokens=$null;cost_usd=$cost;cost_status=$status}} |
+    ConvertTo-Json -Depth 4 -Compress
+'@
+    [IO.File]::WriteAllText((Join-Path $testRoot 'setup.ps1'), $setupFixture, [Text.UTF8Encoding]::new($true))
     [IO.File]::WriteAllText((Join-Path $fakeBin 'hermes.cmd'), "@echo off`r`necho synthetic hermes`r`nexit /b 0`r`n", [Text.Encoding]::ASCII)
 
     $engine = if ($PSVersionTable.PSEdition -eq 'Core') { Join-Path $PSHOME 'pwsh.exe' } else { Join-Path $PSHOME 'powershell.exe' }
@@ -113,7 +195,8 @@ if ($env:LOCALAPPDATA -ne $env:HERMES_TIIT_PANEL_TEST_EXPECTED_LOCALAPPDATA) {
         $actualLocalData = [IO.File]::ReadAllText($marker)
         Assert-True ([string]::Equals($actualLocalData, $localData, [StringComparison]::OrdinalIgnoreCase)) "The $child child process did not receive the recovered LOCALAPPDATA. Expected '$localData'; actual '$actualLocalData'."
     }
-    Write-Output "Panel startup regression passed with $($PSVersionTable.PSVersion) and LOCALAPPDATA unset."
+    Assert-True (Test-Path -LiteralPath (Join-Path $testRoot 'skills.checked') -PathType Leaf) 'The skill catalogue never completed its checks.'
+    Write-Output "Panel startup and skill catalogue passed with $($PSVersionTable.PSVersion) and LOCALAPPDATA unset."
 } finally {
     if ($process -and !$process.HasExited) { $process.Kill() }
     if (Test-Path -LiteralPath $testRoot -PathType Container) {

@@ -6,6 +6,15 @@ memory:
 sessions:
   auto_archive: false
   auto_prune: false
+skills:
+  creation_nudge_interval: 0
+plugins:
+  enabled:
+    - tiit-learning
+  entries:
+    tiit-learning:
+      granted_capabilities:
+        - llm.side_question
 telemetry:
   shared_metrics:
     enabled: false

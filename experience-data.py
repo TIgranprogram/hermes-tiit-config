@@ -9,6 +9,7 @@ import shutil
 import sqlite3
 import sys
 import tempfile
+import time
 import contextlib
 from pathlib import Path
 
@@ -308,41 +309,76 @@ def parse_skill_metadata(profile):
     return bundled, hub
 
 
-def local_user_skills(profile):
-    bundled, hub = parse_skill_metadata(profile)
-    try: root = ensure_path(profile, profile / "skills")
-    except Unsafe: return {}
-    result = {}
-    if not root.is_dir(): return result
-    usage_data = {}
-    usage_path = root / ".usage.json"
-    if not is_link(usage_path) and usage_path.is_file():
-        value = load_json(usage_path, None)
-        if isinstance(value, dict): usage_data = value
-    candidates = []
+def local_skill_roots(root):
     for base, dirs, files in os.walk(str(root), followlinks=False):
-        dirs[:] = [x for x in dirs if not x.startswith(".") and not is_link(Path(base) / x)]
+        dirs[:] = [name for name in dirs if not name.startswith(".") and not is_link(Path(base) / name)]
         if "SKILL.md" in files:
-            d = Path(base)
-            relroot = d.relative_to(root).as_posix()
-            leaf = d.name.casefold()
-            skill_file = d / "SKILL.md"
-            skill_content = read_text(skill_file)
-            if skill_content is None: continue
-            m = re.search(r"(?m)^name:\s*[\"']?([^\"'\r\n]+)", skill_content[:4000])
-            skill_name = (m.group(1).strip() if m else d.name).casefold()
-            if not safe_rel(relroot) or skill_name in (bundled or set()) or skill_name in (hub or set()) or skill_name == "project-start": continue
-            usage = usage_data.get(skill_name)
-            provenance = isinstance(usage, dict) and usage.get("created_by") in ("agent", "learn")
-            # Missing/empty/broken bundle metadata never classifies every skill.
-            if bundled is None and not provenance: continue
-            if bundled is not None and leaf in bundled: continue
-            candidates.append((relroot, d))
-    for name, d in candidates:
-        files = collect_skill_files(d)
-        if "SKILL.md" in files and files:
-            result[name] = files
-    return result
+            name = Path(base).relative_to(root).as_posix()
+            if safe_rel(name):
+                yield name
+
+
+def skill_display_name(content, fallback):
+    if content is None:
+        return None
+    match = re.search(r"""(?m)^name:\s*["']?([^"'\r\n]+)""", content[:4000])
+    return match.group(1).strip() if match else fallback
+
+
+def skill_lock_path(root, name):
+    # Match Hermes skill_manage: one lock per basename in the active skill root.
+    digest = hashlib.sha256(Path(name).name.encode("utf-8", "surrogatepass")).hexdigest()
+    return ensure_path(root, root / ".locks" / (digest + ".lock"))
+
+
+@contextlib.contextmanager
+def skill_mutation_lock(lock):
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    with lock.open("a+b") as stream:
+        if os.name == "nt":
+            import msvcrt
+            if os.fstat(stream.fileno()).st_size == 0:
+                stream.write(b" ")
+                stream.flush()
+
+            def acquire():
+                stream.seek(0)
+                msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            def acquire():
+                fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        deadline = time.monotonic() + 3
+        while True:
+            try:
+                acquire()
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise Unsafe("skill write still active")
+                time.sleep(0.05)
+        # Closing the stream releases the native lock on both platforms.
+        yield
+
+
+def owned_skill_files(root, directory, display_name, bundled, hub):
+    leaf = directory.name.casefold()
+    name = display_name.casefold()
+    protected = (bundled or set()) | (hub or set()) | {"project-start"}
+    if leaf in protected or name in protected:
+        return {}
+    if bundled is None:
+        usage_path = root / ".usage.json"
+        if is_link(usage_path):
+            return {}
+        usage_data = load_json(usage_path, None)
+        usage = usage_data.get(name) if isinstance(usage_data, dict) else None
+        if not isinstance(usage, dict) or usage.get("created_by") not in ("agent", "learn"):
+            return {}
+    files = collect_skill_files(directory)
+    return files if "SKILL.md" in files else {}
 
 
 def collect_skill_files(root):
@@ -383,7 +419,7 @@ def read_remote_skill_manifest(store):
 
 
 def reconcile_skills(profile, store, baseline, changed):
-    local = local_user_skills(profile)
+    skill_root = ensure_path(profile, profile / "skills")
     try:
         remote = read_remote_skill_manifest(store)
         manifest_path = ensure_path(store, store / SKILL_MANIFEST)
@@ -398,7 +434,7 @@ def reconcile_skills(profile, store, baseline, changed):
     protected = set(local_bundled or ()) | set(local_hub or ()) | {"project-start"}
 
     # Track only roots positively owned locally or proven by the private manifest.
-    roots = set(local) | set(remote)
+    roots = set(local_skill_roots(skill_root)) | set(remote)
     for path in baseline:
         if not path.startswith("skills/"): continue
         rest = path[len("skills/"):]
@@ -410,75 +446,96 @@ def reconcile_skills(profile, store, baseline, changed):
     touched_any = False
     for name in sorted(roots):
         leaf = name.rsplit("/", 1)[-1].casefold()
+        if leaf in protected:
+            continue
         remote_proven = name in remote
         prefix = "skills/" + name + "/"
         imported_here = remote_proven and any(k.startswith(prefix) for k in baseline)
-        local_owned = name in local or imported_here
-        if leaf in protected and name not in local:
-            continue
-        if not local_owned and not remote_proven:
-            continue
         try:
             destroot = ensure_path(profile, profile / "skills" / Path(name))
         except Unsafe:
             continue
 
-        if imported_here and name not in local and destroot.is_dir():
-            local[name] = collect_skill_files(destroot)
-
-        # A first inbound copy is allowed only for a proven remote root and an
-        # absent local root. Record the new baseline immediately in the staged state.
-        if remote_proven and not local_owned and not destroot.exists():
-            payload = {}
-            valid = True
-            for rel, digest in remote[name].items():
-                try: source = ensure_path(store, store / "skills" / Path(name) / Path(rel))
-                except Unsafe:
-                    valid = False; break
-                content = read_text(source)
-                if content is None or sha(content.encode("utf-8")) != digest:
-                    valid = False; break
-                payload[rel] = content
-            if valid:
-                for rel, content in payload.items():
-                    atomic_write(destroot / Path(rel), content.encode("utf-8"))
-                    changed[0] += 1
-                    path = "skills/" + name + "/" + rel
-                    baseline[path] = sha(content.encode("utf-8"))
-                local[name] = payload
-                local_owned = True
-
-        if not local_owned:
-            continue
-        local_files = set(local.get(name, {}))
-        prior_files = set(remote.get(name, {}))
-        prior_files.update(k[len(prefix):] for k in baseline if k.startswith(prefix))
-        paths = sorted(local_files | prior_files)
-        for rel in paths:
-            if not safe_rel(rel): continue
-            path = prefix + rel
-            conflict, _ = merge_one(profile, store, path, baseline, changed)
-            if conflict:
-                conflicts += 1
-                preserve_conflict(profile, store, path)
+        display_name = skill_display_name(read_text(destroot / "SKILL.md"), destroot.name)
+        remote_root = store / "skills" / Path(name)
+        remote_display_name = None
+        if remote_proven:
+            remote_skill = ensure_path(store, remote_root / "SKILL.md")
+            remote_display_name = skill_display_name(read_text(remote_skill), destroot.name)
+            if remote_display_name and remote_display_name.casefold() in protected:
                 continue
-            ph, sh = file_hash(profile, path), file_hash(store, path)
-            if ph == sh:
-                baseline[path] = ph
-                touched_any = True
+        lock_names = {value for value in (destroot.name, display_name, remote_display_name) if value}
+        lock_paths = {skill_lock_path(skill_root, value) for value in lock_names}
+        with contextlib.ExitStack() as locks:
+            for lock_path in sorted(lock_paths):
+                locks.enter_context(skill_mutation_lock(lock_path))
+            # The discovery walk has no authority over the contents we merge.
+            # Re-read provenance and files while Hermes excludes competing writes.
+            display_name = skill_display_name(read_text(destroot / "SKILL.md"), destroot.name)
+            if display_name and display_name not in lock_names:
+                raise Unsafe("skill name changed during discovery")
+            if display_name and display_name.casefold() in protected:
+                continue
+            local_files = owned_skill_files(skill_root, destroot, display_name, local_bundled, local_hub) if display_name else {}
+            local_owned = bool(local_files) or imported_here
+            if imported_here and not local_files and destroot.is_dir():
+                local_files = collect_skill_files(destroot)
 
-        # The private manifest is canonical: hashes are measured from the store
-        # after three-way reconciliation, never copied from a diverging profile.
-        actual = {}
-        for rel in paths:
-            path = prefix + rel
-            digest = file_hash(store, path)
-            if digest is not None:
-                actual[rel] = digest
-        if "SKILL.md" in actual:
-            canonical[name] = {"files": actual}
-        else:
-            canonical.pop(name, None)
+            # A first inbound copy is allowed only for a proven remote root and an
+            # absent local root. Record the new baseline immediately in the staged state.
+            if remote_proven and not local_owned and not destroot.exists():
+                payload = {}
+                valid = True
+                for rel, digest in remote[name].items():
+                    try: source = ensure_path(store, store / "skills" / Path(name) / Path(rel))
+                    except Unsafe:
+                        valid = False; break
+                    content = read_text(source)
+                    if content is None or sha(content.encode("utf-8")) != digest:
+                        valid = False; break
+                    payload[rel] = content
+                if valid:
+                    # Publish the entry point last so Hermes never indexes a
+                    # new skill whose support files have yet to be imported.
+                    for rel in sorted(payload, key=lambda path: path == "SKILL.md"):
+                        content = payload[rel]
+                        atomic_write(destroot / Path(rel), content.encode("utf-8"))
+                        changed[0] += 1
+                        path = "skills/" + name + "/" + rel
+                        baseline[path] = sha(content.encode("utf-8"))
+                    local_files = payload
+                    local_owned = True
+
+            if not local_owned:
+                continue
+            prior_files = set(remote.get(name, {}))
+            prior_files.update(k[len(prefix):] for k in baseline if k.startswith(prefix))
+            paths = sorted(set(local_files) | prior_files)
+            for rel in paths:
+                if not safe_rel(rel): continue
+                path = prefix + rel
+                conflict, _ = merge_one(profile, store, path, baseline, changed)
+                if conflict:
+                    conflicts += 1
+                    preserve_conflict(profile, store, path)
+                    continue
+                ph, sh = file_hash(profile, path), file_hash(store, path)
+                if ph == sh:
+                    baseline[path] = ph
+                    touched_any = True
+
+            # The private manifest is canonical: hashes are measured from the store
+            # after three-way reconciliation, never copied from a diverging profile.
+            actual = {}
+            for rel in paths:
+                path = prefix + rel
+                digest = file_hash(store, path)
+                if digest is not None:
+                    actual[rel] = digest
+            if "SKILL.md" in actual:
+                canonical[name] = {"files": actual}
+            else:
+                canonical.pop(name, None)
 
     # A malformed/unsafe manifest is foreign data: don't replace or normalize it.
     if (canonical != {name: {"files": dict(files)} for name, files in remote.items()} or (remote and touched_any)) and (manifest_valid or not manifest_exists):
@@ -603,6 +660,13 @@ def run(args):
         if conflict: preserve_conflict(profile, store, rel)
         else: baseline["files"][rel] = digest
     conflicts += reconcile_skills(profile, store, baseline["files"], changed)
+    if args.publish_skills_ready:
+        # Chat needs the merged skills. Archiving and Git push can continue
+        # in the sync worker while the session starts.
+        try:
+            atomic_write(profile / ".tiit-experience-ready", b"")
+        except (OSError, Unsafe):
+            pass
     conflicts += export_archives(profile, store, baseline["files"], changed)
     # Baseline updates are staged and promoted by the caller only after push.
     payload = json.dumps(baseline, sort_keys=True, separators=(",", ":")) + "\n"
@@ -615,6 +679,7 @@ def main():
     parser.add_argument("--profile", required=True)
     parser.add_argument("--store", required=True)
     parser.add_argument("--state", required=True)
+    parser.add_argument("--publish-skills-ready", action="store_true")
     args = parser.parse_args()
     try:
         result = run(args)

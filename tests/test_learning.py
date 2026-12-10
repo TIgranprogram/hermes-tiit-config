@@ -1,0 +1,326 @@
+"""Evidence-gate regression tests for the TIIT learning hook.
+
+Model answers below are explicit fixtures at Hermes' side_question boundary. They
+are inputs to validation, not a simulated model or evidence-generation algorithm.
+"""
+import importlib.util
+import json
+import sqlite3
+import subprocess
+import sys
+import tempfile
+from argparse import Namespace
+from datetime import datetime, timedelta, timezone
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+
+ROOT = Path(__file__).resolve().parents[1]
+SPEC = importlib.util.spec_from_file_location("tiit_learning_test", ROOT / "plugins/tiit-learning/__init__.py")
+learning = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(learning)
+CATALOG_SPEC = importlib.util.spec_from_file_location("skill_catalog_test", ROOT / "skill-catalog.py")
+catalog = importlib.util.module_from_spec(CATALOG_SPEC)
+CATALOG_SPEC.loader.exec_module(catalog)
+SYNC_SPEC = importlib.util.spec_from_file_location("experience_data_test", ROOT / "experience-data.py")
+sync = importlib.util.module_from_spec(SYNC_SPEC)
+SYNC_SPEC.loader.exec_module(sync)
+
+
+def successful_history():
+    return [
+        {"role": "user", "content": "Implement parser"},
+        {"role": "assistant", "tool_calls": [{"id": "call-1", "function": {"name": "terminal", "arguments": json.dumps({"command": "python -m pytest"})}}]},
+        {"role": "tool", "tool_call_id": "call-1", "content": json.dumps({"output": "1 passed", "exit_code": 0})},
+    ]
+
+
+def answer(evidence, *, previous="", improvement=""):
+    return json.dumps({
+        "purpose": "verify-parser",
+        "description": "Проверка парсера",
+        "conditions": "После изменения парсера",
+        "steps": ["Запустить целевой набор тестов"],
+        "verification": "Целевой набор завершился без ошибок",
+        "evidence": evidence,
+        "previous": previous,
+        "improvement": improvement,
+    }, ensure_ascii=False)
+
+
+class LearningEvidenceTests(unittest.TestCase):
+    def test_successful_attempt_builds_skill_from_paired_test(self):
+        history = successful_history()
+        evidence = learning.current_evidence(history)
+        self.assertIn(2, evidence)
+        candidate = learning._build_skill(answer(2), learning.project_prefix(Path("C:/tmp/demo")), evidence)
+        self.assertIsNotNone(candidate)
+        self.assertIn("## Проверка", candidate[2])
+
+    def test_unittest_verbosity_is_evidence_but_version_and_help_are_not(self):
+        for flag, expected in (("-v", True), ("-V", False), ("-h", False), ("--help", False)):
+            history = [
+                {"role": "user", "content": "Run tests"},
+                {"role": "assistant", "tool_calls": [{"id": "call", "function": {"name": "terminal", "arguments": json.dumps({"command": f"python -m unittest {flag}"})}}]},
+                {"role": "tool", "tool_call_id": "call", "content": json.dumps({"output": "ok", "exit_code": 0})},
+            ]
+            with self.subTest(flag=flag):
+                self.assertEqual(bool(learning.current_evidence(history)), expected)
+
+    def test_failed_or_unverified_attempt_is_rejected(self):
+        history = successful_history()
+        history[2]["content"] = json.dumps({"output": "failed", "exit_code": 1})
+        evidence = learning.current_evidence(history)
+        self.assertEqual(evidence, {})
+        self.assertIsNone(learning._build_skill(answer(2), learning.project_prefix(Path("C:/tmp/demo")), evidence))
+
+    def test_user_confirmation_is_accepted_but_negated_confirmation_is_not(self):
+        history = [{"role": "user", "content": "Проверил: работает, подтверждаю"}]
+        evidence = learning.current_evidence(history)
+        self.assertEqual(list(evidence), [0])
+        self.assertIsNotNone(learning._build_skill(answer(0), learning.project_prefix(Path("C:/tmp/demo")), evidence))
+        history[0]["content"] = "Не проверил: работает"
+        self.assertEqual(learning.current_evidence(history), {})
+
+    def test_repeat_requires_new_evidence_and_improvement_with_matching_revision(self):
+        evidence = learning.current_evidence(successful_history())
+        prefix = learning.project_prefix(Path("C:/tmp/demo"))
+        original = learning._build_skill(answer(2), prefix, evidence)
+        digest = learning._digest(original[2].encode("utf-8"))
+        self.assertIsNone(learning._build_skill(answer(2, previous=digest), prefix, evidence))
+        improved = learning._build_skill(answer(2, previous=digest, improvement="Добавлен граничный тест, прошедший локально"), prefix, evidence)
+        self.assertIsNotNone(improved)
+        self.assertEqual(improved[1], digest)
+        stale = learning._build_skill(answer(2, previous="0" * 64, improvement="Подтверждённое улучшение"), prefix, evidence)
+        self.assertIsNotNone(stale)  # Revision comparison is enforced atomically by _persist.
+
+    def test_project_catalog_scopes_inventor_and_autocad_and_keeps_portable_skills(self):
+        inventor = learning.Skill("tiit-learned-0123456789ab-drawing-export", "0123456789ab", "drawing-export", "Экспорт чертежа Inventor", "CAD", "Печать Inventor в PDF", "project", "a" * 64, "fixture")
+        autocad = learning.Skill("tiit-learned-fedcba987654-drawing-export", "fedcba987654", "drawing-export", "Экспорт чертежа AutoCAD", "CAD", "Печать AutoCAD в PDF", "project", "b" * 64, "fixture")
+        portable = learning.Skill("tiit-learned-fedcba987654-vector-pdf", "fedcba987654", "vector-pdf", "Экспорт векторного PDF", "Общие чертежи", "Проверка PDF для разных CAD", "portable", "c" * 64, "fixture")
+        library = [inventor, autocad, portable]
+        from_inventor = learning._applicable(library, "tiit-learned-0123456789ab-")
+        from_autocad = learning._applicable(library, "tiit-learned-fedcba987654-")
+        inventor_matches = learning._rank(from_inventor, "Экспорт чертежа Inventor в PDF")
+        autocad_matches = learning._rank(from_autocad, "Экспорт чертежа AutoCAD в PDF")
+        self.assertIn(inventor, [item for _, item in inventor_matches])
+        self.assertNotIn(autocad, from_inventor)
+        self.assertIn(portable, from_inventor)
+        self.assertIn(autocad, [item for _, item in autocad_matches])
+        self.assertNotIn(inventor, from_autocad)
+        self.assertIn(portable, from_autocad)
+
+    def test_hook_uses_current_provider_side_question_and_registers_callback(self):
+        class Context:
+            def __init__(self):
+                self.hooks = {}
+                self.prompts = []
+
+            def register_hook(self, name, callback):
+                self.hooks[name] = callback
+
+            def side_question(self, token, prompt, timeout):
+                self.prompts.append((token, timeout))
+                return answer(0)
+
+        ctx = Context()
+        learning.register(ctx)
+        self.assertIn("post_llm_call", ctx.hooks)
+        evidence = successful_history()
+        callback = ctx.hooks["post_llm_call"]
+        with patch.object(learning, "_persist", return_value=False) as persist:
+            callback(side_question_token="fixture-token", conversation_history=evidence, assistant_response="done", platform="cli")
+        self.assertEqual(ctx.prompts, [("fixture-token", 22)])
+        persist.assert_called_once()
+
+    def test_learned_skill_improvement_reaches_second_profile_offline(self):
+        with tempfile.TemporaryDirectory(prefix="tiit-learning-sync-") as temp:
+            root = Path(temp)
+            profile_a, profile_b, store = root / "profile-a", root / "profile-b", root / "private-store"
+            state_a, state_b = root / "state-a", root / "state-b"
+            for profile in (profile_a, profile_b):
+                (profile / "memories").mkdir(parents=True)
+                (profile / "skills").mkdir()
+            store.mkdir()
+            evidence = learning.current_evidence(successful_history())
+            prefix = learning.project_prefix(root / "project")
+            first = learning._build_skill(answer(2), prefix, evidence)
+            second = learning._build_skill(answer(2, previous=learning._digest(first[2].encode()), improvement="Добавлен тест границы; набор прошёл"), prefix, evidence)
+            self.assertIsNotNone(second)
+            name, _, body, _ = second
+            body += "\n## Подтверждённое улучшение\n\nДобавлен тест границы; набор прошёл\n"
+            local_skill = profile_a / "skills" / name
+            local_skill.mkdir()
+            (local_skill / "SKILL.md").write_text(body, encoding="utf-8")
+            (profile_a / "skills" / ".usage.json").write_text(json.dumps({name: {"created_by": "learn"}}), encoding="utf-8")
+            args_a = Namespace(profile=str(profile_a), store=str(store), state=str(state_a), publish_skills_ready=False)
+            args_b = Namespace(profile=str(profile_b), store=str(store), state=str(state_b), publish_skills_ready=False)
+            self.assertTrue(sync.run(args_a)["ok"])
+            self.assertTrue(sync.run(args_b)["ok"])
+            received = profile_b / "skills" / name / "SKILL.md"
+            self.assertTrue(received.is_file())
+            self.assertEqual(received.read_text(encoding="utf-8"), body)
+            self.assertIn("Добавлен тест границы", received.read_text(encoding="utf-8"))
+            card = catalog.list_skills(profile_b, state_b / "baseline.json")[0]
+            self.assertIn("Условия применения:", card["steps"])
+            self.assertIn("Действия:", card["steps"])
+            self.assertIn("Проверка:", card["steps"])
+            self.assertIn("Подтверждённое улучшение:", card["steps"])
+
+
+class SkillCatalogTests(unittest.TestCase):
+    def test_catalog_metadata_steps_and_project_scope(self):
+        with tempfile.TemporaryDirectory(prefix="tiit-catalog-") as temp:
+            skills = Path(temp) / "skills"
+            project = skills / "tiit-learned-0123456789ab-inventor-export"
+            portable = skills / "drafting" / "portable-cad"
+            project.mkdir(parents=True)
+            portable.mkdir(parents=True)
+            shipped = skills / "project-start"
+            shipped.mkdir()
+            (shipped / "SKILL.md").write_text("---\nname: project-start\n---\nUse project start.\n", encoding="utf-8")
+            (skills / ".bundled_manifest").write_text("project-start:0123456789abcdef\n", encoding="utf-8")
+            hub_skill = skills / "hub-installed"
+            hub_skill.mkdir()
+            (hub_skill / "SKILL.md").write_text("---\nname: Hub helper\n---\nNot a personal skill.\n", encoding="utf-8")
+            (skills / ".hub").mkdir()
+            (skills / ".hub" / "lock.json").write_text(json.dumps({"installed": {"hub-skill-id": {"name": "Hub helper", "install_path": "C:/hub/installed/hub-installed"}}}), encoding="utf-8")
+            (project / "SKILL.md").write_text(
+                '---\nname: tiit-learned-0123456789ab-inventor-export\ntitle: "Экспорт Inventor"\ncategory: "CAD"\nscope: project\nproject_id: 0123456789ab\ndescription: "Вывод чертежей"\n---\n## Действия\n\n1. Экспортировать листы в PDF\n2. Сверить число страниц\n', encoding="utf-8")
+            (portable / "SKILL.md").write_text(
+                '---\ntitle: "Общие размеры"\ncategory: "Чертёж"\nscope: portable\ndescription: "Применимо в разных CAD"\n---\n## Steps\n\n- Проверить единицы документа\n', encoding="utf-8")
+            rows = catalog.list_skills(Path(temp))
+            self.assertEqual(len(rows), 2)
+            inventor = next(row for row in rows if row["title"] == "Экспорт Inventor")
+            self.assertEqual((inventor["scope"], inventor["project_id"], inventor["category"]), ("project", "0123456789ab", "CAD"))
+            self.assertIn("Сверить число страниц", inventor["steps"])
+            common = next(row for row in rows if row["scope"] == "portable")
+            self.assertIsNone(common["project_id"])
+            self.assertIn("Проверить единицы документа", common["steps"])
+
+    def test_new_profile_is_empty_and_metadata_owned_skills_are_listed_but_hub_is_not(self):
+        with tempfile.TemporaryDirectory(prefix="tiit-catalog-provenance-") as temp:
+            skills = Path(temp) / "skills"
+            shipped = skills / "project-start"
+            personal = skills / "my-personal-method"
+            learned = skills / "tiit-learned-0123456789ab-new-method"
+            hub = skills / "hub-provided-method"
+            for directory in (shipped, personal, learned, hub):
+                directory.mkdir(parents=True)
+                (directory / "SKILL.md").write_text("---\ntitle: Method\n---\n## Действия\n\n1. Проверить результат\n", encoding="utf-8")
+            self.assertEqual(catalog.list_skills(Path(temp)), [])
+            (skills / ".usage.json").write_text(json.dumps({
+                "my-personal-method": {"created_by": "agent"},
+                "tiit-learned-0123456789ab-new-method": {"created_by": "learn"},
+                "hub-provided-method": {"created_by": "agent"},
+            }), encoding="utf-8")
+            (skills / ".hub").mkdir()
+            (skills / ".hub" / "lock.json").write_text(json.dumps({"installed": {"hub-id": {"name": "Hub provided method", "install_path": "C:/hub/hub-provided-method"}}}), encoding="utf-8")
+            rows = catalog.list_skills(Path(temp))
+            self.assertEqual({row["id"] for row in rows}, {"my-personal-method", "tiit-learned-0123456789ab-new-method"})
+
+    def test_skill_steps_with_secret_like_content_are_hidden(self):
+        with tempfile.TemporaryDirectory(prefix="tiit-catalog-secret-") as temp:
+            skill = Path(temp) / "skills" / "unsafe"
+            skill.mkdir(parents=True)
+            (skill / "SKILL.md").write_text('---\ntitle: Safe label\n---\n## Steps\n\n- token=ghp_abcdefghijklmnopqrstuvwxyz1234567890\n', encoding="utf-8")
+            (Path(temp) / "skills" / ".usage.json").write_text(json.dumps({"unsafe": {"created_by": "agent"}}), encoding="utf-8")
+            row = catalog.list_skills(Path(temp))[0]
+            self.assertIn("недоступны", row["steps"])
+            self.assertNotIn("ghp_", json.dumps(row, ensure_ascii=False))
+
+    def test_usage_keeps_zero_included_separate_from_unknown_and_auxiliary(self):
+        with tempfile.TemporaryDirectory(prefix="tiit-usage-") as temp:
+            profile = Path(temp)
+            conn = sqlite3.connect(profile / "state.db")
+            conn.executescript("""
+                CREATE TABLE sessions(id TEXT PRIMARY KEY, started_at REAL NOT NULL, input_tokens INTEGER, output_tokens INTEGER,
+                    cache_read_tokens INTEGER, cache_write_tokens INTEGER, estimated_cost_usd REAL, actual_cost_usd REAL, cost_status TEXT);
+                CREATE TABLE session_model_usage(
+                    session_id TEXT, task TEXT, input_tokens INTEGER, output_tokens INTEGER,
+                    cache_read_tokens INTEGER, cache_write_tokens INTEGER,
+                    estimated_cost_usd REAL, actual_cost_usd REAL, cost_status TEXT);
+                CREATE TABLE messages(content TEXT);
+                INSERT INTO messages VALUES('private transcript must never be exposed');
+            """)
+            now = datetime.now(timezone.utc)
+            conn.execute("INSERT INTO sessions VALUES('s1', ?,100,20,10,5,0,NULL,'included')", (now.timestamp(),))
+            conn.execute("INSERT INTO session_model_usage VALUES('s1','',100,20,10,5,0,NULL,'included')")
+            conn.execute("INSERT INTO session_model_usage VALUES('s1','plugin_side_question:tiit-learning',7,3,2,1,0.02,NULL,'estimated')")
+            conn.execute("INSERT INTO session_model_usage VALUES('s1','voice_chat',100,20,10,5,0,NULL,'included')")
+            conn.commit()
+            conn.close()
+            data = catalog.read_usage(profile, 30, now=now)
+            self.assertEqual((data["input_tokens"], data["output_tokens"], data["cache_read_tokens"], data["cache_write_tokens"]), (107, 23, 12, 6))
+            self.assertEqual((data["cost_usd"], data["cost_status"]), (0.02, "estimated"))
+            self.assertEqual(data["auxiliary"]["input_tokens"], 7)
+            self.assertEqual((data["auxiliary"]["cost_usd"], data["auxiliary"]["cost_status"]), (0.02, "estimated"))
+            self.assertEqual(data["auxiliary_by_task"]["plugin_side_question:tiit-learning"]["input_tokens"], 7)
+            self.assertEqual(data["learning"]["input_tokens"], 7)
+            self.assertNotIn("voice_chat", data["auxiliary_by_task"])
+            self.assertTrue(data["totals_complete"])
+            self.assertNotIn("private transcript", json.dumps(data))
+
+    def test_missing_usage_tables_and_unknown_costs_are_not_reported_as_zero(self):
+        with tempfile.TemporaryDirectory(prefix="tiit-usage-unknown-") as temp:
+            profile = Path(temp)
+            conn = sqlite3.connect(profile / "state.db")
+            conn.executescript("""
+                CREATE TABLE sessions(id TEXT PRIMARY KEY, started_at REAL NOT NULL, input_tokens INTEGER, output_tokens INTEGER,
+                    cache_read_tokens INTEGER, cache_write_tokens INTEGER, estimated_cost_usd REAL, actual_cost_usd REAL, cost_status TEXT);
+                CREATE TABLE session_model_usage(
+                    session_id TEXT, task TEXT, input_tokens INTEGER, output_tokens INTEGER,
+                    cache_read_tokens INTEGER, cache_write_tokens INTEGER,
+                    estimated_cost_usd REAL, actual_cost_usd REAL, cost_status TEXT);
+            """)
+            now = datetime.now(timezone.utc)
+            conn.execute("INSERT INTO sessions VALUES('s1', ?,0,0,0,0,0,NULL,'unknown')", (now.timestamp(),))
+            conn.execute("INSERT INTO session_model_usage VALUES('s1','',0,0,0,0,0,NULL,'unknown')")
+            conn.commit()
+            conn.close()
+            data = catalog.read_usage(profile, 7, now=now)
+            self.assertIsNone(data["input_tokens"])
+            self.assertEqual(data["main"]["input_tokens"], 0)
+            self.assertFalse(data["totals_complete"])
+            self.assertIsNone(data["cost_usd"])
+            self.assertEqual(data["cost_status"], "unknown")
+            self.assertEqual(data["learning"]["cost_status"], "unknown")
+            missing = catalog.read_usage(Path(temp) / "absent", 7, now=now)
+            self.assertIsNone(missing["input_tokens"])
+
+    def test_legacy_profile_totals_survive_without_auxiliary_usage_table(self):
+        with tempfile.TemporaryDirectory(prefix="tiit-usage-legacy-") as temp:
+            profile = Path(temp)
+            conn = sqlite3.connect(profile / "state.db")
+            conn.execute("CREATE TABLE sessions(id TEXT PRIMARY KEY, started_at REAL, input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER, cache_write_tokens INTEGER, estimated_cost_usd REAL, actual_cost_usd REAL, cost_status TEXT)")
+            now = datetime.now(timezone.utc)
+            conn.execute("INSERT INTO sessions VALUES('recent', ?,138,14,9,3,0,NULL,'included')", (now.timestamp(),))
+            conn.execute("INSERT INTO sessions VALUES('old', ?,999,999,999,999,2,NULL,'estimated')", ((now - timedelta(days=40)).timestamp(),))
+            conn.commit()
+            conn.close()
+            data = catalog.read_usage(profile, 30, now=now)
+            self.assertFalse(data["totals_complete"])
+            self.assertIsNone(data["input_tokens"])  # Auxiliary history unavailable, so no partial total is shown.
+            self.assertEqual(data["main"]["input_tokens"], 138)
+            self.assertEqual(data["main"]["cost_status"], "included")
+
+    def test_isolated_helper_cli_emits_utf8_json(self):
+        with tempfile.TemporaryDirectory(prefix="tiit-catalog-cli-") as temp:
+            profile = Path(temp)
+            skill = profile / "skills" / "localized"
+            skill.mkdir(parents=True)
+            (skill / "SKILL.md").write_text('---\ntitle: "Габаритный чертёж"\ncategory: "Инвентор"\ndescription: "Проверка состава"\n---\n## Действия\n\n1. Сверить размеры\n', encoding="utf-8")
+            (profile / "skills" / ".usage.json").write_text(json.dumps({"localized": {"created_by": "agent"}}), encoding="utf-8")
+            result = subprocess.run(
+                [sys.executable, "-I", "-B", "-X", "utf8", str(ROOT / "skill-catalog.py"), "--profile", str(profile), "--days", "7"],
+                capture_output=True, timeout=10, check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
+            payload = json.loads(result.stdout.decode("utf-8"))
+            self.assertEqual(payload["skills"][0]["title"], "Габаритный чертёж")
+            self.assertEqual(payload["usage"]["days"], 7)
+
+
+if __name__ == "__main__":
+    unittest.main()

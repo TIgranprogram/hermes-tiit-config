@@ -1,0 +1,9 @@
+name: tiit-learning
+version: "1.0.0"
+description: "Сохраняет подтверждённые способы работы в личных навыках TIIT."
+author: "TIIT"
+provides_hooks:
+  - pre_llm_call
+  - post_llm_call
+capabilities:
+  - llm.side_question

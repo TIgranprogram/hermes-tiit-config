@@ -32,6 +32,10 @@ jobs:
         shell: pwsh
         run: ./tests/panel-startup.ps1
 
+      - name: Run learning and first-chat sync regression (PowerShell 7)
+        shell: pwsh
+        run: ./tests/learning-flow.ps1
+
       - name: Parse scripts on Windows PowerShell 5.1
         shell: powershell
         run: |
@@ -52,6 +56,10 @@ jobs:
       - name: Run isolated panel startup regression (Windows PowerShell 5.1)
         shell: powershell
         run: .\tests\panel-startup.ps1
+
+      - name: Run learning and first-chat sync regression (Windows PowerShell 5.1)
+        shell: powershell
+        run: .\tests\learning-flow.ps1
 
       - name: Run PSScriptAnalyzer
         shell: pwsh
@@ -80,6 +88,14 @@ jobs:
         shell: pwsh
         run: python -m unittest discover -s tests -p test_experience_data.py
 
+      - name: Run verified learning lifecycle tests
+        shell: pwsh
+        run: python -B -m unittest discover -s tests -p test_learning.py
+
+      - name: Compile TIIT learning modules
+        shell: pwsh
+        run: python -B -c "from pathlib import Path; import ast; [ast.parse(Path(p).read_text(encoding='utf-8'), filename=p) for p in ('learning-profile.py','skill-catalog.py','plugins/tiit-learning/__init__.py','tests/test_learning.py')]"
+
       - name: Validate YAML files
         shell: pwsh
         run: |
@@ -90,7 +106,7 @@ jobs:
 
           import yaml
 
-          for name in ("config.yaml", "distribution.yaml"):
+          for name in ("config.yaml", "distribution.yaml", "plugins/tiit-learning/plugin.yaml"):
               with Path(name).open(encoding="utf-8-sig") as file:
                   document = yaml.safe_load(file)
               if not isinstance(document, dict) or not document:
@@ -98,17 +114,23 @@ jobs:
               print(f"Validated {name}")
 
           manifest = yaml.safe_load(Path("distribution.yaml").read_text(encoding="utf-8-sig"))
-          expected_owned = ["SOUL.md", "config.yaml", "skills/project-start", "distribution.yaml"]
+          if manifest.get("version") != "0.5.0":
+              raise SystemExit(f"unexpected distribution version: {manifest.get('version')!r}")
+          expected_owned = ["SOUL.md", "config.yaml", "skills/project-start", "plugins/tiit-learning/__init__.py", "plugins/tiit-learning/plugin.yaml", "distribution.yaml"]
           owned = manifest.get("distribution_owned")
           if owned != expected_owned:
               raise SystemExit(f"distribution_owned mismatch: {owned!r}")
           for relative in expected_owned:
               if not (Path(relative).exists()):
                   raise SystemExit(f"distribution-owned path is missing: {relative}")
+          plugin = yaml.safe_load(Path("plugins/tiit-learning/plugin.yaml").read_text(encoding="utf-8-sig"))
+          if plugin.get("name") != "tiit-learning" or "post_llm_call" not in plugin.get("provides_hooks", []):
+              raise SystemExit("The learning plugin manifest is missing its stable identity or hook")
           excluded = {
               ".git", "AGENTS.md", "README.md", "LEAK-CANARY.txt",
               "experience.ps1", "experience-data.py", "docs/private-003.md",
-              "tests/test_experience_data.py", "tests/update-flow.ps1"
+              "learning-profile.py", "skill-catalog.py", "panel-skills.ps1",
+              "docs/learning-005.md", "tests/test_learning.py", "tests/learning-flow.ps1"
           }
           if excluded.intersection(owned):
               raise SystemExit("repository-only or test data appears in the profile allowlist")

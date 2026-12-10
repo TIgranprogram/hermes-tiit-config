@@ -1,6 +1,9 @@
 ﻿#requires -Version 5.1
 [CmdletBinding()]
-param()
+param(
+    [switch]$BeforeChat,
+    [long]$ReadyAfterTicks
+)
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -150,8 +153,11 @@ function Get-RelativePath([string]$Root, [string]$Path) {
     return $pathFull.Substring($rootFull.Length).Replace('\', '/')
 }
 
-function Assert-NoReparsePoint([string]$Path) {
-    $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+function Assert-NoReparsePoint([string]$Path, [switch]$AllowMissing) {
+    try { $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop } catch [System.Management.Automation.ItemNotFoundException] {
+        if ($AllowMissing) { return }
+        throw
+    }
     if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw 'reparse-point' }
 }
 
@@ -333,6 +339,14 @@ function Get-PythonCandidates {
         }
     }
 
+    foreach ($candidate in $candidates) {
+        $version = Invoke-CapturedProcess $candidate.Executable @('--version') $script:RepoRoot 5
+        if ($version.Started -and !$version.TimedOut -and $version.ExitCode -eq 0 -and $version.Stdout -match '^Python\s+3\.') {
+            Write-Output $candidate
+            return
+        }
+    }
+    $candidates.Clear()
     $hermes = Get-Command hermes -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($hermes) {
         $version = Invoke-CapturedProcess $hermes.Source @('--version') $script:RepoRoot 10
@@ -659,7 +673,7 @@ function Get-BackendPython {
 function Invoke-Backend([string]$Python, [string]$Profile, [string]$Store, [string]$CandidateState) {
     $backendPath = Join-Path $script:RepoRoot 'experience-data.py'
     if (!(Test-Path -LiteralPath $backendPath -PathType Leaf)) { throw 'backend-missing' }
-    $args = @('-I', '-B', $backendPath, '--profile', $Profile, '--store', $Store, '--state', $CandidateState)
+    $args = @('-I', '-B', $backendPath, '--profile', $Profile, '--store', $Store, '--state', $CandidateState, '--publish-skills-ready')
     $result = Invoke-CapturedProcess $Python $args $script:RepoRoot 600
     if (!$result.Started -or $result.TimedOut -or $result.ExitCode -ne 0) { throw 'backend-failed' }
     try { $json = ConvertFrom-Json -InputObject ([string]$result.Stdout).Trim() } catch { throw 'backend-output-invalid' }
@@ -831,6 +845,19 @@ function Invoke-OneSync([string]$Profile, [string]$Python) {
     throw 'push-raced-repeatedly'
 }
 
+function Test-ChatExperienceReady([string]$Profile) {
+    if (!$BeforeChat -or $ReadyAfterTicks -le 0) { return $false }
+    $receipt = Get-Item -LiteralPath (Join-Path $Profile '.tiit-experience-ready') -Force -ErrorAction SilentlyContinue
+    return ($null -ne $receipt -and !$receipt.PSIsContainer -and
+        !($receipt.Attributes -band [IO.FileAttributes]::ReparsePoint) -and
+        $receipt.LastWriteTimeUtc.Ticks -ge $ReadyAfterTicks)
+}
+
+function Request-ExperienceRetry {
+    $stream = [IO.File]::Open($script:PendingPath, 'OpenOrCreate', 'ReadWrite', 'ReadWrite')
+    $stream.Dispose()
+}
+
 function Convert-ExperienceError([string]$Code) {
     switch -Regex ($Code) {
         '^profile-' { return 'Профиль tiit не подтверждён как принадлежащий этой установке; синхронизация остановлена.' }
@@ -876,6 +903,35 @@ try {
     Assert-NoReparseAncestors $script:ExperienceRoot $localData
     Assert-NoReparsePoint $script:ExperienceRoot
     if ($script:ExperienceRoot.StartsWith($script:RepoRoot.TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) { throw 'unsafe-store-location' }
+    $profilePath = Resolve-OwnedProfile
+    $lockPath = Join-Path $script:ExperienceRoot 'sync.lock'
+    Assert-NoReparsePoint $lockPath -AllowMissing
+    Assert-NoReparsePoint $script:PendingPath -AllowMissing
+    $lockWait = [Diagnostics.Stopwatch]::StartNew()
+    $maxLockSeconds = if ($BeforeChat) { 30 } else { 8 }
+    $queued = $false
+    while (!$script:LockStream) {
+        if (Test-ChatExperienceReady $profilePath) {
+            Write-ExperienceResult $true 'Последние полученные навыки доступны в чате.'
+            exit 0
+        }
+        try {
+            $script:LockStream = New-Object IO.FileStream($lockPath, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+        } catch [IO.IOException] {
+            if (!$BeforeChat -and !$queued) {
+                # The marker is only a request to rescan the live profile.
+                Request-ExperienceRetry
+                $queued = $true
+            }
+            if ($lockWait.Elapsed.TotalSeconds -ge $maxLockSeconds) { throw 'lock-busy' }
+            Start-Sleep -Milliseconds 250
+        }
+    }
+    if (Test-ChatExperienceReady $profilePath) {
+        Write-ExperienceResult $true 'Последние полученные навыки доступны в чате.'
+        exit 0
+    }
+
     $script:HooksDirectory = Join-Path $script:ExperienceRoot 'disabled-hooks'
     $script:SafeGitConfig = Join-Path $script:ExperienceRoot 'git-global.config'
     if (!(Test-Path -LiteralPath $script:HooksDirectory -PathType Container)) { New-Item -ItemType Directory -Path $script:HooksDirectory | Out-Null }
@@ -885,30 +941,21 @@ try {
     if (([IO.File]::ReadAllText($script:SafeGitConfig)).Trim()) { throw 'git-config-unsafe' }
     if (@(Get-ChildItem -LiteralPath $script:HooksDirectory -Force -ErrorAction Stop).Count -ne 0) { throw 'git-hooks-unsafe' }
     $script:ShippedSkillRoots = @(Get-ShippedSkillRoots)
-
-    $profilePath = Resolve-OwnedProfile
-    $python = Get-BackendPython
-    if ($null -eq $python) { throw 'python-unavailable' }
-    $lockPath = Join-Path $script:ExperienceRoot 'sync.lock'
-    $lockDeadline = [DateTime]::UtcNow.AddSeconds(120)
-    while (!$script:LockStream) {
-        try {
-            $script:LockStream = New-Object IO.FileStream($lockPath, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
-        } catch [IO.IOException] {
-            [IO.File]::WriteAllText($script:PendingPath, 'pending', $script:Utf8NoBom)
-            if ([DateTime]::UtcNow -ge $lockDeadline) { throw 'lock-busy' }
-            Start-Sleep -Milliseconds 500
-        }
-    }
-
     Recover-StatePromotion
     if (Test-Path -LiteralPath $script:StatePath -PathType Container) { Assert-NoReparsePointsInTree $script:StatePath }
+    $python = Get-BackendPython
+    if ($null -eq $python) { throw 'python-unavailable' }
     $result = $null
     for ($pass = 0; $pass -lt 3; $pass++) {
         if ($pass -gt 0 -and !(Test-Path -LiteralPath $script:PendingPath -PathType Leaf)) { break }
         if (Test-Path -LiteralPath $script:PendingPath -PathType Leaf) { Remove-Item -LiteralPath $script:PendingPath -Force -ErrorAction SilentlyContinue }
-        $result = Invoke-OneSync $profilePath $python.Executable
-        if (!$result.Ok) { throw 'sync-failed' }
+        try {
+            $result = Invoke-OneSync $profilePath $python.Executable
+            if (!$result.Ok) { throw 'sync-failed' }
+        } catch {
+            Request-ExperienceRetry
+            throw
+        }
     }
     if (Test-Path -LiteralPath $script:PendingPath -PathType Leaf) { throw 'lock-pending' }
     $ok = $true
