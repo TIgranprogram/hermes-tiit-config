@@ -118,7 +118,7 @@ def _skill_provenance(skills_root):
 
     hub_names = set()
     hub_path = skills_root / ".hub" / "lock.json"
-    if hub_path.exists():
+    if hub_path.exists() or hub_path.is_symlink():
         text = _safe_file(hub_path, 262144)
         try:
             data = json.loads(text) if text is not None else None
