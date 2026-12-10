@@ -9,7 +9,10 @@ if (Test-Path -LiteralPath $settingsFile -PathType Leaf) {
     try {
         $recentProjects = @(
             Get-Content -LiteralPath $settingsFile -Raw | ConvertFrom-Json |
-                Where-Object { $_ -is [string] -and (Test-Path -LiteralPath $_ -PathType Container) }
+                Where-Object {
+                    $_ -is [string] -and ![string]::IsNullOrWhiteSpace($_) -and
+                    (Test-Path -LiteralPath $_ -PathType Container)
+                }
         )
     } catch {
         Write-Warning 'Не удалось прочитать список последних проектов.'
@@ -56,7 +59,9 @@ function Start-PanelAction([string]$Action) {
         $workingDirectory = $PSScriptRoot
         $options = ''
         if ($Action -eq 'Chat') {
-            $project = Get-Item -LiteralPath $projectPicker.Text.Trim() -ErrorAction Stop
+            $projectPath = $projectPicker.Text.Trim()
+            if (!$projectPath) { throw 'Сначала выберите папку проекта.' }
+            $project = Get-Item -LiteralPath $projectPath -ErrorAction Stop
             if (!$project.PSIsContainer -or $project.PSProvider.Name -ne 'FileSystem') {
                 throw 'Выберите папку проекта.'
             }
@@ -99,14 +104,15 @@ $form.Controls.Add($projectPicker)
 [void](Add-Button 'Выбрать…' 422 42 106 {
     $picker = New-Object System.Windows.Forms.FolderBrowserDialog
     try {
-        if (Test-Path -LiteralPath $projectPicker.Text -PathType Container) {
-            $picker.SelectedPath = $projectPicker.Text
+        $selectedPath = $projectPicker.Text.Trim()
+        if ($selectedPath -and (Test-Path -LiteralPath $selectedPath -PathType Container)) {
+            $picker.SelectedPath = $selectedPath
         }
         if ($picker.ShowDialog($form) -eq [System.Windows.Forms.DialogResult]::OK) {
-            try { Remember-Project $picker.SelectedPath } catch {
-                [void][System.Windows.Forms.MessageBox]::Show($form, $_.Exception.Message, 'Hermes TIIT')
-            }
+            Remember-Project $picker.SelectedPath
         }
+    } catch {
+        [void][System.Windows.Forms.MessageBox]::Show($form, $_.Exception.Message, 'Hermes TIIT')
     } finally {
         $picker.Dispose()
     }
