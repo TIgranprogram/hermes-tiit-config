@@ -52,17 +52,34 @@ try {
     $showIndex = $source.LastIndexOf($showDialog, [StringComparison]::Ordinal)
     if ($showIndex -lt 0) { throw 'Could not locate the panel message loop.' }
     $catalogSmoke = @'
-$smokeState = @{ PhaseClock = [Diagnostics.Stopwatch]::new(); Stage = 0; Preparation = 0; Tools = 0; Accounts = 0; LastStatus = '' }
+$smokeState = @{
+    PhaseClock = [Diagnostics.Stopwatch]::new()
+    Stage = 0; Preparation = 0; Tools = 0; Accounts = 0
+    LastPhase = ''; LastStatus = ''
+}
 $smokeProgress = Join-Path $env:HERMES_TIIT_PANEL_TEST_ROOT 'panel.progress'
 $smokeWatch = New-Object System.Windows.Forms.Timer
 $smokeWatch.Interval = 100
 $smokeWatch.Add_Tick({
     try {
-        $status = 'stage={0}; update running={1}, message={2}; experience running={3}, message={4}; catalogue running={5}, message={6}; preparation={7}, message={8}' -f
+        # One deadline per confirmed test step, rather than one for the entire startup sequence.
+        $phase = '{0}/{1}/{2}/{3}' -f $smokeState.Stage, $smokeState.Preparation, $smokeState.Tools, $smokeState.Accounts
+        if ($phase -cne $smokeState.LastPhase) {
+            $smokeState.LastPhase = $phase
+            $smokeState.PhaseClock.Restart()
+        }
+        $prepareProcess = $prepareState.Process
+        $prepareStatus = if ($prepareProcess) {
+            'exited={0}, stdout ready={1}, stderr ready={2}' -f $prepareProcess.HasExited,
+                $prepareState.Output.IsCompleted, $prepareState.Errors.IsCompleted
+        } else { 'idle' }
+        $status = 'stage={0}; update running={1}, message={2}; experience running={3}, message={4}; catalogue running={5}, message={6}; preparation={7} ({8}), message={9}; tools={10}; accounts={11}' -f
             $smokeState.Stage, $updateState.Running, $panelMessage.Text, $experienceState.Running, $experienceMessage.Text,
-            [bool]$skillCatalogState.Process, $skillCatalogMessage.Text, $smokeState.Preparation, $prepareMessage.Text
+            [bool]$skillCatalogState.Process, $skillCatalogMessage.Text, $smokeState.Preparation, $prepareStatus,
+            $prepareMessage.Text, $smokeState.Tools, $smokeState.Accounts
         if ($smokeState.LastStatus -ne $status) {
-            [IO.File]::AppendAllText($smokeProgress, $status + [Environment]::NewLine)
+            $progressLine = '[{0} ms into step] {1}{2}' -f $smokeState.PhaseClock.ElapsedMilliseconds, $status, [Environment]::NewLine
+            [IO.File]::AppendAllText($smokeProgress, $progressLine)
             $smokeState.LastStatus = $status
         }
         if ($smokeState.PhaseClock.Elapsed.TotalSeconds -ge 30) { throw "Timed out waiting for $status" }
@@ -94,7 +111,6 @@ function Invoke-CatalogSmokeStep {
             if (!((Test-PanelAccountsSmoke) -eq 'Done')) { return }
             Set-PanelPage 'Skills'
             $smokeState.Stage = 1
-            $smokeState.PhaseClock.Restart()
         }
         return
     }
@@ -111,7 +127,6 @@ function Invoke-CatalogSmokeStep {
         if ($skillUsageCost.Text -notmatch 'нет данных') { throw 'Unknown cost was not marked as unavailable.' }
         $skillDays.SelectedIndex = 0
         $smokeState.Stage = 2
-        $smokeState.PhaseClock.Restart()
         return
     }
     if ($smokeState.Stage -eq 2) {
@@ -120,7 +135,6 @@ function Invoke-CatalogSmokeStep {
         }
         $skillReload.PerformClick()
         $smokeState.Stage = 3
-        $smokeState.PhaseClock.Restart()
         return
     }
     if ($smokeState.Stage -eq 3) {
@@ -130,7 +144,6 @@ function Invoke-CatalogSmokeStep {
         }
         $skillCatalogState.RefreshAfter = [DateTime]::MinValue
         $smokeState.Stage = 4
-        $smokeState.PhaseClock.Restart()
         return
     }
     if ($skillList.Nodes[0].Nodes.Count -ne 3) { return }
@@ -269,7 +282,6 @@ function Test-PanelAccountsSmoke {
             Set-PanelPage 'Project'
             $providerPicker.SelectedIndex = 1
             $smokeState.Accounts = 1
-            $smokeState.PhaseClock.Restart()
         }
         1 {
             if ($accountPicker.SelectedItem.Id -ne 'codex-a' -or !$accountPicker.SelectedItem.Preferred -or
@@ -353,7 +365,6 @@ function Test-PanelAccountsSmoke {
 }
 $form.Add_Shown({
     [IO.File]::WriteAllText($smokeProgress, ('shown' + [Environment]::NewLine))
-    $smokeState.PhaseClock.Start()
     $smokeWatch.Start()
 })
 '@
@@ -549,9 +560,9 @@ $result | ConvertTo-Json -Compress -Depth 4
         $markers = @('update.started', 'experience.started') | ForEach-Object {
             "$_=$(Test-Path -LiteralPath (Join-Path $testRoot $_) -PathType Leaf)"
         }
-        $exceptionText = if (Test-Path -LiteralPath $logPath -PathType Leaf) { Get-Content -LiteralPath $logPath -Raw } else { 'none' }
+        $exceptionText = if (Test-Path -LiteralPath $logPath -PathType Leaf) { Get-Content -LiteralPath $logPath -Raw -Encoding UTF8 } else { 'none' }
         $progressPath = Join-Path $testRoot 'panel.progress'
-        $progress = if (Test-Path -LiteralPath $progressPath -PathType Leaf) { Get-Content -LiteralPath $progressPath -Raw } else { 'panel was never shown' }
+        $progress = if (Test-Path -LiteralPath $progressPath -PathType Leaf) { Get-Content -LiteralPath $progressPath -Raw -Encoding UTF8 } else { 'panel was never shown' }
         $outcome = if ($forcedClose) { "Panel did not close within $exitTimeoutSeconds seconds" } else { "Panel exit code $($process.ExitCode)" }
         throw ("{0}. Markers: {1}. Progress: {2}. ThreadException: {3}. stdout: {4}. stderr: {5}" -f
             $outcome, ($markers -join ', '), $progress, $exceptionText, $stdout, $stderr)
