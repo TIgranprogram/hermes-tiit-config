@@ -1,6 +1,13 @@
+display:
+  language: ru
 memory:
   memory_enabled: true
   user_profile_enabled: true
 sessions:
   auto_archive: false
   auto_prune: false
+telemetry:
+  shared_metrics:
+    enabled: false
+    send: false
+    offer_version: 2 # Hermes marks this version of the opt-out as already answered.

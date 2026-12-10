@@ -1,6 +1,11 @@
+# Deny-all + whitelist: новые файлы Git по умолчанию игнорирует.
+# Для публикации добавьте точное исключение для файла и его родительских папок,
+# затем проверьте git status. Не разрешайте целиком папки с секретами или данными.
 /*
 !/.gitignore
 !/README.md
+!/LICENSE
+!/CHANGELOG.md
 !/distribution.yaml
 !/config.yaml
 !/SOUL.md
@@ -13,3 +18,8 @@
 !/skills/project-start/
 /skills/project-start/*
 !/skills/project-start/SKILL.md
+!/.github/
+/.github/*
+!/.github/workflows/
+/.github/workflows/*
+!/.github/workflows/ci.yml
