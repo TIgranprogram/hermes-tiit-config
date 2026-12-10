@@ -1,7 +1,6 @@
-#requires -Version 5.1
+﻿#requires -Version 5.1
 $ErrorActionPreference = 'Stop'
 . (Join-Path (Split-Path -Parent $PSScriptRoot) 'install.ps1')
-. (Join-Path (Split-Path -Parent $PSScriptRoot) 'packaging\Uninstall.ps1')
 
 function Assert-TiitFixture([bool]$Condition, [string]$Message) {
     if (!$Condition) { throw $Message }
@@ -37,11 +36,11 @@ try {
     $child = Invoke-TiitProcess $shell @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $nativeFixture, $expectedPath)
     Assert-TiitFixture ($child.Code -eq 37 -and $child.Text -ceq $expectedPath) 'Native exit code or Windows argument quoting was lost.'
 
-    function Get-TiitProgramsDirectory { Join-Path $fixtureRoot 'test Programs' }
+    function Get-TiitProgramsDirectory { Join-Path $fixtureRoot 'Меню 日本' }
     function Get-TiitUninstallKey { $script:FixtureRegistry }
     $testPrograms = Get-TiitProgramsDirectory
     [void][IO.Directory]::CreateDirectory($testPrograms)
-    $integrationRoot = Join-Path $fixtureRoot 'integration'
+    $integrationRoot = Join-Path $fixtureRoot 'Подготовка 한글'
     $integrationCheckout = Join-Path $integrationRoot 'app'
     New-TiitFixtureCheckout $integrationCheckout
     New-TiitFixtureFile (Join-Path $integrationRoot 'install.lock')
@@ -53,22 +52,48 @@ try {
     Register-TiitLaunch $integrationRoot $integrationCheckout
     $links = @(Get-ChildItem -LiteralPath $testPrograms -Filter '*.lnk')
     Assert-TiitFixture ($links.Count -eq 2) 'The real COM registration did not create both shortcuts.'
-    $wscript = New-Object -ComObject WScript.Shell
-    $shortcuts = @($links | ForEach-Object { $wscript.CreateShortcut($_.FullName) })
+    $shortcuts = @($links | ForEach-Object { [HermesTiit.WindowsShortcuts]::Read($_.FullName) })
     Assert-TiitFixture (@($shortcuts | Where-Object TargetPath -ne $shell).Count -eq 0) 'A shortcut has the wrong target.'
-    Assert-TiitFixture (@($shortcuts | Where-Object Arguments -match '-GitHubLogin$').Count -eq 1) 'The interactive login shortcut is missing.'
+    Assert-TiitFixture (@($shortcuts | Where-Object WorkingDirectory -cne $integrationRoot).Count -eq 0) 'A shortcut lost its Unicode working directory.'
+    $loginLink = Join-Path $testPrograms 'Вход в GitHub — Hermes TIIT.lnk'
+    $loginShortcut = [HermesTiit.WindowsShortcuts]::Read($loginLink)
+    $launchPath = Join-Path $integrationRoot 'Launch.ps1'
+    Assert-TiitFixture ($loginShortcut.Arguments -ceq "-NoProfile -NoExit -ExecutionPolicy Bypass -File `"$launchPath`" -GitHubLogin") 'The interactive login shortcut lost its Unicode argument.'
+    Assert-TiitFixture ($loginShortcut.Description -ceq 'Вход в GitHub для синхронизации личного опыта') 'The shortcut description lost Unicode characters.'
     Assert-TiitFixture ((Get-ItemPropertyValue -LiteralPath $script:FixtureRegistry -Name InstallLocation) -eq $integrationRoot) 'The real Windows Apps registration is missing.'
+
+    [HermesTiit.WindowsShortcuts]::Write($loginLink, $shell, '-NoExit', $integrationRoot, 'Чужой ярлык')
+    $foreignHash = (Get-FileHash -LiteralPath $loginLink).Hash
+    $foreignRefused = $false
+    try { Register-TiitLaunch $integrationRoot $integrationCheckout }
+    catch { $foreignRefused = $_.Exception.Data['TiitInstallExitCode'] -eq 1 }
+    Assert-TiitFixture ($foreignRefused -and (Get-FileHash -LiteralPath $loginLink).Hash -eq $foreignHash) 'Repeating installation changed a foreign shortcut with a Unicode name.'
 
     $updatedLauncher = @'
 param([string]$InstallRoot, [switch]$GitHubLogin)
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 [Console]::Out.WriteLine([int]$GitHubLogin.IsPresent)
 [Console]::Out.WriteLine($InstallRoot)
 '@
     New-TiitFixtureFile (Join-Path $integrationCheckout 'packaging\Launch.ps1') $updatedLauncher
     $launched = Invoke-TiitProcess $shell @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $integrationRoot 'Launch.ps1'), '-GitHubLogin')
     Assert-TiitFixture ($launched.Code -eq 0 -and $launched.Text -match ('^1\r?\n' + [regex]::Escape($integrationRoot) + '$')) 'Installed shim did not run the current checkout launcher.'
-    Remove-TiitIntegration $integrationRoot $script:FixtureRegistry $testPrograms
-    Assert-TiitFixture (!(Test-Path -LiteralPath $script:FixtureRegistry) -and @(Get-ChildItem -LiteralPath $testPrograms).Count -eq 0) 'Windows removal left registrations.'
+    [HermesTiit.WindowsShortcuts]::Write($loginLink, $shell, $loginShortcut.Arguments, $integrationRoot, $loginShortcut.Description)
+    $foreignPanel = Join-Path $testPrograms 'Hermes TIIT.lnk'
+    [HermesTiit.WindowsShortcuts]::Write($foreignPanel, $shell, '-NoExit', $integrationRoot, 'Чужой ярлык')
+    $foreignPanelHash = (Get-FileHash -LiteralPath $foreignPanel).Hash
+    $removalFixture = Join-Path $fixtureRoot 'uninstall fixture.ps1'
+    New-TiitFixtureFile $removalFixture @'
+param([string]$Root, [string]$Key, [string]$Programs)
+$ErrorActionPreference = 'Stop'
+. (Join-Path $Root 'Uninstall.ps1')
+Remove-TiitIntegration $Root $Key $Programs
+'@
+    $removal = Invoke-TiitProcess $shell @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File',
+        $removalFixture, $integrationRoot, $script:FixtureRegistry, $testPrograms)
+    Assert-TiitFixture ($removal.Code -eq 0 -and !(Test-Path -LiteralPath $script:FixtureRegistry) -and !(Test-Path -LiteralPath $loginLink)) 'Windows removal left the owned registration or Unicode shortcut.'
+    Assert-TiitFixture ((Get-FileHash -LiteralPath $foreignPanel).Hash -eq $foreignPanelHash) 'Windows removal changed the foreign shortcut.'
+    Assert-TiitFixture (!(Test-Path -LiteralPath (Join-Path $integrationRoot 'Shortcuts.cs'))) 'Windows removal left the installed shortcut helper.'
     Assert-TiitFixture ((Test-Path -LiteralPath $integrationCheckout) -and !(Test-Path -LiteralPath (Join-Path $integrationRoot 'Launch.ps1'))) 'Windows removal did not preserve the checkout and remove its integration.'
 
     function Reset-TiitFixture([string]$Name) {

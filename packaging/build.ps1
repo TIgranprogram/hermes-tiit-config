@@ -13,7 +13,7 @@ if (!$compiler) { throw 'The Windows .NET Framework C# compiler (csc.exe) was no
 $OutputDirectory = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDirectory)
 [void][IO.Directory]::CreateDirectory($OutputDirectory)
 $output = Join-Path $OutputDirectory 'Hermes-TIIT-Setup.exe'
-$sources = @('install.ps1', 'runtime.ps1', 'packaging\Launch.ps1', 'packaging\Uninstall.ps1')
+$sources = @('install.ps1', 'runtime.ps1', 'packaging\Launch.ps1', 'packaging\Uninstall.ps1', 'packaging\Shortcuts.cs')
 $resources = foreach ($file in $sources) {
     $source = Join-Path $root $file
     if (!(Test-Path -LiteralPath $source -PathType Leaf)) { throw "Missing build input: $file" }

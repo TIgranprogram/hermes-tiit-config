@@ -23,7 +23,7 @@ internal static class Installer
 
 internal sealed class SetupWindow : Form
 {
-    private static readonly string[] Payload = { "install.ps1", "runtime.ps1", "Launch.ps1", "Uninstall.ps1" };
+    private static readonly string[] Payload = { "install.ps1", "runtime.ps1", "Launch.ps1", "Uninstall.ps1", "Shortcuts.cs" };
     private readonly ProgressBar progress = new ProgressBar { Dock = DockStyle.Fill };
     private readonly TextBox messages = new TextBox
     {

@@ -64,6 +64,7 @@
 !/packaging/
 /packaging/*
 !/packaging/Installer.cs
+!/packaging/Shortcuts.cs
 !/packaging/build.ps1
 !/packaging/Launch.ps1
 !/packaging/Uninstall.ps1

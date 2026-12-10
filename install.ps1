@@ -295,27 +295,24 @@ function Register-TiitLaunch([string]$Root, [string]$Checkout) {
             Description = 'Вход в GitHub для синхронизации личного опыта'
         }
     }
-    $shell = New-Object -ComObject WScript.Shell
-    $shortcuts = foreach ($item in $links.GetEnumerator()) {
+    if (!('HermesTiit.WindowsShortcuts' -as [type])) {
+        Add-Type -Path (Join-Path $script:PayloadDirectory 'Shortcuts.cs')
+    }
+    foreach ($item in $links.GetEnumerator()) {
         $shortcutPath = Join-Path $programs $item.Key
         Assert-TiitPlainEntry $shortcutPath $false
-        $shortcut = $shell.CreateShortcut($shortcutPath)
-        if ((Test-Path -LiteralPath $shortcutPath) -and
-            ($shortcut.TargetPath -ne $script:PowerShell -or $shortcut.Arguments -ne $item.Value.Arguments)) {
+        if (!(Test-Path -LiteralPath $shortcutPath -PathType Leaf)) { continue }
+        $shortcut = [HermesTiit.WindowsShortcuts]::Read($shortcutPath)
+        if ($shortcut.TargetPath -ne $script:PowerShell -or $shortcut.Arguments -ne $item.Value.Arguments) {
             Stop-TiitInstall 'В меню «Пуск» уже есть другой ярлык Hermes TIIT. Переименуйте его и повторите установку.'
         }
-        $shortcut.TargetPath = $script:PowerShell
-        $shortcut.Arguments = $item.Value.Arguments
-        $shortcut.WorkingDirectory = $Root
-        $shortcut.Description = $item.Value.Description
-        $shortcut
     }
     $key = Get-TiitUninstallKey
     if ((Test-Path -LiteralPath $key) -and (Get-ItemPropertyValue -LiteralPath $key -Name 'InstallLocation' -ErrorAction SilentlyContinue) -ne $Root) {
         Stop-TiitInstall 'В Windows уже зарегистрирована другая установка Hermes TIIT.'
     }
 
-    foreach ($name in @('Launch.ps1', 'Uninstall.ps1')) {
+    foreach ($name in @('Launch.ps1', 'Uninstall.ps1', 'Shortcuts.cs')) {
         Save-TiitFile (Join-Path $Root $name) ([IO.File]::ReadAllBytes((Join-Path $script:PayloadDirectory $name)))
     }
     $gcmPath = Join-Path $Root 'gcm'
@@ -329,7 +326,10 @@ function Register-TiitLaunch([string]$Root, [string]$Checkout) {
     }
     Save-TiitFile (Join-Path $Root 'launch.json') ($script:Utf8.GetBytes(($state | ConvertTo-Json -Compress)))
 
-    foreach ($shortcut in $shortcuts) { $shortcut.Save() }
+    foreach ($item in $links.GetEnumerator()) {
+        $shortcutPath = Join-Path $programs $item.Key
+        [HermesTiit.WindowsShortcuts]::Write($shortcutPath, $script:PowerShell, $item.Value.Arguments, $Root, $item.Value.Description)
+    }
 
     if (!(Test-Path -LiteralPath $key)) {
         [void](New-Item -Path $key)
