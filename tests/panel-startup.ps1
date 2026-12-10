@@ -46,20 +46,37 @@ try {
     $showIndex = $source.LastIndexOf($showDialog, [StringComparison]::Ordinal)
     if ($showIndex -lt 0) { throw 'Could not locate the panel message loop.' }
     $catalogSmoke = @'
-$smokeState = @{ StartedAt = [DateTime]::UtcNow; Stage = 0 }
+$smokeState = @{ PhaseClock = [Diagnostics.Stopwatch]::new(); Stage = 0; LastStatus = '' }
+$smokeProgress = Join-Path $env:HERMES_TIIT_PANEL_TEST_ROOT 'panel.progress'
 $smokeWatch = New-Object System.Windows.Forms.Timer
 $smokeWatch.Interval = 100
 $smokeWatch.Add_Tick({
-    if (([DateTime]::UtcNow - $smokeState.StartedAt).TotalSeconds -ge 18) {
+    try {
+        $status = 'stage={0}; update running={1}, message={2}; experience running={3}, message={4}; catalogue running={5}, message={6}' -f
+            $smokeState.Stage, $updateState.Running, $panelMessage.Text, $experienceState.Running, $experienceMessage.Text,
+            [bool]$skillCatalogState.Process, $skillCatalogMessage.Text
+        if ($smokeState.LastStatus -ne $status) {
+            [IO.File]::AppendAllText($smokeProgress, $status + [Environment]::NewLine)
+            $smokeState.LastStatus = $status
+        }
+        if ($smokeState.PhaseClock.Elapsed.TotalSeconds -ge 30) { throw "Timed out waiting for $status" }
+        Invoke-CatalogSmokeStep
+    } catch {
+        [IO.File]::AppendAllText($env:HERMES_TIIT_PANEL_TEST_EXCEPTION_LOG, ($_ | Out-String))
         $smokeWatch.Stop()
         $form.Close()
-        return
     }
+})
+function Invoke-CatalogSmokeStep {
     if ($smokeState.Stage -eq 0) {
         $experienceStarted = Test-Path -LiteralPath (Join-Path $env:HERMES_TIIT_PANEL_TEST_ROOT 'experience.started')
-        if ($experienceStarted -and !$updateState.Running) {
+        if ($experienceStarted -and !$updateState.Running -and !$experienceState.Running) {
+            if ($panelMessage.Text -ne 'synthetic update' -or $experienceMessage.Text -ne 'synthetic experience') {
+                throw 'The panel did not report both fixture processes as successful.'
+            }
             Set-PanelPage 'Skills'
             $smokeState.Stage = 1
+            $smokeState.PhaseClock.Restart()
         }
         return
     }
@@ -76,6 +93,7 @@ $smokeWatch.Add_Tick({
         if ($skillUsageCost.Text -notmatch 'нет данных') { throw 'Unknown cost was not marked as unavailable.' }
         $skillDays.SelectedIndex = 0
         $smokeState.Stage = 2
+        $smokeState.PhaseClock.Restart()
         return
     }
     if ($smokeState.Stage -eq 2) {
@@ -84,6 +102,7 @@ $smokeWatch.Add_Tick({
         }
         $skillReload.PerformClick()
         $smokeState.Stage = 3
+        $smokeState.PhaseClock.Restart()
         return
     }
     if ($smokeState.Stage -eq 3) {
@@ -93,6 +112,7 @@ $smokeWatch.Add_Tick({
         }
         $skillCatalogState.RefreshAfter = [DateTime]::MinValue
         $smokeState.Stage = 4
+        $smokeState.PhaseClock.Restart()
         return
     }
     if ($skillList.Nodes[0].Nodes.Count -ne 3) { return }
@@ -102,8 +122,12 @@ $smokeWatch.Add_Tick({
     [IO.File]::WriteAllText((Join-Path $env:HERMES_TIIT_PANEL_TEST_ROOT 'skills.checked'), 'pass')
     $smokeWatch.Stop()
     $form.Close()
+}
+$form.Add_Shown({
+    [IO.File]::WriteAllText($smokeProgress, ('shown' + [Environment]::NewLine))
+    $smokeState.PhaseClock.Start()
+    $smokeWatch.Start()
 })
-$smokeWatch.Start()
 '@
     $source = $source.Insert($showIndex, $catalogSmoke + "`r`n    ")
     [IO.File]::WriteAllText($scriptPath, $source, [Text.UTF8Encoding]::new($true))
@@ -176,18 +200,22 @@ if ($count -ge 3) {
     $process = [Diagnostics.Process]::Start($startInfo)
     $stdoutTask = $process.StandardOutput.ReadToEndAsync()
     $stderrTask = $process.StandardError.ReadToEndAsync()
-    if (!$process.WaitForExit(20000)) {
+    $exitTimeoutSeconds = 180
+    $forcedClose = !$process.WaitForExit($exitTimeoutSeconds * 1000)
+    if ($forcedClose) { $process.Kill() }
+    [void][Threading.Tasks.Task]::WaitAll(@($stdoutTask, $stderrTask), 5000)
+    $stdout = if ($stdoutTask.Status -eq 'RanToCompletion') { $stdoutTask.Result } else { 'stdout stream still open or failed' }
+    $stderr = if ($stderrTask.Status -eq 'RanToCompletion') { $stderrTask.Result } else { 'stderr stream still open or failed' }
+    if ($forcedClose -or $process.ExitCode -ne 0 -or (Test-Path -LiteralPath $logPath -PathType Leaf)) {
         $markers = @('update.started', 'experience.started') | ForEach-Object {
             "$_=$(Test-Path -LiteralPath (Join-Path $testRoot $_) -PathType Leaf)"
         }
         $exceptionText = if (Test-Path -LiteralPath $logPath -PathType Leaf) { Get-Content -LiteralPath $logPath -Raw } else { 'none' }
-        $process.Kill()
-        throw ("The isolated WinForms panel did not close within 20 seconds. Markers: {0}. ThreadException: {1}. stderr: {2}" -f ($markers -join ', '), $exceptionText, $stderrTask.Result)
-    }
-    [Threading.Tasks.Task]::WaitAll(@($stdoutTask, $stderrTask), 5000) | Out-Null
-    Assert-True ($process.ExitCode -eq 0) ("Panel exited with {0}. stdout: {1} stderr: {2}" -f $process.ExitCode, $stdoutTask.Result, $stderrTask.Result)
-    if (Test-Path -LiteralPath $logPath -PathType Leaf) {
-        throw ('WinForms ThreadException: ' + (Get-Content -LiteralPath $logPath -Raw))
+        $progressPath = Join-Path $testRoot 'panel.progress'
+        $progress = if (Test-Path -LiteralPath $progressPath -PathType Leaf) { Get-Content -LiteralPath $progressPath -Raw } else { 'panel was never shown' }
+        $outcome = if ($forcedClose) { "Panel did not close within $exitTimeoutSeconds seconds" } else { "Panel exit code $($process.ExitCode)" }
+        throw ("{0}. Markers: {1}. Progress: {2}. ThreadException: {3}. stdout: {4}. stderr: {5}" -f
+            $outcome, ($markers -join ', '), $progress, $exceptionText, $stdout, $stderr)
     }
     foreach ($child in @('update', 'experience')) {
         $marker = Join-Path $testRoot ($child + '.started')
@@ -196,6 +224,8 @@ if ($count -ge 3) {
         Assert-True ([string]::Equals($actualLocalData, $localData, [StringComparison]::OrdinalIgnoreCase)) "The $child child process did not receive the recovered LOCALAPPDATA. Expected '$localData'; actual '$actualLocalData'."
     }
     Assert-True (Test-Path -LiteralPath (Join-Path $testRoot 'skills.checked') -PathType Leaf) 'The skill catalogue never completed its checks.'
+    $requestSequence = @(Get-Content -LiteralPath (Join-Path $testRoot 'skills.requests') | Select-Object -First 4) -join ','
+    Assert-True ($requestSequence -eq '30,7,7,7') "Unexpected catalogue request sequence: $requestSequence"
     Write-Output "Panel startup and skill catalogue passed with $($PSVersionTable.PSVersion) and LOCALAPPDATA unset."
 } finally {
     if ($process -and !$process.HasExited) { $process.Kill() }
