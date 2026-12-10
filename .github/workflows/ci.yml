@@ -20,6 +20,10 @@ jobs:
             Write-Output "Parsed $script"
           }
 
+      - name: Run two-clone update regression (PowerShell 7)
+        shell: pwsh
+        run: ./tests/update-flow.ps1
+
       - name: Parse scripts on Windows PowerShell 5.1
         shell: powershell
         run: |
@@ -28,6 +32,10 @@ jobs:
             [void][scriptblock]::Create((Get-Content -LiteralPath $script -Raw))
             Write-Output "Parsed $script"
           }
+
+      - name: Run two-clone update regression (Windows PowerShell 5.1)
+        shell: powershell
+        run: .\tests\update-flow.ps1
 
       - name: Run PSScriptAnalyzer
         shell: pwsh
@@ -68,5 +76,18 @@ jobs:
               if not isinstance(document, dict) or not document:
                   raise SystemExit(f"{name}: expected a non-empty YAML mapping")
               print(f"Validated {name}")
+
+          manifest = yaml.safe_load(Path("distribution.yaml").read_text(encoding="utf-8-sig"))
+          expected_owned = ["SOUL.md", "config.yaml", "skills/project-start", "distribution.yaml"]
+          owned = manifest.get("distribution_owned")
+          if owned != expected_owned:
+              raise SystemExit(f"distribution_owned mismatch: {owned!r}")
+          for relative in expected_owned:
+              if not (Path(relative).exists()):
+                  raise SystemExit(f"distribution-owned path is missing: {relative}")
+          excluded = {".git", "AGENTS.md", "README.md", "LEAK-CANARY.txt", "tests/update-flow.ps1"}
+          if excluded.intersection(owned):
+              raise SystemExit("repository-only or test data appears in the profile allowlist")
+          print("Validated the distribution allowlist")
           '@ | python -
           exit $LASTEXITCODE

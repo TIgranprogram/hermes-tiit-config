@@ -1,16 +1,46 @@
 ﻿#requires -Version 5.1
+param(
+    [ValidateSet('All', 'Summary', 'Memory', 'Tools', 'Mcp', 'Paths', 'AuthNous', 'AuthCodex', 'ModelSelection')]
+    [string]$Section = 'All'
+)
+
 $ErrorActionPreference = 'Stop'
-Get-Command hermes -ErrorAction Stop | Out-Null
+$hermesPath = (Get-Command hermes -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
 
 function Read-HermesStatus([string[]]$Command) {
-    $ErrorActionPreference = 'Continue'
+    $startInfo = New-Object System.Diagnostics.ProcessStartInfo
+    $startInfo.FileName = $hermesPath
+    $startInfo.Arguments = '-p tiit ' + ($Command -join ' ')
+    if ([IO.Path]::GetExtension($hermesPath) -in '.cmd', '.bat') {
+        $startInfo.FileName = $env:ComSpec
+        $startInfo.Arguments = '/d /s /c ""' + $hermesPath + '" ' + $startInfo.Arguments + '"'
+    }
+    $startInfo.UseShellExecute = $false
+    $startInfo.CreateNoWindow = $true
+    $startInfo.RedirectStandardOutput = $true
+    $startInfo.RedirectStandardError = $true
+    $startInfo.StandardOutputEncoding = [Text.UTF8Encoding]::new($false)
+    $process = $null
     try {
-        $output = & hermes -p tiit @Command 2>$null
-        if ($LASTEXITCODE -eq 0) {
-            ($output -join "`n") -replace '\x1b\](?:[^\x07\x1b]|\x1b(?!\\))*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]', ''
+        $process = [Diagnostics.Process]::Start($startInfo)
+        $output = $process.StandardOutput.ReadToEndAsync()
+        $errors = $process.StandardError.ReadToEndAsync()
+        if ($process.WaitForExit(15000) -and $process.ExitCode -eq 0 -and
+            [Threading.Tasks.Task]::WaitAll(@($output, $errors), 1000)) {
+            $output.Result -replace '\x1b\](?:[^\x07\x1b]|\x1b(?!\\))*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]', ''
         }
     } catch {
         return
+    } finally {
+        if ($process) {
+            try {
+                if (!$process.HasExited) { $process.Kill() }
+            } catch [InvalidOperationException] {
+                # The process exited between HasExited and Kill.
+            } finally {
+                $process.Dispose()
+            }
+        }
     }
 }
 
@@ -20,86 +50,131 @@ function Read-StatusField([string]$Text, [string]$Name, [string]$Fallback = 'Н�
     return $Fallback
 }
 
-$summary = Read-HermesStatus @('status')
-$memory = Read-HermesStatus @('memory', 'status')
-$tools = Read-HermesStatus @('tools', '--summary')
-$mcp = Read-HermesStatus @('mcp', 'list')
-$model = Read-StatusField $summary 'Model'
-if ($model -eq '(not set)') { $model = 'Не выбрана' }
-$gateway = switch -Regex (Read-StatusField $summary 'Gateway') {
-    '^(?:✓\s*)?running \(via the default-profile multiplexer\)$' { 'Работает через основной профиль'; break }
-    '^(?:✓\s*)?running(?:\s|$)' { 'Работает'; break }
-    '^(?:[✗✖]\s*)?(?:not running|stopped)(?:\s|$)' { 'Остановлен'; break }
-    default { $_ }
-}
-$platforms = Read-StatusField $summary 'Platforms'
-if ($platforms -eq 'none configured') { $platforms = 'Не настроены' }
-
-function Read-MemoryState([string]$Name) {
-    switch -Regex (Read-StatusField $memory $Name) {
+function Read-MemoryState([string]$StatusText, [string]$Name) {
+    switch -Regex (Read-StatusField $StatusText $Name) {
         '^enabled\b' { 'Включена'; break }
         '^disabled\b' { 'Выключена'; break }
         default { $_ }
     }
 }
 
-$toolNames = @{
-    'Browser Automation' = 'Управление браузером'
-    'Clarifying Questions' = 'Уточняющие вопросы'
-    'Code Execution' = 'Выполнение кода'
-    'Computer Use (macOS/Windows/Linux)' = 'Управление компьютером (macOS, Windows, Linux)'
-    'Connections' = 'Подключения'
-    'Cron Jobs' = 'Задания по расписанию'
-    'Task Delegation' = 'Делегирование задач'
-    'File Operations' = 'Работа с файлами'
-    'Image Generation' = 'Создание изображений'
-    'Memory' = 'Память'
-    'Session Search' = 'Поиск по истории чатов'
-    'Skills' = 'Навыки'
-    'Terminal & Processes' = 'Терминал и процессы'
-    'Task Planning' = 'Планирование задач'
-    'Text-to-Speech' = 'Озвучивание текста'
-    'Vision / Image Analysis' = 'Анализ изображений'
-    'Web Search & Scraping' = 'Поиск и чтение страниц'
+if ($Section -in 'All', 'Summary') {
+    $summary = Read-HermesStatus @('status')
+    $model = Read-StatusField $summary 'Model'
+    if ($model -eq '(not set)') { $model = 'Не выбрана' }
+    $gateway = switch -Regex (Read-StatusField $summary 'Gateway') {
+        '^(?:✓\s*)?running \(via the default-profile multiplexer\)$' { 'Работает через основной профиль'; break }
+        '^(?:✓\s*)?running(?:\s|$)' { 'Работает'; break }
+        '^(?:[✗✖]\s*)?(?:not running|stopped)(?:\s|$)' { 'Остановлен'; break }
+        default { $_ }
+    }
+    $platforms = Read-StatusField $summary 'Platforms'
+    if ($platforms -eq 'none configured') { $platforms = 'Не настроены' }
+
+    'МОДЕЛЬ И ПОДКЛЮЧЕНИЯ'
+    "Модель: $model"
+    "Провайдер по данным Hermes: $(Read-StatusField $summary 'Provider')"
+    "Доступные профилю провайдеры: $(Read-StatusField $summary 'Providers')"
+    'Список провайдеров не проверяет баланс, квоту или ответ модели.'
+    ''
+    'СЛУЖБЫ'
+    "Шлюз: $gateway"
+    "Мессенджеры: $platforms"
+    "Задания: $(Read-StatusField $summary 'Jobs')"
 }
 
-'МОДЕЛЬ И ПОДКЛЮЧЕНИЯ'
-"Модель: $model"
-"Провайдер по данным Hermes: $(Read-StatusField $summary 'Provider')"
-"Доступные профилю провайдеры: $(Read-StatusField $summary 'Providers')"
-'Список провайдеров не проверяет баланс, квоту или ответ модели.'
-''
-'СЛУЖБЫ'
-"Шлюз: $gateway"
-"Мессенджеры: $platforms"
-"Задания: $(Read-StatusField $summary 'Jobs')"
-''
-'ПАМЯТЬ И ИНСТРУМЕНТЫ'
-"Встроенная память: $(Read-MemoryState 'Memory injection')"
-"Память пользователя: $(Read-MemoryState 'User profile')"
-$cliTools = [regex]::Match([string]$tools, '(?m)\bCLI[ \t]+\((?<count>\d+/\d+)\)[ \t]*\r?\n(?<rows>(?:[ ]{4}[^\r\n]*(?:\r?\n|$))*)')
-if ($cliTools.Success) {
-    "Инструменты CLI включены: $($cliTools.Groups['count'].Value)"
-    foreach ($tool in [regex]::Matches($cliTools.Groups['rows'].Value, '(?m)^[ \t]*✓[ \t]+(?<name>[^\r\n]+)')) {
-        $name = $tool.Groups['name'].Value.Trim() -replace '^[^A-Za-z0-9]+', ''
-        if ($toolNames.ContainsKey($name)) { $name = $toolNames[$name] }
-        "  $name"
-    }
-} else {
-    'Инструменты CLI: недоступно'
+if ($Section -in 'All', 'Memory') {
+    $memory = Read-HermesStatus @('memory', 'status')
+    'ПАМЯТЬ'
+    "Встроенная память: $(Read-MemoryState $memory 'Memory injection')"
+    "Память пользователя: $(Read-MemoryState $memory 'User profile')"
 }
-''
-'MCP-СЕРВЕРЫ'
-# Keep the server name and toggle state; transports can contain secrets in URLs or arguments.
-$servers = [regex]::Matches([string]$mcp, '(?m)^[ \t]+(?<name>\S+)[ \t]+[^\r\n]*[✓✗][ \t]+(?<state>enabled|disabled)\b')
-if ($servers.Count) {
-    foreach ($server in $servers) {
-        $state = if ($server.Groups['state'].Value -eq 'enabled') { 'включён' } else { 'выключен' }
-        "$($server.Groups['name'].Value): $state"
+
+if ($Section -in 'All', 'Tools') {
+    $tools = Read-HermesStatus @('tools', '--summary')
+    $toolNames = @{
+        'Browser Automation' = 'Управление браузером'
+        'Clarifying Questions' = 'Уточняющие вопросы'
+        'Code Execution' = 'Выполнение кода'
+        'Computer Use (macOS/Windows/Linux)' = 'Управление компьютером (macOS, Windows, Linux)'
+        'Connections' = 'Подключения'
+        'Cron Jobs' = 'Задания по расписанию'
+        'Task Delegation' = 'Делегирование задач'
+        'File Operations' = 'Работа с файлами'
+        'Image Generation' = 'Создание изображений'
+        'Memory' = 'Память'
+        'Session Search' = 'Поиск по истории чатов'
+        'Skills' = 'Навыки'
+        'Terminal & Processes' = 'Терминал и процессы'
+        'Task Planning' = 'Планирование задач'
+        'Text-to-Speech' = 'Озвучивание текста'
+        'Vision / Image Analysis' = 'Анализ изображений'
+        'Web Search & Scraping' = 'Поиск и чтение страниц'
     }
-    'Это состояние в настройках, без пробного подключения.'
-} elseif ($mcp -match 'No MCP servers configured') {
-    'Не настроены'
-} else {
-    'Недоступно'
+    'ИНСТРУМЕНТЫ'
+    $cliTools = [regex]::Match([string]$tools, '(?m)\bCLI[ \t]+\((?<count>\d+/\d+)\)[ \t]*\r?\n(?<rows>(?:[ ]{4}[^\r\n]*(?:\r?\n|$))*)')
+    if ($cliTools.Success) {
+        "Инструменты CLI включены: $($cliTools.Groups['count'].Value)"
+        foreach ($tool in [regex]::Matches($cliTools.Groups['rows'].Value, '(?m)^[ \t]*✓[ \t]+(?<name>[^\r\n]+)')) {
+            $name = $tool.Groups['name'].Value.Trim() -replace '^[^A-Za-z0-9]+', ''
+            if ($toolNames.ContainsKey($name)) { $name = $toolNames[$name] }
+            "  $name"
+        }
+    } else {
+        'Инструменты CLI: недоступно'
+    }
+}
+
+if ($Section -in 'All', 'Mcp') {
+    $mcp = Read-HermesStatus @('mcp', 'list')
+    'MCP-СЕРВЕРЫ'
+    # Keep the server name and toggle state; transports can contain secrets in URLs or arguments.
+    $servers = [regex]::Matches([string]$mcp, '(?m)^[ \t]+(?<name>\S+)[ \t]+[^\r\n]*[✓✗][ \t]+(?<state>enabled|disabled)\b')
+    if ($servers.Count) {
+        foreach ($server in $servers) {
+            $state = if ($server.Groups['state'].Value -eq 'enabled') { 'включён' } else { 'выключен' }
+            "$($server.Groups['name'].Value): $state"
+        }
+        'Это состояние в настройках, без пробного подключения.'
+    } elseif ($mcp -match 'No MCP servers configured') {
+        'Не настроены'
+    } else {
+        'Недоступно'
+    }
+}
+
+if ($Section -eq 'Paths') {
+    $result = [string](Read-HermesStatus @('config', 'path'))
+    foreach ($line in ($result -split '\r?\n')) {
+        $path = $line.Trim()
+        if (![IO.Path]::IsPathRooted($path) -or [IO.Path]::GetFileName($path) -ne 'config.yaml') { continue }
+        $profileDirectory = [IO.Path]::GetDirectoryName($path)
+        if (Test-Path -LiteralPath $profileDirectory -PathType Container) {
+            $profileDirectory
+            break
+        }
+    }
+}
+
+if ($Section -in 'AuthNous', 'AuthCodex') {
+    $providerId = if ($Section -eq 'AuthNous') { 'nous' } else { 'openai-codex' }
+    $line = Read-StatusField (Read-HermesStatus @('auth', 'status', $providerId)) $providerId ''
+    switch -Regex ($line) {
+        '^logged in\b' { 'Saved'; break }
+        '^logged out\b' { 'SignedOut'; break }
+        'free tier|guest' { 'Guest'; break }
+        default { 'Unknown' }
+    }
+}
+
+if ($Section -eq 'ModelSelection') {
+    $raw = Read-HermesStatus @('config', 'get', 'model', '--json')
+    if ($raw) {
+        $selection = ConvertFrom-Json -InputObject $raw
+        if ($selection -is [string]) {
+            [pscustomobject]@{ Provider = ''; Model = $selection; CanInitialize = !$selection }
+        } else {
+            [pscustomobject]@{ Provider = [string]$selection.provider; Model = [string]$selection.default; CanInitialize = $false }
+        }
+    }
 }

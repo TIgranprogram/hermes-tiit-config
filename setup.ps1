@@ -2,6 +2,7 @@
 [CmdletBinding()]
 param(
     [switch]$Update,
+    [switch]$CheckProfile,
     [ValidateSet('Install', 'Chat', 'Nous', 'Model', 'Tools', 'Mcp', 'Gateway', 'Sync', 'Connect', 'SaveModel', 'EnableTool', 'DisableTool')]
     [string]$Action = 'Install',
     [ValidateSet('nous', 'openai-codex', 'openrouter', 'deepseek', 'anthropic')]
@@ -15,6 +16,9 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+if ([Console]::IsOutputRedirected -and [Console]::IsErrorRedirected) {
+    [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+}
 
 function Invoke-HermesChecked([string[]]$Command, [string]$Failure, [switch]$Quiet) {
     $ErrorActionPreference = 'Continue'
@@ -26,31 +30,106 @@ function Invoke-HermesChecked([string[]]$Command, [string]$Failure, [switch]$Qui
     if ($LASTEXITCODE -ne 0) { throw "$Failure (код Hermes: $LASTEXITCODE)." }
 }
 
-function Install-TiitIfMissing {
+function Get-TiitProfileState {
+    # `profile show` is read-only and distinguishes a live profile from an absent one.
+    # Do not use `-p tiit config path` here: resolving a missing profile can create its home.
+    $ErrorActionPreference = 'Continue'
+    $show = @(& hermes profile show tiit 2>$null)
+    $showExitCode = $LASTEXITCODE
+    $showText = $show -join "`n"
+    if ($showExitCode -ne 0) {
+        if ($showText -match "(?i)Profile\s+'tiit'\s+does not exist") { return 'Missing' }
+        throw 'Не удалось безопасно проверить профиль tiit.'
+    }
+
+    $pathMatch = [regex]::Match($showText, '(?m)^Path:\s*(?<path>.+?)\s*$')
+    if (!$pathMatch.Success) { throw 'Hermes не сообщил путь профиля tiit.' }
+    $profileDirectory = $pathMatch.Groups['path'].Value.Trim().Trim('"')
+    if (!(Test-Path -LiteralPath (Join-Path $profileDirectory 'distribution.yaml') -PathType Leaf)) {
+        return 'Foreign'
+    }
+
+    $info = @(& hermes profile info tiit 2>$null)
+    if ($LASTEXITCODE -ne 0) { throw 'Не удалось прочитать источник дистрибутива профиля tiit.' }
+    $sourceMatch = [regex]::Match(($info -join "`n"), '(?m)^Source:\s*(?<source>.+?)\s*$')
+    if (!$sourceMatch.Success) { return 'Foreign' }
     try {
-        Invoke-HermesChecked @('profile', 'info', 'tiit') 'Не удалось прочитать профиль tiit' -Quiet | Out-Null
-        return
+        $profileSource = [IO.Path]::GetFullPath($sourceMatch.Groups['source'].Value.Trim().Trim('"'))
+        $localSource = [IO.Path]::GetFullPath($PSScriptRoot)
     } catch {
-        Invoke-HermesChecked @('profile', 'install', $PSScriptRoot, '--yes') 'Не удалось установить профиль tiit'
+        return 'Foreign'
+    }
+    if ([string]::Equals($profileSource.TrimEnd('\', '/'), $localSource.TrimEnd('\', '/'), [StringComparison]::OrdinalIgnoreCase)) {
+        return 'Owned'
+    }
+    return 'Foreign'
+}
+
+function Ensure-TiitProfile([switch]$ApplyUpdate) {
+    $state = Get-TiitProfileState
+    switch ($state) {
+        'Missing' {
+            Invoke-HermesChecked @('profile', 'install', $PSScriptRoot, '--yes') 'Не удалось установить профиль tiit'
+        }
+        'Owned' {
+            if ($ApplyUpdate) {
+                Invoke-HermesChecked @('profile', 'update', 'tiit', '--yes') 'Не удалось обновить профиль tiit'
+            }
+        }
+        default { throw 'Профиль tiit уже существует, но принадлежит другому источнику или не является дистрибутивом. Он не изменён.' }
+    }
+}
+
+function Invoke-UpdateScript {
+    $scriptPath = Join-Path $PSScriptRoot 'update.ps1'
+    if (!(Test-Path -LiteralPath $scriptPath -PathType Leaf)) {
+        throw 'Не найден update.ps1.'
+    }
+    $shellPath = (Get-Process -Id $PID).Path
+    $quotedScript = '"' + $scriptPath + '"'
+    $startInfo = New-Object System.Diagnostics.ProcessStartInfo
+    $startInfo.FileName = $shellPath
+    $startInfo.Arguments = '-NoProfile -ExecutionPolicy Bypass -File ' + $quotedScript
+    $startInfo.WorkingDirectory = $PSScriptRoot
+    $startInfo.UseShellExecute = $false
+    $startInfo.CreateNoWindow = $true
+    $startInfo.RedirectStandardOutput = $true
+    $startInfo.RedirectStandardError = $true
+    $startInfo.StandardOutputEncoding = [Text.UTF8Encoding]::new($false)
+    $startInfo.StandardErrorEncoding = [Text.UTF8Encoding]::new($false)
+    $process = [Diagnostics.Process]::Start($startInfo)
+    try {
+        $output = $process.StandardOutput.ReadToEndAsync()
+        $errors = $process.StandardError.ReadToEndAsync()
+        $process.WaitForExit()
+        [Console]::Out.Write($output.Result)
+        [Console]::Error.Write($errors.Result)
+        return [int]$process.ExitCode
+    } finally {
+        $process.Dispose()
     }
 }
 
 $result = 0
 try {
     Get-Command hermes -ErrorAction Stop | Out-Null
-    if ($Update) {
-        Invoke-HermesChecked @('profile', 'update', 'tiit') 'Не удалось обновить профиль tiit'
+    if ($CheckProfile) {
+        Write-Output (Get-TiitProfileState)
+    } elseif ($Update) {
+        Ensure-TiitProfile -ApplyUpdate
+    } elseif ($Action -eq 'Sync') {
+        $result = Invoke-UpdateScript
     } elseif ($Action -eq 'Install') {
-        Invoke-HermesChecked @('profile', 'install', $PSScriptRoot, '--yes') 'Не удалось установить профиль tiit'
+        Ensure-TiitProfile
     } else {
-        if ($Action -eq 'Sync') {
-            & git -C $PSScriptRoot pull --ff-only
-            if ($LASTEXITCODE -ne 0) { throw 'Не удалось скачать обновления из Git.' }
-        }
-        Install-TiitIfMissing
+        Ensure-TiitProfile
         switch ($Action) {
             'Chat' {
                 $chatOptions = @('--cli', '--in', (Get-Location).ProviderPath)
+                if ($Provider -or $ModelId) {
+                    if (!$Provider -or !$ModelId) { throw 'Для запуска укажите провайдера и модель.' }
+                    $chatOptions += @('--provider', $Provider, '--model', $ModelId)
+                }
                 if ($Yolo) { $chatOptions += '--yolo' }
                 Invoke-HermesChecked (@('-p', 'tiit') + $chatOptions) 'Не удалось запустить чат tiit'
             }
@@ -66,11 +145,21 @@ try {
             }
             'SaveModel' {
                 if (!$Provider -or !$ModelId) { throw 'Выберите провайдера и укажите имя модели.' }
-                $currentProvider = Invoke-HermesChecked @('-p', 'tiit', 'config', 'get', 'model.provider') 'Сначала настройте провайдера в мастере Hermes' -Quiet
-                if ($currentProvider -ne $Provider) {
+                $rawConfig = Invoke-HermesChecked @('-p', 'tiit', 'config', 'get', 'model', '--json') 'Не удалось прочитать текущие настройки модели' -Quiet
+                $modelConfig = ConvertFrom-Json -InputObject ($rawConfig -join "`n")
+                if ($modelConfig.provider -eq $Provider) {
+                    Invoke-HermesChecked @('-p', 'tiit', 'config', 'set', 'model.default', $ModelId) 'Не удалось сохранить модель'
+                } elseif ($modelConfig -is [string] -and !$modelConfig -and $Provider -in 'nous', 'openai-codex') {
+                    $loginStatus = Invoke-HermesChecked @('-p', 'tiit', 'auth', 'status', $Provider) 'Не удалось проверить сохранённый вход' -Quiet
+                    if (!($loginStatus -match ('^' + [regex]::Escape($Provider) + ': logged in\b'))) {
+                        throw 'Сначала войдите в аккаунт выбранного провайдера.'
+                    }
+                    # A single atomic CLI write into a blank model setting. No --force: existing routes stay protected.
+                    $selection = "{provider: '$Provider', default: '$ModelId'}"
+                    Invoke-HermesChecked @('-p', 'tiit', 'config', 'set', 'model', $selection) 'Не удалось сохранить первую модель: проверьте настройки в мастере Hermes'
+                } else {
                     throw 'Для смены провайдера используйте мастер Hermes: он также настроит адрес API и режим работы.'
                 }
-                Invoke-HermesChecked @('-p', 'tiit', 'config', 'set', 'model.default', $ModelId) 'Не удалось сохранить модель'
                 Write-Output 'Модель сохранена для новых чатов.'
             }
             { $_ -in 'EnableTool', 'DisableTool' } {
@@ -81,14 +170,13 @@ try {
             }
             'Mcp' { Invoke-HermesChecked @('-p', 'tiit', 'mcp', 'picker') 'Не удалось открыть список MCP' }
             'Gateway' { Invoke-HermesChecked @('-p', 'tiit', 'setup', 'gateway') 'Не удалось настроить мессенджеры' }
-            'Sync' { Invoke-HermesChecked @('profile', 'update', 'tiit', '--yes') 'Не удалось обновить профиль tiit' }
         }
     }
 } catch {
     [Console]::Error.WriteLine($_.Exception.Message)
     $result = 1
 }
-if ($Pause -and ($Action -in 'Sync', 'Connect', 'SaveModel', 'EnableTool', 'DisableTool' -or $result -ne 0)) {
+if ($Pause -and ($Action -in 'Sync', 'SaveModel', 'EnableTool', 'DisableTool' -or $result -ne 0)) {
     Read-Host 'Нажмите Enter, чтобы закрыть окно' | Out-Null
 }
 exit $result
