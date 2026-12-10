@@ -242,3 +242,7 @@ switch ($argv[1]) {
         Remove-Item -LiteralPath $testFull -Recurse -Force -ErrorAction SilentlyContinue
     }
 }
+
+# GitHub Actions evaluates $LASTEXITCODE after dot-sourcing a PowerShell step. Expected
+# negative cases above can leave it nonzero even though every assertion and cleanup succeeded.
+exit 0
