@@ -17,14 +17,31 @@ function Get-TiitHermesGitPath([string]$InstallDirectory) {
     }
 }
 
+function Get-TiitLaunchDirectory([object]$Value, [string]$Field, [switch]$Optional) {
+    # Windows PowerShell serialized missing optional values as {} in older installs.
+    $legacyEmpty = $Value -is [pscustomobject] -and @($Value.PSObject.Properties).Count -eq 0
+    if ($Optional -and ($null -eq $Value -or $legacyEmpty)) { return }
+    if ($Value -isnot [string] -or $Value -notmatch '^(?:[A-Za-z]:[\\/]|\\\\[^\\/]+\\[^\\/]+)' -or
+        $Value -match '[\x00-\x1f"<>|*?]') { throw "Invalid launcher directory: $Field." }
+    return [IO.Path]::GetFullPath($Value)
+}
+
 function Get-TiitLaunchPaths($State) {
-    $git = $State.gitDirectory
-    if ($State.managedHermesInstallDirectory) {
-        $currentGit = Get-TiitHermesGitPath $State.managedHermesInstallDirectory
+    $hermes = Get-TiitLaunchDirectory $State.hermesBin 'hermesBin'
+    $git = Get-TiitLaunchDirectory $State.gitDirectory 'gitDirectory' -Optional
+    $managed = Get-TiitLaunchDirectory $State.managedHermesInstallDirectory 'managedHermesInstallDirectory' -Optional
+    $gcm = Get-TiitLaunchDirectory $State.gcmDirectory 'gcmDirectory' -Optional
+    if ($git -and $managed) { throw 'Conflicting Git locations.' }
+    if ($managed) {
+        $currentGit = Get-TiitHermesGitPath $managed
         if (!$currentGit) { throw 'Managed Git is missing.' }
         $git = Split-Path -Parent $currentGit
     }
-    return @($State.hermesBin, $git, $State.gcmDirectory) | Where-Object { $_ }
+    if (!$git) { throw 'Git location is missing.' }
+    foreach ($directory in @($hermes, $git, $gcm) | Where-Object { $_ }) {
+        if ($directory.Contains(';')) { throw 'Invalid PATH entry in the launcher configuration.' }
+        $directory
+    }
 }
 
 if ($MyInvocation.InvocationName -ne '.') {
@@ -32,20 +49,23 @@ if ($MyInvocation.InvocationName -ne '.') {
     try {
         if (!$InstallRoot) {
             $state = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PSScriptRoot 'launch.json') | ConvertFrom-Json
-            $launcher = Join-Path $state.checkout 'packaging\Launch.ps1'
+            $checkout = Get-TiitLaunchDirectory $state.checkout 'checkout'
+            $launcher = Join-Path $checkout 'packaging\Launch.ps1'
             if (!(Test-Path -LiteralPath $launcher -PathType Leaf)) { throw 'Launcher is missing.' }
             & $launcher -InstallRoot $PSScriptRoot -GitHubLogin:$GitHubLogin
             return
         }
         $state = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $InstallRoot 'launch.json') | ConvertFrom-Json
+        $checkout = Get-TiitLaunchDirectory $state.checkout 'checkout'
+        $hermesHome = Get-TiitLaunchDirectory $state.hermesHome 'hermesHome' -Optional
         $env:Path = (@(Get-TiitLaunchPaths $state) + @($env:Path -split ';')) -join ';'
-        if ($state.hermesHome) { $env:HERMES_HOME = $state.hermesHome }
+        if ($hermesHome) { $env:HERMES_HOME = $hermesHome }
         if ($GitHubLogin) {
             & git credential-manager github login
             if ($LASTEXITCODE -ne 0) { Write-Host 'Вход в GitHub не завершён. Исправьте причину и снова откройте ярлык.' }
             return
         }
-        $vbs = Join-Path $state.checkout 'Hermes-TIIT.vbs'
+        $vbs = Join-Path $checkout 'Hermes-TIIT.vbs'
         if (!(Test-Path -LiteralPath $vbs -PathType Leaf)) { throw 'Launcher is missing.' }
         & (Join-Path $env:SystemRoot 'System32\wscript.exe') $vbs
     } catch {

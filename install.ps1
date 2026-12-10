@@ -317,12 +317,17 @@ function Register-TiitLaunch([string]$Root, [string]$Checkout) {
     }
     $gcmPath = Join-Path $Root 'gcm'
     $state = @{
-        checkout = $Checkout
-        hermesHome = $env:HERMES_HOME
-        hermesBin = Split-Path -Parent $script:Hermes
-        gitDirectory = $(if (!$script:UsesManagedHermesGit) { Split-Path -Parent $script:Git })
-        managedHermesInstallDirectory = $(if ($script:UsesManagedHermesGit) { $script:HermesInstallDirectory })
-        gcmDirectory = $(if (Test-Path -LiteralPath (Join-Path $gcmPath 'git-credential-manager.exe') -PathType Leaf) { $gcmPath })
+        checkout = Get-TiitLaunchDirectory $Checkout 'checkout'
+        hermesBin = Get-TiitLaunchDirectory (Split-Path -Parent $script:Hermes) 'hermesBin'
+    }
+    if ($env:HERMES_HOME) { $state.hermesHome = Get-TiitLaunchDirectory $env:HERMES_HOME 'hermesHome' }
+    if ($script:UsesManagedHermesGit) {
+        $state.managedHermesInstallDirectory = Get-TiitLaunchDirectory $script:HermesInstallDirectory 'managedHermesInstallDirectory'
+    } else {
+        $state.gitDirectory = Get-TiitLaunchDirectory (Split-Path -Parent $script:Git) 'gitDirectory'
+    }
+    if (Test-Path -LiteralPath (Join-Path $gcmPath 'git-credential-manager.exe') -PathType Leaf) {
+        $state.gcmDirectory = Get-TiitLaunchDirectory $gcmPath 'gcmDirectory'
     }
     Save-TiitFile (Join-Path $Root 'launch.json') ($script:Utf8.GetBytes(($state | ConvertTo-Json -Compress)))
 

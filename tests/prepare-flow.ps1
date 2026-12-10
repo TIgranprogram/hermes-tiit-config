@@ -26,6 +26,7 @@ $shell = (Get-Process -Id $PID).Path
 $canary = 'NOT-A-REAL-SECRET-prepare-fixture'
 $baseEnvironment = @{
     LOCALAPPDATA = $localData
+    HERMES_HOME = Join-Path $fixture 'inherited home'
     TIIT_FIXTURE = $fixture
     TIIT_HERMES_BIN = $bin
     TIIT_TEST_SHELL = $shell
@@ -131,7 +132,8 @@ $ErrorActionPreference = 'Stop'
 $launchPaths = @($env:Path -split ';' | Where-Object { $_ -ne $PSHOME })
 $orderedPaths = $launchPaths[0..2] -join ';'
 $expectedPaths = @($env:TIIT_HERMES_BIN, $env:TIIT_TEST_GIT, $env:TIIT_TEST_GCM) -join ';'
-if ($orderedPaths -ne $expectedPaths -or $env:HERMES_HOME -ne (Join-Path $env:TIIT_FIXTURE 'custom home')) {
+$homeName = if ($env:TIIT_SCENARIO -eq 'legacy-home') { 'inherited home' } else { 'custom home' }
+if ($orderedPaths -ne $expectedPaths -or $env:HERMES_HOME -ne (Join-Path $env:TIIT_FIXTURE $homeName)) {
     [Console]::Out.WriteLine('{"ok":false}')
     exit 1
 }
@@ -167,6 +169,8 @@ $state = @{
     gcmDirectory = $env:TIIT_TEST_GCM
     hermesHome = (Join-Path $env:TIIT_FIXTURE 'custom home')
 }
+if ($env:TIIT_SCENARIO -eq 'legacy-home') { $state.hermesHome = @{} }
+if ($env:TIIT_SCENARIO -eq 'malformed-home') { $state.hermesHome = @{ invalid = $env:TIIT_CANARY } }
 [IO.File]::WriteAllText((Join-Path $install 'launch.json'), ($state | ConvertTo-Json -Compress), [Text.UTF8Encoding]::new($false))
 exit 0
 '@
@@ -179,6 +183,13 @@ exit 0
         !(Test-Path -LiteralPath (Join-Path $fixture 'sync-calls')) -and
         !(Test-Path -LiteralPath (Join-Path $fixture 'auth-calls')) -and
         !(Test-Path -LiteralPath (Join-Path $fixture 'tools-calls'))) 'A mismatched source proceeded with profile operations.'
+    $payload = Invoke-PreparationFixture 'malformed-home' 'failed' 'None'
+    Assert-Preparation ($payload.checks[-1].id -eq 'profile' -and
+        !(Test-Path -LiteralPath (Join-Path $fixture 'auth-calls')) -and
+        !(Test-Path -LiteralPath (Join-Path $fixture 'tools-calls')) -and
+        !(Test-Path -LiteralPath (Join-Path $fixture 'sync-calls'))) 'An invalid Hermes home reached a profile operation.'
+    $payload = Invoke-PreparationFixture 'legacy-home' 'ready' 'None'
+    Assert-Preparation ($payload.checks[-1].id -eq 'sync' -and $payload.checks[-1].status -eq 'ok') 'A legacy empty Hermes home replaced the inherited home.'
     $payload = Invoke-PreparationFixture 'needs-model' 'needs_model' 'Model'
     Assert-Preparation ($payload.message -match 'Настроить модель' -and $payload.checks[-1].status -eq 'ok') 'A missing model blocked the independent private sync.'
     $payload = Invoke-PreparationFixture 'model-corrupt' 'needs_model' 'Model'

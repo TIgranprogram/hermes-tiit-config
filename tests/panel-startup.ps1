@@ -371,6 +371,38 @@ if ($Section -eq 'ModelSelection' -and (Test-Path -LiteralPath (Join-Path $env:H
 'SUMMARY','Login: synthetic','Memory: synthetic','Tools: synthetic','MCP: synthetic','Paths: synthetic'
 '@ | Set-Content -LiteralPath (Join-Path $testRoot 'status.ps1') -Encoding UTF8
     @'
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+
+public static class TiitFixturePath
+{
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern uint GetLongPathNameW(string path, StringBuilder buffer, uint length);
+
+    public static string LongName(string path)
+    {
+        if (String.IsNullOrEmpty(path)) return null;
+        var buffer = new StringBuilder(32768);
+        uint length = GetLongPathNameW(path, buffer, (uint)buffer.Capacity);
+        if (length == 0 || length >= buffer.Capacity) return null;
+        return buffer.ToString();
+    }
+}
+"@
+
+function Get-TiitFixtureHermesFailure {
+    $expected = $env:HERMES_TIIT_PANEL_TEST_EXPECTED_HERMES
+    $actual = (Get-Command hermes -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+    $expectedFull = [TiitFixturePath]::LongName($expected)
+    $actualFull = [TiitFixturePath]::LongName($actual)
+    if (!$expectedFull -or !$actualFull -or ![string]::Equals($expectedFull, $actualFull, [StringComparison]::OrdinalIgnoreCase)) {
+        return "Hermes path mismatch. Expected [$expected], resolved [$actual]. PATH [$env:Path]."
+    }
+}
+'@ | Set-Content -LiteralPath (Join-Path $testRoot 'fixture-hermes-path.ps1') -Encoding UTF8
+    @'
 param([string]$Action, [string]$Provider, [string]$AccountId, [string]$AccountScope)
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 $root = $env:HERMES_TIIT_PANEL_TEST_ROOT
@@ -402,8 +434,10 @@ if ($env:LOCALAPPDATA -ne $env:HERMES_TIIT_PANEL_TEST_EXPECTED_LOCALAPPDATA) {
     [ordered]@{ok=$false;message='update LOCALAPPDATA mismatch'} | ConvertTo-Json -Compress
     exit 2
 }
-if ((Get-Command hermes -CommandType Application -ErrorAction SilentlyContinue).Source -ne $env:HERMES_TIIT_PANEL_TEST_EXPECTED_HERMES) {
-    [ordered]@{ok=$false;message='update did not inherit selected Hermes CLI'} | ConvertTo-Json -Compress
+. (Join-Path $PSScriptRoot 'fixture-hermes-path.ps1')
+$failure = Get-TiitFixtureHermesFailure
+if ($failure) {
+    [ordered]@{ok=$false;message="Update did not inherit the fixture Hermes. $failure"} | ConvertTo-Json -Compress
     exit 3
 }
 [IO.File]::WriteAllText((Join-Path $env:HERMES_TIIT_PANEL_TEST_ROOT 'update.started'), $env:LOCALAPPDATA)
@@ -414,8 +448,10 @@ if ($env:LOCALAPPDATA -ne $env:HERMES_TIIT_PANEL_TEST_EXPECTED_LOCALAPPDATA) {
     [ordered]@{ok=$false;message='experience LOCALAPPDATA mismatch'} | ConvertTo-Json -Compress
     exit 2
 }
-if ((Get-Command hermes -CommandType Application -ErrorAction SilentlyContinue).Source -ne $env:HERMES_TIIT_PANEL_TEST_EXPECTED_HERMES) {
-    [ordered]@{ok=$false;message='experience did not inherit selected Hermes CLI'} | ConvertTo-Json -Compress
+. (Join-Path $PSScriptRoot 'fixture-hermes-path.ps1')
+$failure = Get-TiitFixtureHermesFailure
+if ($failure) {
+    [ordered]@{ok=$false;message="Experience did not inherit the fixture Hermes. $failure"} | ConvertTo-Json -Compress
     exit 3
 }
 [IO.File]::WriteAllText((Join-Path $env:HERMES_TIIT_PANEL_TEST_ROOT 'experience.started'), $env:LOCALAPPDATA)

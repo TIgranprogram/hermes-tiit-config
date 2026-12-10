@@ -46,10 +46,79 @@ try {
     New-TiitFixtureFile (Join-Path $integrationRoot 'install.lock')
     $script:PowerShell = $shell
     $script:Hermes = $shell
-    $script:Git = $shell
+    $script:Git = (Get-Command git -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
     $script:UsesManagedHermesGit = $false
+    $env:HERMES_HOME = $null
     Register-TiitLaunch $integrationRoot $integrationCheckout
     Register-TiitLaunch $integrationRoot $integrationCheckout
+    $statePath = Join-Path $integrationRoot 'launch.json'
+    $launcher = Join-Path $integrationRoot 'Launch.ps1'
+    $hermesDirectory = Split-Path -Parent $script:Hermes
+    $systemGitDirectory = Split-Path -Parent $script:Git
+    $registered = Get-Content -LiteralPath $statePath -Raw -Encoding UTF8 | ConvertFrom-Json
+    $optionalKeys = @($registered.PSObject.Properties.Name)
+    Assert-TiitFixture ($registered.gitDirectory -eq $systemGitDirectory -and
+        $optionalKeys -notcontains 'managedHermesInstallDirectory' -and $optionalKeys -notcontains 'gcmDirectory' -and
+        $optionalKeys -notcontains 'hermesHome') 'Register wrote unusable optional fields for system Git without local GCM.'
+
+    $legacyPath = Join-Path $fixtureRoot 'legacy launch.json'
+    $legacyJson = @{
+        checkout = $integrationCheckout; hermesBin = $hermesDirectory; gitDirectory = $systemGitDirectory
+        managedHermesInstallDirectory = @{}; gcmDirectory = @{}; hermesHome = @{}
+    } | ConvertTo-Json -Compress
+    New-TiitFixtureFile $legacyPath $legacyJson
+    $invalid = @(
+        '{"gitDirectory": "relative folder"}',
+        '{"managedHermesInstallDirectory": {"unexpected": "value"}}',
+        '{"gcmDirectory": ["C:\\nested"]}',
+        '{"gitDirectory": "C:\\Win;C:\\Injected"}'
+    )
+    foreach ($json in $invalid) {
+        $invalidState = ConvertFrom-Json -InputObject $json
+        $invalidState | Add-Member -NotePropertyName hermesBin -NotePropertyValue $hermesDirectory
+        if (!$invalidState.gitDirectory) { $invalidState | Add-Member -NotePropertyName gitDirectory -NotePropertyValue $systemGitDirectory }
+        $rejected = $false
+        try { [void](Get-TiitLaunchPaths $invalidState) } catch { $rejected = $true }
+        Assert-TiitFixture $rejected "Invalid launcher metadata was accepted: $json"
+    }
+
+    $readerFixture = Join-Path $fixtureRoot 'launch path fixture.ps1'
+    New-TiitFixtureFile $readerFixture @'
+param([string]$Launcher, [string]$StatePath, [string]$ExpectedHermes, [string]$ExpectedGit)
+$ErrorActionPreference = 'Stop'
+. $Launcher
+$state = Get-Content -LiteralPath $StatePath -Raw -Encoding UTF8 | ConvertFrom-Json
+$paths = @(Get-TiitLaunchPaths $state)
+if ($paths.Count -ne 2 -or $paths[0] -cne $ExpectedHermes -or $paths[1] -cne $ExpectedGit) {
+    throw 'Unexpected launch paths from registered state.'
+}
+if (Get-TiitLaunchDirectory $state.hermesHome 'hermesHome' -Optional) { throw 'Legacy empty Hermes home was not ignored.' }
+'paths-ok'
+'@
+    $readers = @($shell, (Get-Command pwsh -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source) |
+        Where-Object { $_ } | Select-Object -Unique
+    foreach ($reader in $readers) {
+        foreach ($config in @($statePath, $legacyPath)) {
+            $probe = Invoke-TiitProcess $reader @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File',
+                $readerFixture, $launcher, $config, $hermesDirectory, $systemGitDirectory)
+            Assert-TiitFixture ($probe.Code -eq 0 -and $probe.Text -eq 'paths-ok') 'Native launcher could not read the registered or legacy system Git paths.'
+        }
+    }
+    $script:HermesInstallDirectory = Join-Path $integrationRoot 'managed\hermes-agent'
+    $managedTools = Join-Path (Split-Path -Parent $script:HermesInstallDirectory) 'tools'
+    New-TiitFixtureFile (Join-Path $managedTools 'facts.json') '{"packages":{"git":{"entry":"git-fixture"}}}'
+    New-TiitFixtureFile (Join-Path $managedTools 'git-fixture\cmd\git.exe')
+    $managedGitDirectory = Join-Path $managedTools 'git-fixture\cmd'
+    $script:UsesManagedHermesGit = $true
+    Register-TiitLaunch $integrationRoot $integrationCheckout
+    $registeredManaged = Get-Content -LiteralPath $statePath -Raw -Encoding UTF8 | ConvertFrom-Json
+    Assert-TiitFixture ($registeredManaged.managedHermesInstallDirectory -ceq $script:HermesInstallDirectory -and
+        $registeredManaged.PSObject.Properties.Name -notcontains 'gitDirectory') 'Managed Git and system Git locations were mixed.'
+    foreach ($reader in $readers) {
+        $probe = Invoke-TiitProcess $reader @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File',
+            $readerFixture, $launcher, $statePath, $hermesDirectory, $managedGitDirectory)
+        Assert-TiitFixture ($probe.Code -eq 0 -and $probe.Text -eq 'paths-ok') 'Native launcher did not read the separately registered managed Git path.'
+    }
     $links = @(Get-ChildItem -LiteralPath $testPrograms -Filter '*.lnk')
     Assert-TiitFixture ($links.Count -eq 2) 'The real COM registration did not create both shortcuts.'
     $shortcuts = @($links | ForEach-Object { [HermesTiit.WindowsShortcuts]::Read($_.FullName) })
@@ -306,11 +375,12 @@ Remove-TiitIntegration $Root $Key $Programs
     New-TiitFixtureFile (Join-Path $env:HERMES_HOME 'tools\git-fixture\cmd\git.exe')
     Assert-TiitFixture ((Invoke-TiitInstaller) -eq 0 -and ($script:Calls -join ',') -eq 'clone,updater,shortcut') 'Managed Git alongside hermes-agent was not reused.'
     Assert-TiitFixture $script:UsesManagedHermesGit 'Managed Git was recorded as a static dependency.'
-    $state = @{ managedHermesInstallDirectory = (Join-Path $env:HERMES_HOME 'hermes-agent') }
+    $fixtureHermesBin = Split-Path -Parent $script:FixtureHermes
+    $state = @{ hermesBin = $fixtureHermesBin; managedHermesInstallDirectory = (Join-Path $env:HERMES_HOME 'hermes-agent') }
     New-TiitFixtureFile (Join-Path $env:HERMES_HOME 'tools\facts.json') '{"packages":{"git":{"entry":"git-replaced"}}}'
     $gitDirectory = Join-Path $env:HERMES_HOME 'tools\git-replaced\cmd'
     New-TiitFixtureFile (Join-Path $gitDirectory 'git.exe')
-    Assert-TiitFixture ((Get-TiitLaunchPaths $state) -eq $gitDirectory) 'Launcher did not follow the current Hermes Git entry.'
+    Assert-TiitFixture (((Get-TiitLaunchPaths $state) -join ';') -ceq "$fixtureHermesBin;$gitDirectory") 'Launcher did not follow the current Hermes Git entry.'
 
     Reset-TiitFixture 'portable-git'
     New-TiitFixtureFile $script:FixtureHermes

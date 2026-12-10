@@ -113,7 +113,8 @@ function Read-TiitPreparedCheckout([string]$LocalData) {
         LOCALAPPDATA = $LocalData
         PYTHONIOENCODING = 'utf-8'
     }
-    if ($state.hermesHome) { $environment.HERMES_HOME = [string]$state.hermesHome }
+    $hermesHome = Get-TiitLaunchDirectory $state.hermesHome 'hermesHome' -Optional
+    if ($hermesHome) { $environment.HERMES_HOME = $hermesHome }
     [pscustomobject]@{
         Directory = $checkout
         Launcher = $launchPath
