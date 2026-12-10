@@ -845,8 +845,8 @@ function Invoke-OneSync([string]$Profile, [string]$Python) {
     throw 'push-raced-repeatedly'
 }
 
-function Test-ChatExperienceReady([string]$Profile) {
-    if (!$BeforeChat -or $ReadyAfterTicks -le 0) { return $false }
+function Test-ChatExperienceReady([string]$Profile, [long]$ReadyAfterTicks) {
+    if ($ReadyAfterTicks -le 0) { return $false }
     $receipt = Get-Item -LiteralPath (Join-Path $Profile '.tiit-experience-ready') -Force -ErrorAction SilentlyContinue
     return ($null -ne $receipt -and !$receipt.PSIsContainer -and
         !($receipt.Attributes -band [IO.FileAttributes]::ReparsePoint) -and
@@ -911,7 +911,7 @@ try {
     $maxLockSeconds = if ($BeforeChat) { 30 } else { 8 }
     $queued = $false
     while (!$script:LockStream) {
-        if (Test-ChatExperienceReady $profilePath) {
+        if ($BeforeChat -and (Test-ChatExperienceReady $profilePath $ReadyAfterTicks)) {
             Write-ExperienceResult $true 'Последние полученные навыки доступны в чате.'
             exit 0
         }
@@ -927,7 +927,7 @@ try {
             Start-Sleep -Milliseconds 250
         }
     }
-    if (Test-ChatExperienceReady $profilePath) {
+    if ($BeforeChat -and (Test-ChatExperienceReady $profilePath $ReadyAfterTicks)) {
         Write-ExperienceResult $true 'Последние полученные навыки доступны в чате.'
         exit 0
     }
