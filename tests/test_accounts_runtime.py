@@ -65,9 +65,11 @@ class AccountsTest(unittest.TestCase):
         with patch.dict(sys.modules, {"hermes_cli": SimpleNamespace(auth=fake_auth)}):
             return accounts.rename_account(profile, self.root, account_id, scope, label, True)
 
-    def remove(self, profile, account_id, scope):
+    def remove(self, profile, account_id, scope, fail_label_write=False):
         from contextlib import nullcontext
         def save_private_json(path, data, **_):
+            if fail_label_write and path.name == ".tiit-account-labels.json":
+                raise OSError("synthetic sidecar write failure")
             path.write_text(json.dumps(data), encoding="utf-8")
         fake_auth = SimpleNamespace(
             _auth_file_path=lambda: profile / "auth.json",
@@ -287,6 +289,17 @@ class AccountsTest(unittest.TestCase):
         before_malformed = (self.profile / "auth.json").read_bytes()
         self.assertFalse(self.remove(self.profile, "beta", "profile")[0])
         self.assertEqual((self.profile / "auth.json").read_bytes(), before_malformed)
+
+    def test_remove_keeps_success_when_only_custom_name_cleanup_fails(self):
+        self.save(self.profile, [grant("alpha", 0), grant("beta", 1)])
+        (self.profile / ".tiit-account-labels.json").write_text(
+            json.dumps({"alpha": "Keep alpha", "beta": "Remove beta"}), encoding="utf-8")
+        ok, message = self.remove(self.profile, "beta", "profile", fail_label_write=True)
+        self.assertTrue(ok, message)
+        self.assertIn("название не удалось очистить", message)
+        self.assertEqual([row["id"] for row in accounts.provider_rows(
+            accounts.read_store(self.profile / "auth.json"), PROVIDER)], ["alpha"])
+        self.assertEqual(self.inspect()["accounts"][0]["label"], "Keep alpha")
 
     def test_singleton_saved_login_is_named_without_fabricated_selector(self):
         profile = {"https://api.openai.com/profile": {"name": "Personal Codex"}}
