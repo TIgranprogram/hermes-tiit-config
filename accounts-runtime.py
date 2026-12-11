@@ -28,6 +28,10 @@ TECHNICAL_LABEL = re.compile(
 )
 EMAIL = re.compile(r"[^\s@]+@[^\s@]+\.[^\s@]+\Z")
 LABEL_FILE = ".tiit-account-labels.json"
+REMOVABLE_SOURCES = {"manual:loopback_pkce", "manual:device_code"}
+REMOVE_OWN = "Удалить можно только отдельное подключение в собственном пуле профиля tiit."
+REMOVE_LAST = "Сначала добавьте ещё один собственный вход. После удаления последнего Hermes может снова использовать общий или сохранённый вход."
+REMOVE_LABELS = "Не удалось прочитать локальные названия аккаунтов. Подключение сохранено."
 
 
 def value_present(value):
@@ -157,6 +161,56 @@ def account_name(row, secrets):
     return label or name or email, email if automatic else ""
 
 
+def codex_principal(row):
+    claims = identity_claims(row.get("access_token"))
+    auth = claims.get("https://api.openai.com/auth")
+    if isinstance(auth, dict):
+        account_id, subject = auth.get("chatgpt_account_id"), claims.get("sub")
+        if value_present(account_id) and value_present(subject):
+            return account_id.strip(), subject.strip()
+    return None
+
+
+def removal_reasons(rows, local, shared, copied_ids, writable, scope):
+    states = [provider_state(store, CODEX).get("tokens") for store in (local, shared)]
+    singletons = [tokens for tokens in states if isinstance(tokens, dict)
+                  and any(value_present(tokens.get(key)) for key in ("access_token", "refresh_token"))]
+    ids = Counter(row.get("id") for row in rows if isinstance(row.get("id"), str))
+    reasons = {}
+    independent = set()
+    for row in rows:
+        account_id = row.get("id")
+        if not isinstance(account_id, str) or row.get("auth_type") != "oauth":
+            continue
+        source = row.get("source")
+        reason = ""
+        if scope != "profile" or account_id in copied_ids:
+            reason = REMOVE_OWN
+        elif not writable:
+            reason = "Удаление доступно из пульта, которому принадлежит профиль tiit, в поддерживаемой версии Hermes."
+        elif ids[account_id] != 1:
+            reason = "Hermes не подтвердил однозначную запись в пуле."
+        elif not isinstance(source, str) or source not in REMOVABLE_SOURCES:
+            reason = "Подключение связано с источником Hermes. Удаление строки может восстановить вход или затронуть другие записи."
+        else:
+            principal = codex_principal(row) if source == "manual:device_code" else None
+            for singleton in singletons:
+                shares_pair = any(value_present(row.get(key)) and row[key] == singleton.get(key)
+                                  for key in ("access_token", "refresh_token"))
+                other = codex_principal(singleton) if source == "manual:device_code" else None
+                possible_alias = source == "manual:device_code" and (
+                    not principal or not other or principal == other)
+                if shares_pair or possible_alias:
+                    reason = "Запись может использовать тот же вход, что и одиночное подключение Hermes."
+                    break
+        reasons[account_id] = reason
+        if (not reason and ACCOUNT_ID.fullmatch(account_id) and row.get("last_status") != "dead"
+                and value_present(row.get("access_token"))):
+            independent.add(account_id)
+    return {account_id: reason or (REMOVE_LAST if not independent - {account_id} else "")
+            for account_id, reason in reasons.items()}
+
+
 def name_accounts(accounts):
     counts = Counter(account["label"].casefold() for account in accounts)
     for account in accounts:
@@ -182,7 +236,7 @@ def name_accounts(accounts):
 
 
 def display_accounts(rows, provider, scope, strategy, writable, copied_ids=(), secrets=(),
-                     labels=None, can_rename=False):
+                     labels=None, can_rename=False, remove_reasons=None):
     accounts = []
     seen = set()
     secrets = credential_secrets(rows).union(secrets)
@@ -203,11 +257,13 @@ def display_accounts(rows, provider, scope, strategy, writable, copied_ids=(), s
         seen.add(account_id)
         custom = readable_name((labels or {}).get(account_id), row, secrets)
         label, email = (custom, "") if custom else account_name(row, secrets)
+        remove_reason = (remove_reasons or {}).get(account_id, REMOVE_OWN)
         state = account_state(row, sole)
         preferred = (strategy == "fill_first" and row.get("priority", 0) == first and ranks.count(first) == 1
                      and account_id not in copied_ids)
         accounts.append(dict(id=account_id, label=label, provider=provider, scope=scope,
                              state=state, preferred=preferred, _email=email, _custom=bool(custom),
+                             canRemove=not remove_reason, removeReason=remove_reason,
                              canRename=can_rename and scope == "profile" and account_id not in copied_ids,
                              canPrefer=writable and len(rows) > 1 and scope == "profile" and strategy == "fill_first"
                              and state == "saved" and account_id not in copied_ids))
@@ -243,13 +299,15 @@ def inspect_accounts(action, profile, root, provider, *, supports_add, env_value
         secrets = codex_secrets(local, root_store)
         can_rename = supports_add
         labels = {}
+        reasons = removal_reasons(rows, local, root_store, copied_ids, supports_add, scope)
         if scope == "profile":
             try:
                 labels = read_account_labels(profile)
             except (OSError, ValueError):
                 can_rename = False
+                reasons = {account_id: reason or REMOVE_LABELS for account_id, reason in reasons.items()}
         accounts = display_accounts(rows, provider, scope, strategy, supports_add, copied_ids, secrets,
-                                    labels, can_rename)
+                                    labels, can_rename, reasons)
         message = ROOT_POOL if accounts and scope == "root" else STRATEGY if strategy != "fill_first" else PREFERENCE
         if not accounts:
             tokens = state.get("tokens")
@@ -257,7 +315,8 @@ def inspect_accounts(action, profile, root, provider, *, supports_add, env_value
                 scope = "profile" if local_state else "root"
                 label, _ = account_name({**tokens, "label": state.get("label")}, secrets)
                 accounts = [dict(id="singleton", label=label or "Аккаунт ChatGPT", provider=provider, scope=scope,
-                                 state="saved", preferred=True, canPrefer=False, canRename=False)]
+                                 state="saved", preferred=True, canPrefer=False, canRename=False,
+                                 canRemove=False, removeReason=REMOVE_OWN)]
                 message = (ROOT_POOL if scope == "root" else
                            "Сохранённый вход ChatGPT используется для этого профиля.")
             else:
@@ -412,9 +471,55 @@ def rename_account(profile, root, account_id, scope, label, writable):
     return True, "Название аккаунта сохранено."
 
 
+def remove_account(profile, root, account_id, scope, writable):
+    from hermes_cli import auth
+
+    if not writable or scope != "profile" or not ACCOUNT_ID.fullmatch(account_id or ""):
+        return False, REMOVE_OWN
+    auth_path = profile / "auth.json"
+    root_path = root / "auth.json"
+    native_root = auth._global_auth_file_path()
+    if (auth_path.is_symlink() or auth._auth_file_path().resolve() != auth_path.resolve()
+            or native_root is None or native_root.resolve() != root_path.resolve()
+            or auth_path.resolve() == root_path.resolve()):
+        return False, "Не удалось подтвердить отдельное хранилище профиля tiit."
+    try:
+        with auth._auth_store_lock():
+            local = read_store(auth_path)
+            shared = read_store(root_path)
+            rows = provider_rows(local, CODEX)
+            copied_ids = inherited_copy_ids(rows, provider_rows(shared, CODEX))
+            reasons = removal_reasons(rows, local, shared, copied_ids, writable, scope)
+            selectable = display_accounts(rows, CODEX, scope, "unknown", False, copied_ids,
+                                          codex_secrets(local, shared), remove_reasons=reasons)
+            target = next((row for row in selectable if row["id"] == account_id), None)
+            if target is None:
+                return False, "Запись уже удалена или больше не найдена в профиле tiit."
+            if not target["canRemove"]:
+                return False, target["removeReason"]
+            try:
+                labels = read_account_labels(profile)
+            except (OSError, ValueError):
+                return False, REMOVE_LABELS
+            # The native CLI's source cleanup can delete a singleton even when
+            # the selected manual grant is independent. Replace only this row
+            # in the locked snapshot and preserve all sibling data verbatim.
+            local["credential_pool"][CODEX] = [row for row in rows if row.get("id") != account_id]
+            auth._save_private_json(auth_path, local, fsync_dir=True)
+            if account_id in labels:
+                del labels[account_id]
+                try:
+                    auth._save_private_json(profile / LABEL_FILE, labels, fsync_dir=True)
+                except (OSError, ValueError):
+                    return True, "Подключение удалено, но его локальное название не удалось очистить."
+    except (OSError, ValueError):
+        return False, "Не удалось удалить локальную запись подключения."
+    return True, "Подключение удалено из профиля tiit."
+
+
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=["List", "Status", "Prefer", "Rename"])
+    parser.add_argument("action", choices=["List", "Status", "Prefer", "Rename", "Remove"])
     parser.add_argument("--provider", required=True)
     parser.add_argument("--profile", type=Path)
     parser.add_argument("--account-id")
@@ -422,7 +527,7 @@ def main():
     parser.add_argument("--account-label")
     args = parser.parse_args()
     provider = args.provider if re.fullmatch("[a-z0-9][a-z0-9_-]{0,63}", args.provider) else "unknown"
-    mutation = args.action in ("Prefer", "Rename")
+    mutation = args.action in ("Prefer", "Rename", "Remove")
     try:
         from hermes_constants import get_default_hermes_root, named_profile_is_live
 
@@ -453,6 +558,11 @@ def main():
                     ok, message = rename_account(profile, root, args.account_id, args.scope, args.account_label, writable)
                 else:
                     ok, message = False, "Для этого провайдера переименование аккаунта недоступно."
+            elif args.action == "Remove":
+                if provider == CODEX:
+                    ok, message = remove_account(profile, root, args.account_id, args.scope, writable)
+                else:
+                    ok, message = False, "Для этого провайдера удаление отдельной записи недоступно."
             action = "List" if mutation else args.action
             strategy = read_strategy(profile) if action == "List" and provider == CODEX else "unknown"
             result = inspect_accounts(action, profile, root, provider, supports_add=writable, strategy=strategy,
@@ -461,6 +571,9 @@ def main():
                 result["message"] = ("Изменения доступны из пульта, которому принадлежит профиль tiit." if not owned
                                      else "Изменение приоритета доступно в Hermes 0.23.4 и 0.23.6. Сейчас доступен просмотр.")
             if mutation:
+                if args.action == "Remove" and ok and any(row["id"] == args.account_id
+                                                          and row["scope"] == args.scope for row in result["accounts"]):
+                    ok, message = False, "Hermes снова сохранил эту запись. Закройте чаты этого профиля и обновите список."
                 result.update(ok=ok, message=message)
     except Exception:
         # Native diagnostic text can contain credential material. Only return fixed messages to the UI.

@@ -47,10 +47,36 @@ if ($dialog.Name -eq 'accountLabelDialog') {
 '@
     $showLabel = 'if ($dialog.ShowDialog($Owner) -eq [Windows.Forms.DialogResult]::OK) {'
     $source = $source.Replace($showLabel, ($labelSmoke + "`r`n" + $showLabel))
+    $removeSmoke = @'
+if ($dialog.Name -eq 'accountRemovalDialog') {
+    $dialog.Opacity = 0.0
+    $dialog.Add_Shown({
+        if ($dialog.AcceptButton -ne $cancel -or $dialog.CancelButton -ne $cancel -or
+            $dialog.ActiveControl -ne $cancel -or $description.Text -notmatch '«Совпавшее имя QA».+профиля tiit' -or
+            $description.Text -notmatch 'Остальные подключения сохранятся' -or
+            $description.Text -notmatch 'закройте открытые чаты tiit') {
+            throw 'Removal confirmation did not name the account, explain the impact and default to cancellation.'
+        }
+        $longText = $description.Text.Replace('Совпавшее имя QA', ('Ш' * 120))
+        $textBounds = [Drawing.Size]::new($description.Width, [int]::MaxValue)
+        $needed = [Windows.Forms.TextRenderer]::MeasureText($longText, $description.Font, $textBounds,
+            [Windows.Forms.TextFormatFlags]'WordBreak, TextBoxControl')
+        if ($needed.Height -gt $description.Height) { throw 'The removal confirmation clips a long account label.' }
+        $choice = [IO.File]::ReadAllText((Join-Path $env:HERMES_TIIT_PANEL_TEST_ROOT 'remove.input'))
+        if ($choice -eq 'cancel') { $dialog.AcceptButton.PerformClick() }
+        else { $accept.PerformClick() }
+    })
+}
+'@
+    $showRemoval = 'try { return $dialog.ShowDialog($Owner) -eq [Windows.Forms.DialogResult]::OK }'
+    $source = $source.Replace($showRemoval, ($removeSmoke + "`r`n" + $showRemoval))
     $dialogSmoke = @'
 if ($dialog.Name -eq 'accountListDialog') {
     $dialog.Opacity = 0.0
-    $renameSmoke = @{ Step = 0 }
+    $removeInput = Join-Path $env:HERMES_TIIT_PANEL_TEST_ROOT 'remove.input'
+    $removedPath = Join-Path $env:HERMES_TIIT_PANEL_TEST_ROOT 'removed-account'
+    $removalMode = Test-Path -LiteralPath (Join-Path $env:HERMES_TIIT_PANEL_TEST_ROOT 'duplicate-removal-test')
+    $renameSmoke = @{ Step = $(if ($removalMode) { 3 } else { 0 }) }
     $renameInput = Join-Path $env:HERMES_TIIT_PANEL_TEST_ROOT 'rename.input'
     $renamedPath = Join-Path $env:HERMES_TIIT_PANEL_TEST_ROOT 'renamed-account'
     $renameWatch = New-Object Windows.Forms.Timer
@@ -65,6 +91,7 @@ if ($dialog.Name -eq 'accountListDialog') {
                     if ($bounds.Height -lt 100 -or
                         $list.Columns[0].Width + $list.Columns[1].Width -gt $bounds.Width -or
                         $rename.Width -lt $rename.GetPreferredSize([Drawing.Size]::Empty).Width -or
+                        $remove.Width -lt $remove.GetPreferredSize([Drawing.Size]::Empty).Width -or
                         $apply.Right -gt $actions.ClientSize.Width -or $close.Right -gt $actions.ClientSize.Width) {
                         throw "Clipped account dialog. List $bounds, columns $($list.Columns[0].Width)/$($list.Columns[1].Width), rename $($rename.Width)/$($rename.GetPreferredSize([Drawing.Size]::Empty).Width), apply right $($apply.Right), close right $($close.Right), actions width $($actions.ClientSize.Width)."
                     }
@@ -76,7 +103,10 @@ if ($dialog.Name -eq 'accountListDialog') {
                     }
                     $list.Items[0].Selected = $false
                     $list.Items[2].Selected = $true
-                    if ($apply.Enabled -or $rename.Enabled) { throw 'An inherited account could be changed.' }
+                    if ($apply.Enabled -or $rename.Enabled -or $remove.Enabled -or
+                        $note.Text -notmatch 'Унаследованное подключение нельзя удалить') {
+                        throw 'An inherited account was actionable or the removal restriction was missing.'
+                    }
                     $list.Items[2].Selected = $false
                     $list.Items[1].Selected = $true
                     if (!$apply.Enabled -or !$rename.Enabled) { throw 'A local named account was not selectable.' }
@@ -118,6 +148,49 @@ if ($dialog.Name -eq 'accountListDialog') {
                         throw 'Rename did not update the second row in the same list while preserving priority.'
                     }
                     $apply.PerformClick()
+                }
+                3 {
+                    if ($list.Items[0].Text -ne $list.Items[1].Text -or $list.Items[1].Tag.id -ne 'codex-b' -or
+                        $list.SelectedItems[0].Tag.id -ne 'codex-b' -or !$remove.Enabled) {
+                        throw 'The second duplicate was not selected for removal.'
+                    }
+                    [IO.File]::WriteAllText($removeInput, 'cancel')
+                    $remove.PerformClick()
+                    if ($liveAccounts.Process -or (Test-Path -LiteralPath $removedPath) -or $list.Items.Count -ne 3) {
+                        throw 'Cancelling Remove changed the list.'
+                    }
+                    [IO.File]::WriteAllText($removeInput, 'refuse')
+                    $remove.PerformClick()
+                    if (!$liveAccounts.Process -or $liveAccounts.Action -ne 'Remove' -or
+                        $remove.Enabled -or $rename.Enabled -or $apply.Enabled) {
+                        throw 'Remove did not start a protected background operation.'
+                    }
+                    $renameSmoke.Step = 4
+                    $renameWatch.Start()
+                }
+                4 {
+                    if ((Test-Path -LiteralPath $removedPath) -or $list.Items.Count -ne 3 -or
+                        $note.Text -notmatch 'Подключение защищено тестовым условием') {
+                        throw 'Remove refusal did not preserve the old list with a reason.'
+                    }
+                    [IO.File]::WriteAllText($removeInput, 'accept')
+                    $remove.PerformClick()
+                    if ($list.Items.Count -ne 3 -or $remove.Enabled) {
+                        throw 'The selected row disappeared before native confirmation.'
+                    }
+                    $renameSmoke.Step = 5
+                    $renameWatch.Start()
+                }
+                5 {
+                    if ($list.Items.Count -ne 2 -or $list.Items[0].Tag.id -ne 'codex-a' -or
+                        $list.Items[0].Text -ne 'Совпавшее имя QA' -or !$list.Items[0].Tag.preferred -or
+                        $list.Items[1].Tag.id -ne 'codex-root' -or
+                        [IO.File]::ReadAllText($removedPath) -ne 'openai-codex|codex-b|profile' -or
+                        $note.Text -notmatch 'Подключение удалено, но его локальное название не удалось очистить' -or
+                        $remove.Enabled -or $apply.Enabled) {
+                        throw 'Removal did not refresh the open list and preserve the first duplicate.'
+                    }
+                    $close.PerformClick()
                 }
             }
         } catch {
@@ -413,6 +486,39 @@ function Test-PanelAccountsSmoke {
             if ($accountMessage.Text -notmatch 'Новый чат начнёт с аккаунта «Команда QA»') {
                 throw 'The successful prompt did not identify the account used for the next chat.'
             }
+            [IO.File]::WriteAllText((Join-Path $fixture 'duplicate-removal-test'), '1')
+            Request-PanelAccounts
+            $smokeState.Accounts = 9
+        }
+        9 {
+            $smokeWatch.Stop()
+            try { $showAccounts.PerformClick() } finally { $smokeWatch.Start() }
+            if ($accountSummary.Text -notmatch '^Основной: Совпавшее имя QA' -or
+                $accountList.Result.accounts[0].id -ne 'codex-a' -or
+                $accountList.Result.accounts.id -contains 'codex-b') {
+                throw 'The card did not show the actual state after removal.'
+            }
+            Request-PanelAccounts
+            $smokeState.Accounts = 10
+        }
+        10 {
+            if ($accountList.Result.accounts.id -contains 'codex-b' -or $accountList.Result.accounts[0].id -ne 'codex-a') {
+                throw 'A new process did not read the surviving first account.'
+            }
+            [IO.File]::WriteAllText((Join-Path $fixture 'missing-accounts-test'), '1')
+            Request-PanelAccounts
+            $smokeState.Accounts = 11
+        }
+        11 {
+            if ($accountSummary.Text -ne 'Подключений нет' -or $showAccounts.Enabled -or
+                $connect.Text -ne 'Войти в браузере' -or !$connect.Enabled) {
+                throw 'The card did not correctly reflect a confirmed empty list.'
+            }
+            Remove-Item -LiteralPath (Join-Path $fixture 'missing-accounts-test')
+            Request-PanelAccounts
+            $smokeState.Accounts = 12
+        }
+        12 {
             $connect.PerformClick()
             $smokeState.Accounts = 3
         }
@@ -434,7 +540,7 @@ function Test-PanelAccountsSmoke {
             $smokeState.Accounts = 5
         }
         5 {
-            if ($accountSummary.Text -notmatch '^Основной: Команда QA') { throw 'Account metadata did not recover.' }
+            if ($accountSummary.Text -notmatch '^Основной: Совпавшее имя QA') { throw 'Account metadata did not recover.' }
             Request-PanelAccounts
             if (!$accountList.Process -or $accountList.Request -ne 'openai-codex') { throw 'No Codex request available to test a stale response.' }
             $providerPicker.SelectedIndex = 0
@@ -527,6 +633,7 @@ param([string]$Action, [string]$Provider, [string]$AccountId, [string]$AccountSc
 $root = $env:HERMES_TIIT_PANEL_TEST_ROOT
 $preferredPath = Join-Path $root 'preferred-account'
 $renamedPath = Join-Path $root 'renamed-account'
+$removedPath = Join-Path $root 'removed-account'
 if (Test-Path -LiteralPath (Join-Path $root 'bad-metadata')) { 'invalid response'; exit 0 }
 $preferred = if (Test-Path -LiteralPath $preferredPath) { 'codex-b' } else { 'codex-a' }
 if ($Action -eq 'Prefer') {
@@ -547,18 +654,43 @@ if ($Action -eq 'Rename') {
     if ($AccountLabel -cne 'Команда QA') { exit 11 }
     [IO.File]::WriteAllText($renamedPath, $AccountLabel)
 }
+if ($Action -eq 'Remove') {
+    if ($Provider -ne 'openai-codex' -or $AccountId -ne 'codex-b' -or $AccountScope -ne 'profile' -or
+        (Test-Path -LiteralPath $removedPath)) { exit 11 }
+    Start-Sleep -Milliseconds 500
+    if ([IO.File]::ReadAllText((Join-Path $root 'remove.input')) -eq 'refuse') {
+        $result.ok = $false
+        $result.message = 'Подключение защищено тестовым условием.'
+        $result | ConvertTo-Json -Compress -Depth 4
+        exit 1
+    }
+    [IO.File]::WriteAllText($removedPath, "$Provider|$AccountId|$AccountScope")
+}
 if ($Provider -eq 'openai-codex') {
     $result.canAdd=$true
-    $result.canPrefer=$true
+    if (Test-Path -LiteralPath (Join-Path $root 'missing-accounts-test')) {
+        $result.state='missing'
+        $result | ConvertTo-Json -Compress -Depth 4
+        exit 0
+    }
+    $removed = Test-Path -LiteralPath $removedPath
+    if ($removed) { $preferred = 'codex-a' }
+    $result.canPrefer=!$removed
     $result.selectionMode='preferred'
-    $result.message='При ошибке или лимите Hermes может выбрать другой аккаунт.'
+    $result.message = if ($Action -eq 'Remove') { 'Подключение удалено, но его локальное название не удалось очистить.' }
+    else { 'При ошибке или лимите Hermes может выбрать другой аккаунт.' }
     $labels = @{ 'codex-a'='Вымышленный личный'; 'codex-b'='Вымышленный рабочий'; 'codex-root'='Вымышленный общий' }
     if (Test-Path -LiteralPath $renamedPath) { $labels['codex-b'] = [IO.File]::ReadAllText($renamedPath) }
+    if (Test-Path -LiteralPath (Join-Path $root 'duplicate-removal-test')) {
+        $labels['codex-a'] = $labels['codex-b'] = 'Совпавшее имя QA'
+    }
     foreach ($id in 'codex-a', 'codex-b', 'codex-root') {
+        if ($removed -and $id -eq 'codex-b') { continue }
         $scope = if ($id -eq 'codex-root') { 'root' } else { 'profile' }
         $result.accounts += @{
             provider=$Provider; id=$id; label=$labels[$id]; scope=$scope; state='saved'
-            canPrefer=$scope -eq 'profile'; preferred=$id -eq $preferred; canRename=$scope -eq 'profile'
+            canPrefer=$scope -eq 'profile' -and !$removed; preferred=$id -eq $preferred; canRename=$scope -eq 'profile'
+            canRemove=$id -eq 'codex-b'; removeReason=$(if ($scope -eq 'root') { 'Унаследованное подключение нельзя удалить.' })
         }
     }
 } elseif ($Provider -eq 'nous') {

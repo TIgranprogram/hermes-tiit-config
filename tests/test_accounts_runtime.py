@@ -65,6 +65,19 @@ class AccountsTest(unittest.TestCase):
         with patch.dict(sys.modules, {"hermes_cli": SimpleNamespace(auth=fake_auth)}):
             return accounts.rename_account(profile, self.root, account_id, scope, label, True)
 
+    def remove(self, profile, account_id, scope):
+        from contextlib import nullcontext
+        def save_private_json(path, data, **_):
+            path.write_text(json.dumps(data), encoding="utf-8")
+        fake_auth = SimpleNamespace(
+            _auth_file_path=lambda: profile / "auth.json",
+            _global_auth_file_path=lambda: self.root / "auth.json",
+            _auth_store_lock=nullcontext,
+            _save_private_json=save_private_json,
+        )
+        with patch.dict(sys.modules, {"hermes_cli": SimpleNamespace(auth=fake_auth)}):
+            return accounts.remove_account(profile, self.root, account_id, scope, True)
+
     def test_raw_list_redacts_and_preserves_source(self):
         rows = [grant("alpha", 0, extra={"debug": "private-debug"}),
                 grant("beta", 1, last_error_message="private-error")]
@@ -190,6 +203,90 @@ class AccountsTest(unittest.TestCase):
             self.assertFalse(result[0])
             self.assertEqual(path.read_bytes(), before)
         self.assertFalse((self.profile / ".tiit-account-labels.json").exists())
+
+    def test_remove_exact_duplicate_identity_preserves_all_other_data_and_is_idempotent(self):
+        def token(email, marker):
+            claims = {"https://api.openai.com/profile": {"name": "Jordan", "email": email},
+                      "https://api.openai.com/auth": {"chatgpt_account_id": "same-chatgpt-user"},
+                      "sub": "same-user"}
+            segment = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip("=")
+            return f"synthetic-{marker}-header." + segment + f".synthetic-{marker}-signature"
+        rows = [grant("alpha", 0, opaque="keep-alpha"), grant("beta", 1, opaque="delete-beta")]
+        for row, marker in zip(rows, ("A", "B")):
+            row["label"] = "TBD"
+            row["access_token"] = token("same@example.test", marker)
+            row["refresh_token"] = f"synthetic-refresh-{marker}"
+        self.save(self.root, [grant("root-account", 0)], {"openrouter": {"api_key": "synthetic-root-key"}})
+        root_before = (self.root / "auth.json").read_bytes()
+        self.save(self.profile, rows, {"nous": {"access_token": "synthetic-nous", "opaque": "keep-nous"}})
+        (self.profile / ".tiit-account-labels.json").write_text(
+            json.dumps({"alpha": "Keep this local name", "beta": "Remove this local name"}), encoding="utf-8")
+        config_before = (self.profile / "config.yaml").read_bytes()
+        auth_before = accounts.read_store(self.profile / "auth.json")
+        listed = self.inspect()
+        self.assertEqual(len(listed["accounts"]), 2)
+        self.assertTrue(all(row["canRemove"] for row in listed["accounts"]))
+        self.assertEqual([row["id"] for row in listed["accounts"]], ["alpha", "beta"])
+
+        ok, message = self.remove(self.profile, "beta", "profile")
+        self.assertTrue(ok, message)
+        after = accounts.read_store(self.profile / "auth.json")
+        self.assertEqual(accounts.provider_rows(after, PROVIDER), [rows[0]])
+        self.assertEqual(after["providers"], auth_before["providers"])
+        self.assertEqual(json.loads((self.profile / ".tiit-account-labels.json").read_text(encoding="utf-8")),
+                         {"alpha": "Keep this local name"})
+        self.assertEqual((self.root / "auth.json").read_bytes(), root_before)
+        self.assertEqual((self.profile / "config.yaml").read_bytes(), config_before)
+        refreshed = self.inspect()
+        self.assertEqual([row["id"] for row in refreshed["accounts"]], ["alpha"])
+        self.assertEqual(refreshed["accounts"][0]["label"], "Keep this local name")
+        self.assertFalse(refreshed["accounts"][0]["canRemove"])
+        self.assertTrue(refreshed["accounts"][0]["removeReason"])
+        after_first_remove = (self.profile / "auth.json").read_bytes()
+        for stale_id in ("beta", "1", "missing"):
+            repeated, _ = self.remove(self.profile, stale_id, "profile")
+            self.assertFalse(repeated)
+            self.assertEqual((self.profile / "auth.json").read_bytes(), after_first_remove)
+
+    def test_remove_refuses_inherited_last_and_singleton_backed_entries(self):
+        self.save(self.root, [grant("shared", 0), grant("other", 1)])
+        root_before = (self.root / "auth.json").read_bytes()
+        inherited = accounts.inspect_accounts("List", self.profile, self.root, PROVIDER, supports_add=True,
+                                              env_value=lambda _: "", guest_active=lambda _: False,
+                                              strategy="fill_first")
+        self.assertTrue(all(not row["canRemove"] for row in inherited["accounts"]))
+        self.assertFalse(self.remove(self.profile, "shared", "root")[0])
+        self.assertEqual((self.root / "auth.json").read_bytes(), root_before)
+
+        self.save(self.profile, [grant("last", 0)])
+        before_last = (self.profile / "auth.json").read_bytes()
+        last = self.inspect()["accounts"][0]
+        self.assertFalse(last["canRemove"])
+        self.assertTrue(last["removeReason"])
+        self.assertFalse(self.remove(self.profile, "last", "profile")[0])
+        self.assertEqual((self.profile / "auth.json").read_bytes(), before_last)
+
+        shared_singleton = grant("device", 0)
+        shared_singleton["source"] = "manual:device_code"
+        shared_singleton["access_token"] = "synthetic-shared-singleton-access"
+        shared_singleton["refresh_token"] = "synthetic-shared-singleton-refresh"
+        other = grant("independent", 1)
+        self.save(self.profile, [shared_singleton, other], {PROVIDER: {"tokens": {
+            "access_token": shared_singleton["access_token"],
+            "refresh_token": shared_singleton["refresh_token"]}}})
+        singleton_list = self.inspect()["accounts"]
+        device_row = next(row for row in singleton_list if row["id"] == "device")
+        self.assertFalse(device_row["canRemove"])
+        self.assertTrue(device_row["removeReason"])
+        before_shared = (self.profile / "auth.json").read_bytes()
+        self.assertFalse(self.remove(self.profile, "device", "profile")[0])
+        self.assertEqual((self.profile / "auth.json").read_bytes(), before_shared)
+
+        self.save(self.profile, [grant("alpha", 0), grant("beta", 1)])
+        (self.profile / ".tiit-account-labels.json").write_text("{", encoding="utf-8")
+        before_malformed = (self.profile / "auth.json").read_bytes()
+        self.assertFalse(self.remove(self.profile, "beta", "profile")[0])
+        self.assertEqual((self.profile / "auth.json").read_bytes(), before_malformed)
 
     def test_singleton_saved_login_is_named_without_fabricated_selector(self):
         profile = {"https://api.openai.com/profile": {"name": "Personal Codex"}}
@@ -319,7 +416,7 @@ class AccountsTest(unittest.TestCase):
         with patch("agent.credential_pool.CredentialPool._codex_quota_restored_upstream", return_value=False):
             runtime, _ = route_runtime(policy, frozen, "fixture-model", None)
         self.assertEqual(runtime["api_key"], rows[0]["access_token"])
-        self.save(self.profile, rows)
+        self.save(self.profile, rows, {"nous": {"access_token": "synthetic-nous"}})
         runtime, _ = route_runtime(policy, frozen, "fixture-model", None)
         replacement = runtime["credential_pool"].mark_exhausted_and_rotate(
             status_code=401, credential_id="alpha", error_context={"reset_at": time.time() + 3600})
@@ -334,6 +431,20 @@ class AccountsTest(unittest.TestCase):
         unchanged = (self.profile / "auth.json").read_bytes()
         self.assertFalse(accounts.prefer_account(self.profile, "alpha", "profile", True)[0])
         self.assertEqual((self.profile / "auth.json").read_bytes(), unchanged)
+        (self.profile / "config.yaml").write_text("{}")
+        self.save(self.profile, rows, {"nous": {"access_token": "synthetic-nous"}})
+        removed, remove_message = accounts.remove_account(self.profile, self.root, "beta", "profile", True)
+        self.assertTrue(removed, remove_message)
+        remaining_store = accounts.read_store(self.profile / "auth.json")
+        self.assertEqual([row["id"] for row in accounts.provider_rows(remaining_store, PROVIDER)], ["alpha"])
+        self.assertEqual(remaining_store["providers"], {"nous": {"access_token": "synthetic-nous"}})
+        after_remove = (self.profile / "auth.json").read_bytes()
+        self.assertFalse(accounts.remove_account(self.profile, self.root, "beta", "profile", True)[0])
+        self.assertEqual((self.profile / "auth.json").read_bytes(), after_remove)
+        self.assertEqual((self.root / "auth.json").read_bytes(), shared)
+        runtime, _ = route_runtime(policy, frozen, "fixture-model", None)
+        self.assertEqual(runtime["api_key"], rows[0]["access_token"])
+        self.assertEqual(self.inspect()["accounts"][0]["id"], "alpha")
         self.connect.assert_not_called()
 
 

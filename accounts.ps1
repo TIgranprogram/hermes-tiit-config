@@ -1,7 +1,7 @@
 ﻿#requires -Version 5.1
 [CmdletBinding()]
 param(
-    [ValidateSet('Status', 'List', 'Prefer', 'Rename')][string]$Action = 'List',
+    [ValidateSet('Status', 'List', 'Prefer', 'Rename', 'Remove')][string]$Action = 'List',
     [ValidatePattern('^[a-z0-9][a-z0-9_-]{0,63}$')][string]$Provider = 'openai-codex',
     [string]$ProfileDirectory,
     [string]$AccountId,
@@ -10,7 +10,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$accountMutation = $Action -in 'Prefer','Rename'
+$accountMutation = $Action -in 'Prefer','Rename','Remove'
 if ([Console]::IsOutputRedirected) { [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false) }
 try {
     . (Join-Path $PSScriptRoot 'runtime.ps1')

@@ -55,6 +55,12 @@ function Invoke-TiitRuntimeProcess($FileName, $Arguments, $TimeoutSeconds) {
         $result.accounts = @(@{id='beta';label='Second profile';scope='profile';canRename=$true})
         $code = [int](!$result.ok)
     }
+    if ($Arguments[9] -eq 'Remove') {
+        $result.ok = $Arguments -ccontains '--account-id=beta' -and $Arguments -ccontains '--scope' -and
+            $Arguments -ccontains 'profile'
+        $result.accounts = @(@{id='alpha';label='Remaining account';scope='profile';canRemove=$false;removeReason='Last account'})
+        $code = [int](!$result.ok)
+    }
     return @{Started=$true;TimedOut=$false;ExitCode=$code;Stdout=($result | ConvertTo-Json -Compress);Stderr='synthetic-secret'}
 }
 '@, $utf8)
@@ -68,6 +74,10 @@ function Invoke-TiitRuntimeProcess($FileName, $Arguments, $TimeoutSeconds) {
     Assert-AccountFlow ($renamed.ok -and $renamed.accounts[0].label -eq 'Second profile') 'Rename request did not reach the runtime or return its refreshed list.'
     $invalidRename = Invoke-AccountFacade $facade @('-Action','Rename','-AccountId','beta','-AccountScope','profile','-AccountLabel','   ') 1
     Assert-AccountFlow (!$invalidRename.ok) 'Blank account label was accepted.'
+    $removedMock = Invoke-AccountFacade $facade @('-Action','Remove','-AccountId','beta','-AccountScope','profile') 0
+    Assert-AccountFlow ($removedMock.ok -and $removedMock.accounts[0].id -eq 'alpha') 'Remove request did not reach the runtime or return the remaining list.'
+    $refusedRemove = Invoke-AccountFacade $facade @('-Action','Remove','-AccountId','beta','-AccountScope','root') 1
+    Assert-AccountFlow (!$refusedRemove.ok) 'Root removal was reported as successful.'
 
     $env:Path = $originalPath
     Initialize-TiitProcessEnvironment
@@ -96,14 +106,21 @@ function Get-TiitHermesBootstrapCode {
             $missing = Invoke-AccountFacade $facade @('-Action','List') 0
             Assert-AccountFlow ($missing.state -eq 'missing_profile' -and !$missing.canPrefer) 'Missing profile was materialized.'
 
+            $rootStore = @{version=1;providers=@{openrouter=@{api_key='synthetic-root-key'}};credential_pool=@{
+                'openai-codex'=@(@{id='rootonly';label='Root';source='manual:loopback_pkce';priority=0;auth_type='oauth';access_token='synthetic-root-access';refresh_token='synthetic-root-refresh'})
+            }}
+            $rootStorePath = Join-Path $env:TIIT_ACCOUNTS_TEST_ROOT 'auth.json'
+            [IO.File]::WriteAllText($rootStorePath, ($rootStore | ConvertTo-Json -Depth 6), $utf8)
+            $rootFingerprint = (Get-FileHash -LiteralPath $rootStorePath).Hash
+
             $profile = Join-Path $env:TIIT_ACCOUNTS_TEST_ROOT 'profiles\tiit'
             [void][IO.Directory]::CreateDirectory($profile)
             [IO.File]::WriteAllText((Join-Path $profile 'config.yaml'), '{}', $utf8)
-            $manifest = @{name='tiit';source=$app;version='0.6.2'} | ConvertTo-Json -Compress
+            $manifest = @{name='tiit';source=$app;version='0.6.3'} | ConvertTo-Json -Compress
             [IO.File]::WriteAllText((Join-Path $profile 'distribution.yaml'), $manifest, $utf8)
-            $store = @{version=1; providers=@{};credential_pool=@{'openai-codex'=@(
-                @{id='alpha';label='Alpha';source='manual:loopback_pkce';priority=0;auth_type='oauth';access_token='synthetic-secret-A';refresh_token='grant-alpha'},
-                @{id='beta';label='Beta';source='manual:loopback_pkce';priority=1;auth_type='oauth';access_token='synthetic-secret-B';refresh_token='grant-beta'}
+            $store = @{version=1; providers=@{nous=@{access_token='synthetic-nous'}};credential_pool=@{'openai-codex'=@(
+                @{id='alpha';label='TBD';source='manual:loopback_pkce';priority=0;auth_type='oauth';access_token='synthetic-secret-A';refresh_token='grant-alpha'},
+                @{id='beta';label='TBD';source='manual:loopback_pkce';priority=1;auth_type='oauth';access_token='synthetic-secret-B';refresh_token='grant-beta'}
             )}}
             $storePath = Join-Path $profile 'auth.json'
             [IO.File]::WriteAllText($storePath, ($store | ConvertTo-Json -Depth 6), $utf8)
@@ -119,6 +136,24 @@ function Get-TiitHermesBootstrapCode {
             Assert-AccountFlow (@($restarted.accounts | Where-Object preferred).Count -eq 1 -and
                 @($restarted.accounts | Where-Object preferred)[0].id -eq 'beta' -and
                 @($restarted.accounts | Where-Object id -eq 'beta')[0].label -eq 'Flow renamed') 'Saved preference or custom label did not survive a fresh process.'
+            $labelsPath = Join-Path $profile '.tiit-account-labels.json'
+            [IO.File]::WriteAllText($labelsPath, (@{alpha='Keep alpha';beta='Remove beta'} | ConvertTo-Json -Compress), $utf8)
+            $removed = Invoke-AccountFacade $facade @('-Action','Remove','-AccountId','beta','-AccountScope','profile') 0
+            Assert-AccountFlow ($removed.ok -and $removed.accounts.Count -eq 1 -and
+                $removed.accounts[0].id -eq 'alpha') 'Native removal did not retain the exact sibling.'
+            Assert-AccountFlow ((Get-FileHash -LiteralPath $rootStorePath).Hash -eq $rootFingerprint) 'Native removal changed the root store.'
+            $profileAfterRemoval = [IO.File]::ReadAllText($storePath) | ConvertFrom-Json
+            Assert-AccountFlow ($profileAfterRemoval.providers.nous.access_token -eq 'synthetic-nous' -and
+                $profileAfterRemoval.credential_pool.'openai-codex'.Count -eq 1) 'Native removal changed another provider or retained the deleted row.'
+            $labelsAfterRemoval = [IO.File]::ReadAllText($labelsPath) | ConvertFrom-Json
+            Assert-AccountFlow ($labelsAfterRemoval.alpha -eq 'Keep alpha' -and !$labelsAfterRemoval.beta) 'Native removal lost a sibling name or kept the deleted name.'
+            $afterRemoval = (Get-FileHash -LiteralPath $storePath).Hash
+            $repeatRemoval = Invoke-AccountFacade $facade @('-Action','Remove','-AccountId','beta','-AccountScope','profile') 1
+            Assert-AccountFlow (!$repeatRemoval.ok -and (Get-FileHash -LiteralPath $storePath).Hash -eq $afterRemoval) 'Repeated removal changed the profile.'
+            $listedAfterRemoval = Invoke-AccountFacade $facade @('-Action','List','-ProfileDirectory',$profile) 0
+            Assert-AccountFlow ($listedAfterRemoval.accounts.Count -eq 1 -and
+                $listedAfterRemoval.accounts[0].id -eq 'alpha' -and $listedAfterRemoval.accounts[0].preferred -and
+                !$listedAfterRemoval.accounts[0].canRemove) 'A fresh process did not select and protect the remaining account.'
             Write-Output 'Installed Hermes gateway and account facade passed against synthetic stores.'
         }
     } else {
