@@ -113,9 +113,12 @@ function Get-TiitHermesBootstrapCode {
                 (Get-FileHash -LiteralPath $storePath).Hash -eq $fingerprint) 'Native listing changed the store or lost accounts.'
             $preferred = Invoke-AccountFacade $facade @('-Action','Prefer','-AccountId','beta','-AccountScope','profile') 0
             Assert-AccountFlow ($preferred.ok -and @($preferred.accounts | Where-Object preferred)[0].id -eq 'beta') 'Native preference was not confirmed.'
+            $renamed = Invoke-AccountFacade $facade @('-Action','Rename','-AccountId','beta','-AccountScope','profile','-AccountLabel','Flow renamed') 0
+            Assert-AccountFlow ($renamed.ok -and @($renamed.accounts | Where-Object id -eq 'beta')[0].label -eq 'Flow renamed') 'Native rename did not return the updated account.'
             $restarted = Invoke-AccountFacade $facade @('-Action','List','-ProfileDirectory',$profile) 0
             Assert-AccountFlow (@($restarted.accounts | Where-Object preferred).Count -eq 1 -and
-                @($restarted.accounts | Where-Object preferred)[0].id -eq 'beta') 'Saved choice did not survive a fresh process.'
+                @($restarted.accounts | Where-Object preferred)[0].id -eq 'beta' -and
+                @($restarted.accounts | Where-Object id -eq 'beta')[0].label -eq 'Flow renamed') 'Saved preference or custom label did not survive a fresh process.'
             Write-Output 'Installed Hermes gateway and account facade passed against synthetic stores.'
         }
     } else {
