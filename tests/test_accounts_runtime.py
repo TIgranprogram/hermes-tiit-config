@@ -1,6 +1,7 @@
 """Metadata, ownership and preference tests with synthetic credentials only."""
 
 import importlib.util
+import base64
 import json
 import os
 import socket
@@ -61,12 +62,71 @@ class AccountsTest(unittest.TestCase):
                          [("alpha", "root", True, False), ("beta", "root", False, False)])
         self.assertTrue(data["canAdd"])
         self.assertFalse(data["canSelect"])
-        self.assertEqual(data["accounts"][1]["label"], "beta")
+        self.assertEqual(data["accounts"][1]["label"], "Аккаунт ChatGPT №2")
         for forbidden in ("synthetic-access", "synthetic-refresh", "private-debug", "private-error", "last_error"):
             self.assertNotIn(forbidden, json.dumps(data))
         self.assertEqual((self.root / "auth.json").read_bytes(), before)
         self.assertFalse((self.profile / "auth.json").exists())
         self.assertFalse((self.root / "auth.lock").exists())
+
+    def test_profile_names_fallback_duplicate_disambiguation_and_secrets(self):
+        rows = [grant("alpha", 0), grant("beta", 1), grant("gamma", 2)]
+        rows[0]["label"] = "Рабочий"
+        rows[1]["label"] = "Рабочий"
+        rows[2].pop("label")
+        rows[2]["display_name"] = "synthetic-access-gamma"
+        self.save(self.profile, rows)
+        listed = self.inspect()
+        self.assertEqual([row["label"] for row in listed["accounts"]],
+                         ["Рабочий (№1)", "Рабочий (№2)", "Аккаунт ChatGPT №3"])
+        rendered = json.dumps(listed, ensure_ascii=False)
+        for secret in ("synthetic-access-alpha", "synthetic-refresh-alpha",
+                       "synthetic-access-beta", "synthetic-refresh-beta",
+                       "synthetic-access-gamma", "synthetic-refresh-gamma"):
+            self.assertNotIn(secret, rendered)
+
+    def test_jwt_profile_display_name_is_used_without_returning_token(self):
+        profile = {"https://api.openai.com/profile": {"name": "Jordan's work"}, "email": "private@example.test"}
+        segment = base64.urlsafe_b64encode(json.dumps(profile).encode()).decode().rstrip("=")
+        token = "synthetic-header." + segment + ".synthetic-signature"
+        row = grant("opaque", 0)
+        row["label"] = ""
+        row["access_token"] = token
+        self.save(self.profile, [row])
+        listed = self.inspect()
+        self.assertEqual(listed["accounts"][0]["label"], "Jordan's work")
+        self.assertNotIn(token, json.dumps(listed))
+        self.assertNotIn("private@example.test", json.dumps(listed))
+
+    def test_singleton_saved_login_is_named_without_fabricated_selector(self):
+        profile = {"https://api.openai.com/profile": {"name": "Personal Codex"}}
+        segment = base64.urlsafe_b64encode(json.dumps(profile).encode()).decode().rstrip("=")
+        token = "synthetic-header." + segment + ".synthetic-signature"
+        self.save(self.profile, [], {PROVIDER: {"tokens": {
+            "access_token": token, "refresh_token": "synthetic-singleton-refresh"}}})
+        listed = self.inspect()
+        self.assertEqual(listed["state"], "saved")
+        self.assertEqual(len(listed["accounts"]), 1)
+        self.assertEqual(listed["accounts"][0]["label"], "Personal Codex")
+        self.assertEqual(listed["accounts"][0]["id"], "singleton")
+        self.assertFalse(listed["accounts"][0]["canPrefer"])
+        for secret in (token, "synthetic-singleton-refresh"):
+            self.assertNotIn(secret, json.dumps(listed))
+
+    def test_two_profiles_and_one_inherited_root_login_are_isolated(self):
+        second_profile = self.root / "profiles" / "other"
+        second_profile.mkdir(parents=True)
+        (second_profile / "config.yaml").write_text("{}", encoding="utf-8")
+        self.save(self.root, [grant("shared", 0)])
+        self.save(self.profile, [grant("local", 0)])
+        local = self.inspect()
+        inherited = accounts.inspect_accounts("List", second_profile, self.root, PROVIDER,
+                                               supports_add=True, env_value=lambda _: "",
+                                               guest_active=lambda _: False, strategy="fill_first")
+        self.assertEqual([(x["id"], x["scope"]) for x in local["accounts"]], [("local", "profile")])
+        self.assertEqual([(x["id"], x["scope"]) for x in inherited["accounts"]], [("shared", "root")])
+        self.assertFalse(inherited["accounts"][0]["canPrefer"])
+        self.assertFalse(inherited["canPrefer"])
 
     def test_local_pool_shadows_root_and_foreign_strategy_has_no_preference(self):
         self.save(self.root, [grant("alpha", 0)])
@@ -104,7 +164,7 @@ class AccountsTest(unittest.TestCase):
         self.save(self.root, [], {PROVIDER: {"tokens": {"access_token": "synthetic", "refresh_token": "other"}},
                                   "nous": {"auth_method": "anonymous"}})
         self.assertEqual(self.inspect("Status")["state"], "saved")
-        self.assertEqual(self.inspect()["accounts"], [])
+        self.assertEqual(self.inspect()["accounts"][0]["id"], "singleton")
         self.assertEqual(self.inspect("Status", "nous")["state"], "missing")
         guest = self.inspect("Status", "nous", guest_active=lambda _: True)
         self.assertTrue(guest["guest"])
@@ -118,12 +178,12 @@ class AccountsTest(unittest.TestCase):
         self.assertEqual(self.inspect("Status", "qwen-oauth")["state"], "unknown")
         self.assertFalse(self.inspect("List", "nous")["canAdd"])
 
-    @unittest.skipUnless(os.environ.get("TIIT_TEST_INSTALLED_ACCOUNTS") == "1", "requires installed Hermes 0.23.6")
+    @unittest.skipUnless(os.environ.get("TIIT_TEST_INSTALLED_ACCOUNTS") == "1", "requires installed Hermes 0.23.4 or 0.23.6")
     def test_native_preference_gateway_resolution_and_cooldown(self):
         from hermes_cli import __version__, auth
         from gateway.session_policy import CREATE_FIELDS
         from gateway.session_worker_construct import route_runtime
-        self.assertEqual(__version__, "0.23.6")
+        self.assertIn(__version__, ("0.23.4", "0.23.6"))
         self.assertEqual(auth._auth_file_path().resolve(), self.profile / "auth.json")
         self.assertEqual(auth._global_auth_file_path().resolve(), self.root / "auth.json")
         self.assertNotIn("account_id", CREATE_FIELDS)

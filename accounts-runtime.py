@@ -1,11 +1,13 @@
 """Read-only account metadata and a profile-owned Codex priority operation."""
 
 import argparse
+import base64
 import json
 import os
 import re
 import sys
 import time
+from collections import Counter
 from pathlib import Path
 
 
@@ -13,12 +15,14 @@ CODEX = "openai-codex"
 PREFERENCE = "Основной аккаунт используется первым. Если он недоступен, Hermes может использовать другой."
 ROOT_POOL = "Аккаунты унаследованы из общего пула. Первый вход в tiit создаст собственный пул профиля."
 STRATEGY = "Основной аккаунт можно задать при стратегии fill_first. Текущая стратегия Hermes сохранена."
+SUPPORTED_VERSIONS = {"0.23.4", "0.23.6"}
 API_VARS = {
     "anthropic": ("ANTHROPIC_API_KEY", "ANTHROPIC_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"),
     "openrouter": ("OPENROUTER_API_KEY",),
     "deepseek": ("DEEPSEEK_API_KEY",),
 }
 ACCOUNT_ID = re.compile(r"[A-Za-z0-9_-]{1,64}\Z")
+TECHNICAL_LABEL = re.compile(r"(?:openai-codex-oauth-\d+|device_code|(?:manual:)?[a-z_]*pkce)\Z", re.I)
 
 
 def value_present(value):
@@ -81,11 +85,63 @@ def inherited_copy_ids(rows, root_rows):
                     if value_present(row.get(key)))}
 
 
-def display_accounts(rows, provider, scope, strategy, writable, copied_ids=()):
+def credential_secrets(rows):
+    return {row[key] for row in rows for key in ("access_token", "refresh_token", "id_token", "agent_key")
+            if value_present(row.get(key))}
+
+
+def safe_display_name(value, secrets):
+    if not isinstance(value, str) or any(secret in value for secret in secrets):
+        return ""
+    name = " ".join("".join(c if c.isprintable() else " " for c in value).split())
+    return name[:80] if name and not any(secret in name for secret in secrets) else ""
+
+
+def account_name(row, secrets):
+    label = safe_display_name(row.get("label"), secrets)
+    if label and label not in (row.get("id"), row.get("source")) and not TECHNICAL_LABEL.fullmatch(label):
+        return label
+    # Display only native account-name claims from a locally saved grant. The
+    # decoded JWT is never treated as proof of identity or returned to the caller.
+    token = row.get("access_token")
+    if not isinstance(token, str) or len(token) > 65536 or token.count(".") != 2:
+        return ""
+    encoded = token.split(".")[1]
+    try:
+        claims = json.loads(base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)))
+    except (ValueError, RecursionError):
+        return ""
+    if not isinstance(claims, dict):
+        return ""
+    profile = claims.get("https://api.openai.com/profile")
+    if not isinstance(profile, dict):
+        profile = {}
+    candidates = (profile.get("name"), claims.get("name"), claims.get("preferred_username"),
+                  profile.get("email"), claims.get("email"), claims.get("upn"))
+    return next((name for value in candidates if (name := safe_display_name(value, secrets))), "")
+
+
+def name_accounts(accounts):
+    counts = Counter(account["label"].casefold() for account in accounts)
+    # A preference change reorders the rows. Number the names by stable ID so
+    # labels still refer to the same account after refreshing the list.
+    named = set()
+    for number, account in enumerate(sorted(accounts, key=lambda a: a["id"]), 1):
+        label = account["label"]
+        if not label:
+            label = "Аккаунт ChatGPT" if len(accounts) == 1 else f"Аккаунт ChatGPT №{number}"
+        elif counts[label.casefold()] > 1:
+            label = f"{label} (№{number})"
+        while label.casefold() in named:
+            label = f"{label} (№{number})"
+        named.add(label.casefold())
+        account["label"] = label
+
+
+def display_accounts(rows, provider, scope, strategy, writable, copied_ids=(), secrets=()):
     accounts = []
     seen = set()
-    secrets = {row[key] for row in rows for key in ("access_token", "refresh_token", "agent_key")
-               if value_present(row.get(key))}
+    secrets = credential_secrets(rows).union(secrets)
     ranks = [row.get("priority", 0) for row in rows]
     if not all(type(rank) is int and rank >= 0 for rank in ranks):
         raise ValueError("Invalid priorities")
@@ -95,22 +151,21 @@ def display_accounts(rows, provider, scope, strategy, writable, copied_ids=()):
         if row.get("auth_type") != "oauth":
             continue
         account_id = row.get("id")
-        if not isinstance(account_id, str) or not ACCOUNT_ID.fullmatch(account_id) or account_id in secrets:
+        if (not isinstance(account_id, str) or not ACCOUNT_ID.fullmatch(account_id)
+                or any(secret in account_id for secret in secrets)):
             raise ValueError("Invalid account ID")
         if account_id in seen:
             raise ValueError("Ambiguous account ID")
         seen.add(account_id)
-        label = row.get("label")
-        if not isinstance(label, str) or any(secret in label for secret in secrets):
-            label = ""
-        label = " ".join("".join(c if c.isprintable() else " " for c in label).split())[:80]
+        label = account_name(row, secrets)
         state = account_state(row, sole)
         preferred = (strategy == "fill_first" and row.get("priority", 0) == first and ranks.count(first) == 1
                      and account_id not in copied_ids)
-        accounts.append(dict(id=account_id, label=label or account_id, provider=provider, scope=scope,
+        accounts.append(dict(id=account_id, label=label, provider=provider, scope=scope,
                              state=state, preferred=preferred,
-                             canPrefer=writable and scope == "profile" and strategy == "fill_first"
+                             canPrefer=writable and len(rows) > 1 and scope == "profile" and strategy == "fill_first"
                              and state == "saved" and account_id not in copied_ids))
+    name_accounts(accounts)
     return accounts
 
 
@@ -120,7 +175,8 @@ def payload(provider, state, message, *, can_add=False, accounts=()):
                 selectionMode="preferred" if provider == CODEX else "none", accounts=list(accounts))
 
 
-def inspect_accounts(action, profile, root, provider, *, supports_add, env_value, guest_active, strategy="unknown"):
+def inspect_accounts(action, profile, root, provider, *, supports_add, env_value, guest_active,
+                     strategy="unknown"):
     if provider not in (CODEX, "nous", *API_VARS):
         return payload(provider, "unknown" if action == "Status" else "unsupported",
                        "Локальная проверка этого провайдера недоступна.")
@@ -128,24 +184,37 @@ def inspect_accounts(action, profile, root, provider, *, supports_add, env_value
         return payload(provider, "unsupported", "Список отдельных аккаунтов поддерживается для ChatGPT / Codex.")
     local = read_store(profile / "auth.json")
     local_rows = provider_rows(local, provider)
-    state = provider_state(local, provider)
+    local_state = provider_state(local, provider)
+    state = local_state
     scope = "profile" if local_rows else "root"
     root_store = read_store(root / "auth.json") if action == "List" or not local_rows or not state else {}
     rows = local_rows or provider_rows(root_store, provider)
     if not state:
         state = provider_state(root_store, provider)
     if action == "List":
-        copied_ids = inherited_copy_ids(local_rows, provider_rows(root_store, provider))
-        accounts = display_accounts(rows, provider, scope, strategy, supports_add, copied_ids)
+        root_rows = provider_rows(root_store, provider)
+        copied_ids = inherited_copy_ids(local_rows, root_rows)
+        root_state = provider_state(root_store, provider)
+        token_records = [candidate.get("tokens") for candidate in (local_state, root_state)]
+        secrets = credential_secrets([*local_rows, *root_rows])
+        secrets.update(credential_secrets(record for record in token_records if isinstance(record, dict)))
+        accounts = display_accounts(rows, provider, scope, strategy, supports_add, copied_ids, secrets)
         message = ROOT_POOL if accounts and scope == "root" else STRATEGY if strategy != "fill_first" else PREFERENCE
         if not accounts:
             tokens = state.get("tokens")
-            if isinstance(tokens, dict) and value_present(tokens.get("access_token")):
-                message = "Вход ChatGPT сохранён без отдельного ID в пуле. Новый вход может добавить отдельную запись."
+            if not rows and isinstance(tokens, dict) and value_present(tokens.get("access_token")):
+                scope = "profile" if local_state else "root"
+                label = account_name({**tokens, "label": state.get("label")}, secrets) or "Аккаунт ChatGPT"
+                accounts = [dict(id="singleton", label=label, provider=provider, scope=scope,
+                                 state="saved", preferred=True, canPrefer=False)]
+                message = (ROOT_POOL if scope == "root" else
+                           "Сохранённый вход ChatGPT используется для этого профиля.")
             else:
                 message = "В пуле нет отдельных аккаунтов ChatGPT."
         elif copied_ids:
             message = "В профиле есть копия общей авторизации. Для отдельного аккаунта выполните новый вход."
+        elif len(accounts) == 1 and accounts[0]["state"] == "saved" and scope == "profile":
+            message = "Этот вход ChatGPT используется для профиля tiit."
         return payload(provider, "saved" if accounts else "missing", message,
                        can_add=supports_add, accounts=accounts)
     guest = False
@@ -223,8 +292,10 @@ def prefer_account(profile, account_id, scope, writable):
             return False, "Эта запись дублирует общую авторизацию. Добавьте собственный аккаунт профиля."
         if strategy != "fill_first":
             return False, STRATEGY
+        if match["preferred"] and match["state"] == "saved":
+            return True, PREFERENCE
         if not match["canPrefer"]:
-            return False, "Этот аккаунт сейчас недоступен. Проверьте вход или дождитесь окончания ограничения."
+            return False, "Этот аккаунт сейчас недоступен для выбора. Обновите список и проверьте состояние входа."
         # Use the same native move_entry operation as auth priority; never run load_pool's
         # heal/seed across the shared root just to move an existing, exact local ID.
         entries = [PooledCredential.from_dict(CODEX, row) for row in rows]
@@ -242,14 +313,12 @@ def prefer_account(profile, account_id, scope, writable):
         native = CredentialPool(CODEX, entries)
         if native._strategy != "fill_first":
             return False, STRATEGY
-        if match["preferred"]:
-            return True, PREFERENCE
         native._persisted_token_pairs = auth._token_pairs_by_id(rows)
         moved = native.move_entry(account_id, 0)
         after = provider_rows(read_store(profile / "auth.json"), CODEX)
         if (moved is None or moved.id != account_id or moved.priority != 0
-                or set(ids) != {row.get("id") for row in after}
-                or not any(row.get("id") == account_id and row.get("priority") == 0 for row in after)):
+                or len(after) != len(ids) or set(ids) != {row.get("id") for row in after}
+                or [row["id"] for row in after if row.get("priority") == 0] != [account_id]):
             return False, "Hermes не подтвердил порядок аккаунтов. Обновите список."
         return True, PREFERENCE
 
@@ -282,7 +351,7 @@ def main():
             manifest = read_manifest(profile)
             owned = bool(manifest and manifest.source and Path(manifest.source).is_absolute()
                          and Path(manifest.source).resolve() == Path(__file__).resolve().parent)
-            writable = __version__ == "0.23.6" and owned
+            writable = __version__ in SUPPORTED_VERSIONS and owned
             if args.action == "Prefer":
                 if provider == CODEX:
                     ok, message = prefer_account(profile, args.account_id, args.scope, writable)
@@ -294,7 +363,7 @@ def main():
                                       env_value=get_env_value_prefer_dotenv, guest_active=free_inference_active)
             if action == "List" and provider == CODEX and not writable:
                 result["message"] = ("Изменения доступны из пульта, которому принадлежит профиль tiit." if not owned
-                                     else "Изменение приоритета проверено в Hermes 0.23.6. Сейчас доступен просмотр.")
+                                     else "Изменение приоритета доступно в Hermes 0.23.4 и 0.23.6. Сейчас доступен просмотр.")
             if args.action == "Prefer":
                 result.update(ok=ok, message=message)
     except Exception:

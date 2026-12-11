@@ -65,7 +65,7 @@ function Invoke-TiitRuntimeProcess($FileName, $Arguments, $TimeoutSeconds) {
     $python = Get-TiitHermesPython $installed
     if ($python -and (Test-Path -LiteralPath (Join-Path $installed 'install-stamp.json'))) {
         $stamp = [IO.File]::ReadAllText((Join-Path $installed 'install-stamp.json')) | ConvertFrom-Json
-        if ($stamp.baseVersion -eq '0.23.6') {
+        if ($stamp.baseVersion -in '0.23.4','0.23.6') {
             $env:TIIT_ACCOUNTS_TEST_ROOT = Join-Path $fixture '.hermes'
             $env:TIIT_ACCOUNTS_TEST_REPO = $repo
             [void][IO.Directory]::CreateDirectory($env:TIIT_ACCOUNTS_TEST_ROOT)
@@ -89,7 +89,7 @@ function Get-TiitHermesBootstrapCode {
             $profile = Join-Path $env:TIIT_ACCOUNTS_TEST_ROOT 'profiles\tiit'
             [void][IO.Directory]::CreateDirectory($profile)
             [IO.File]::WriteAllText((Join-Path $profile 'config.yaml'), '{}', $utf8)
-            $manifest = @{name='tiit';source=$app;version='0.6.0'} | ConvertTo-Json -Compress
+            $manifest = @{name='tiit';source=$app;version='0.6.1'} | ConvertTo-Json -Compress
             [IO.File]::WriteAllText((Join-Path $profile 'distribution.yaml'), $manifest, $utf8)
             $store = @{version=1; providers=@{};credential_pool=@{'openai-codex'=@(
                 @{id='alpha';label='Alpha';source='manual:loopback_pkce';priority=0;auth_type='oauth';access_token='synthetic-secret-A';refresh_token='grant-alpha'},
@@ -103,6 +103,9 @@ function Get-TiitHermesBootstrapCode {
                 (Get-FileHash -LiteralPath $storePath).Hash -eq $fingerprint) 'Native listing changed the store or lost accounts.'
             $preferred = Invoke-AccountFacade $facade @('-Action','Prefer','-AccountId','beta','-AccountScope','profile') 0
             Assert-AccountFlow ($preferred.ok -and @($preferred.accounts | Where-Object preferred)[0].id -eq 'beta') 'Native preference was not confirmed.'
+            $restarted = Invoke-AccountFacade $facade @('-Action','List','-ProfileDirectory',$profile) 0
+            Assert-AccountFlow (@($restarted.accounts | Where-Object preferred).Count -eq 1 -and
+                @($restarted.accounts | Where-Object preferred)[0].id -eq 'beta') 'Saved choice did not survive a fresh process.'
             Write-Output 'Installed Hermes gateway and account facade passed against synthetic stores.'
         }
     } else {

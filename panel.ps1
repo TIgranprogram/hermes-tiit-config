@@ -323,7 +323,7 @@ $accountState = @{
     Refresh = $null
     Reading = $false
 }
-$accountList = @{ Process = $null; Stdout = $null; Stderr = $null; Request = ''; Action = ''; Retry = $false; Result = $null }
+$accountList = @{ Process = $null; Stdout = $null; Stderr = $null; Request = ''; Action = ''; Retry = $false; Result = $null; Target = $null; Feedback = '' }
 
 function ConvertTo-PanelCommandLine([string[]]$Arguments) {
     return ($Arguments | ForEach-Object { Quote-TiitRuntimeArgument $_ }) -join ' '
@@ -610,56 +610,135 @@ function Open-ExperienceArchive {
     }
 }
 
-function Show-PanelAccountChoices {
-    $provider = [string]$providerPicker.SelectedItem.Value
-    $snapshot = $accountList.Result
-    $selected = 0
-    $accountPicker.BeginUpdate()
-    try {
-        $accountPicker.Items.Clear()
-        [void]$accountPicker.Items.Add([pscustomobject]@{ Label = 'Автоматически (пул Hermes)'; Id = ''; Scope = ''; CanPrefer = $false; Preferred = $false })
-        if ($snapshot.provider -ceq $provider) {
-            foreach ($row in @($snapshot.accounts | Where-Object { $_ })) {
-                $label = switch ($row.state) {
-                    'saved' { $row.label }
-                    'cooling' { "$($row.label) — временно недоступен" }
-                    'needs_login' { "$($row.label) — нужен вход" }
-                    default { "$($row.label) — недоступен" }
-                }
-                if ($row.scope -ceq 'root') { $label += ' · основной профиль' }
-                if ($row.preferred) { $label = "Основной · $label" }
-                $index = $accountPicker.Items.Add([pscustomobject]@{
-                    Label = $label; Id = $row.id; Scope = $row.scope
-                    CanPrefer = $snapshot.canPrefer -and $row.canPrefer -and $row.state -ceq 'saved' -and $row.scope -ceq 'profile'
-                    Preferred = [bool]$row.preferred
-                })
-                if ($row.preferred) { $selected = $index }
-            }
-        }
-        $accountPicker.SelectedIndex = $selected
-    } finally { $accountPicker.EndUpdate() }
-    Update-AccountControls
+function Get-PanelAccountStatus($Row, [switch]$OmitPrimary) {
+    $status = switch ($Row.state) {
+        'saved' { 'Готов' }
+        'cooling' { 'Временно недоступен' }
+        'needs_login' { 'Нужен вход' }
+        default { 'Недоступен' }
+    }
+    if ($Row.scope -ceq 'root') { $status += ' · общий профиль' }
+    if ($Row.preferred -and !$OmitPrimary) { $status += ' · основной' }
+    return $status
 }
 
-function Request-PanelAccounts([ValidateSet('List', 'Prefer')][string]$Action = 'List', [string[]]$AccountOptions = @()) {
+function Show-PanelAccountList {
+    $snapshot = $accountList.Result
+    if (!$showAccounts.Enabled -or $snapshot.provider -cne $providerPicker.SelectedItem.Value) { return }
+    $dialog = New-Object Windows.Forms.Form
+    $dialog.Name = 'accountListDialog'
+    $dialog.Text = 'Подключения · ' + ($providerPicker.SelectedItem.Label -split ' — ', 2)[0]
+    $dialog.StartPosition = 'CenterParent'
+    $dialog.FormBorderStyle = 'FixedDialog'
+    $dialog.Font = $form.Font
+    $dialog.AutoScaleMode = 'Font'
+    $dialog.AutoScaleDimensions = $dialog.CurrentAutoScaleDimensions
+    $area = [Windows.Forms.Screen]::FromControl($form).WorkingArea
+    $dialog.ClientSize = [Drawing.Size]::new([Math]::Min(660, $area.Width - 24), [Math]::Min(306, $area.Height - 64))
+    $dialog.MinimizeBox = $false
+    $dialog.MaximizeBox = $false
+    $dialog.ShowInTaskbar = $false
+    $layout = New-PanelGrid @(-100) @(-100, 74, 36)
+    $layout.Padding = [Windows.Forms.Padding]::new(12)
+    $list = New-Object Windows.Forms.ListView
+    $list.Name = 'accountListView'
+    $list.AccessibleName = 'Подключения провайдера'
+    $list.Dock = 'Fill'
+    $list.Margin = [Windows.Forms.Padding]::Empty
+    $list.View = 'Details'
+    $list.HeaderStyle = 'Nonclickable'
+    $list.MultiSelect = $false
+    $list.FullRowSelect = $true
+    $list.HideSelection = $false
+    $list.ShowItemToolTips = $true
+    $statusWidth = [Math]::Min(305, [int]($dialog.ClientSize.Width * 0.48))
+    [void]$list.Columns.Add('Аккаунт', $dialog.ClientSize.Width - $statusWidth - 48)
+    [void]$list.Columns.Add('Состояние', $statusWidth)
+    $preferred = $null
+    foreach ($row in $snapshot.accounts) {
+        $item = [Windows.Forms.ListViewItem]::new($row.label)
+        $status = Get-PanelAccountStatus $row
+        [void]$item.SubItems.Add($status)
+        $item.ToolTipText = "$($row.label) · $status"
+        $item.Tag = $row
+        [void]$list.Items.Add($item)
+        if ($row.preferred) { $preferred = $item }
+    }
+    if ($preferred) {
+        $preferred.Selected = $true
+        $preferred.Focused = $true
+    }
+    $layout.Controls.Add($list, 0, 0)
+    $note = New-PanelLabel $snapshot.notice
+    $note.Name = 'accountListNote'
+    $note.AutoEllipsis = $true
+    $layout.Controls.Add($note, 0, 1)
+    $actions = New-PanelGrid @(-100, 174, 10, 100) @(-100)
+    $apply = New-PanelButton 'Сделать основным' {} -Primary
+    $apply.Name = 'preferAccountButton'
+    $apply.Enabled = $false
+    $apply.Visible = $snapshot.canPrefer -and $snapshot.accounts.Count -gt 1
+    $close = New-PanelButton 'Закрыть' {}
+    $close.DialogResult = 'Cancel'
+    $list.Add_SelectedIndexChanged({
+        $row = if ($list.SelectedItems.Count) { $list.SelectedItems[0].Tag }
+        $apply.Enabled = $row -and $row.canPrefer -and !$row.preferred
+    }.GetNewClosure())
+    $apply.Add_Click({
+        if ($apply.Enabled) {
+            $dialog.Tag = $list.SelectedItems[0].Tag
+            $dialog.DialogResult = 'OK'
+        }
+    }.GetNewClosure())
+    $actions.Controls.Add($apply, 1, 0)
+    $actions.Controls.Add($close, 3, 0)
+    $layout.Controls.Add($actions, 0, 2)
+    $dialog.Controls.Add($layout)
+    $dialog.CancelButton = $close
+    $dialog.ActiveControl = $list
+    $target = $null
+    try {
+        if ($dialog.ShowDialog($form) -eq [Windows.Forms.DialogResult]::OK) { $target = $dialog.Tag }
+    } finally { $dialog.Dispose() }
+    if (!$target) { return }
+    $latest = $accountList.Result
+    if ($showAccounts.Enabled -and $latest.provider -ceq $snapshot.provider -and $latest.canPrefer) {
+        $fresh = $latest.accounts | Where-Object {
+            $_.id -ceq $target.id -and $_.scope -ceq $target.scope -and $_.state -ceq 'saved' -and $_.canPrefer
+        } | Select-Object -First 1
+        if ($fresh) {
+            if (!$fresh.preferred) { Request-PanelAccounts -Action Prefer -Target $fresh }
+            return
+        }
+    }
+    $panelMessage.Text = 'Список изменился. Откройте подключённые аккаунты и выберите снова.'
+}
+
+function Request-PanelAccounts([ValidateSet('List', 'Prefer')][string]$Action = 'List', $Target) {
     $provider = [string]$providerPicker.SelectedItem.Value
-    if ($provider -cnotin 'nous', 'openai-codex' -or !$panelEnvironment.HermesAvailable -or
+    if ($provider -cnotin 'nous', 'openai-codex', 'openrouter', 'deepseek', 'anthropic' -or !$panelEnvironment.HermesAvailable -or
         !(Test-Path -LiteralPath $accountsScriptPath -PathType Leaf)) {
         $accountList.Result = $null
-        Show-PanelAccountChoices
+        Update-AccountControls
         return
     }
     if ($accountList.Process) {
         if ($Action -eq 'List') { $accountList.Retry = $true }
-        if ($accountList.Request -cne $provider) { Show-PanelAccountChoices }
+        if ($accountList.Request -cne $provider) { Update-AccountControls }
         return
     }
     if ($accountState.Flow -or $pendingChange.Running -or $prepareState.Process -or $updateState.Running) {
-        Show-PanelAccountChoices
+        Update-AccountControls
         return
     }
     $accountList.Request = $provider
     $accountList.Action = $Action
+    $accountList.Target = $Target
+    $accountOptions = @()
+    if ($Action -eq 'Prefer') {
+        $accountList.Feedback = ''
+        $accountOptions = @('-AccountId', $Target.id, '-AccountScope', $Target.scope)
+    }
     $accountList.Retry = $false
     try {
         $startInfo = New-Object Diagnostics.ProcessStartInfo
@@ -685,8 +764,9 @@ function Request-PanelAccounts([ValidateSet('List', 'Prefer')][string]$Action = 
         if ($accountList.Process) { $accountList.Process.Dispose() }
         $accountList.Process = $null
         $accountList.Result = $null
+        if ($Action -eq 'Prefer') { $accountList.Feedback = 'Не удалось сохранить выбор.' }
     }
-    Show-PanelAccountChoices
+    Update-AccountControls
 }
 
 function Get-PanelAccountLabel {
@@ -739,15 +819,19 @@ function Update-AccountControls {
     $canChange = $panelEnvironment.HermesAvailable -and !$accountState.Flow -and !$prepareState.Process -and
         !$pendingChange.Running -and !$updateState.Running -and !$changingAccount
     $snapshot = $accountList.Result
-    $matchingList = $snapshot.provider -ceq $providerId -and !$accountList.Process
+    $matchingList = $snapshot.provider -ceq $providerId -and
+        (!$accountList.Process -or $accountList.Request -ceq $providerId)
+    $rows = @(if ($matchingList) { $snapshot.accounts | Where-Object { $_ } })
+    $primary = if ($rows) { $rows | Where-Object preferred | Select-Object -First 1 }
+
     $connect.Text = if ($providerId -ceq 'openai-codex' -and $auth -ne 'SignedOut' -and
         ($saved -or ($matchingList -and @($snapshot.accounts | Where-Object { $_ }).Count))) {
         'Добавить аккаунт…'
     } else { 'Войти в браузере' }
     $connect.Enabled = $canChange -and ($providerId -ceq 'nous' -and $auth -in 'Saved', 'SignedOut', 'Guest' -or
-        $providerId -ceq 'openai-codex' -and $matchingList -and $snapshot.canAdd)
+        $providerId -ceq 'openai-codex' -and !$accountList.Process -and $matchingList -and $snapshot.canAdd)
     $providerPicker.Enabled = $canChange
-    $accountPicker.Enabled = $canChange -and !$accountList.Process -and $accountPicker.Items.Count -gt 1
+    $showAccounts.Enabled = $canChange -and !$accountList.Process -and $rows.Count -gt 0
     $chatButton.Enabled = $canChange
     $modelWizard.Enabled = $canChange
     $canInitialize = $saved -and $activeModel.CanInitialize
@@ -775,21 +859,39 @@ function Update-AccountControls {
     } else {
         "Активная модель: $($activeModel.Model). Чтобы сменить провайдера, нажмите «Настроить модель…»."
     }
-    $selectionStatus = if ($changingAccount) {
-        'Сохраняю основной аккаунт…'
+    $accountSummary.Text = if ($changingAccount) {
+        "Сохраняю выбор: $($accountList.Target.label)…"
+    } elseif ($primary) {
+        "Основной: $($primary.label) · $(Get-PanelAccountStatus $primary -OmitPrimary)"
+    } elseif ($rows.Count -eq 1) {
+        "$($rows[0].label) · $(Get-PanelAccountStatus $rows[0])"
+    } elseif ($rows) {
+        'Аккаунт выбирает Hermes'
     } elseif ($accountList.Process) {
-        'Проверяю список аккаунтов…'
+        'Проверяю подключения…'
     } elseif ($matchingList -and $snapshot.state -eq 'missing_profile') {
-        'Подготовьте Hermes TIIT, чтобы подключить аккаунт.'
+        'Сначала подготовьте Hermes TIIT.'
     } elseif ($matchingList -and $snapshot.state -eq 'unknown') {
-        'Не удалось прочитать список аккаунтов.'
-    } elseif ($matchingList -and $providerId -ceq 'openai-codex' -and !$snapshot.canPrefer -and $saved) {
-        'Hermes автоматически выбирает доступный аккаунт из пула.'
-    } else { '' }
-    $accountMessage.Text = (@($selectionStatus, $loginStatus, $modelStatus) | Where-Object { $_ }) -join '  '
-    $accountHint = 'Hermes сначала пробует основной аккаунт и при ошибке или лимите может переключиться на другой. После смены основного аккаунта откройте новый чат.'
+        'Не удалось прочитать подключения.'
+    } elseif ($saved) {
+        'Одно сохранённое подключение'
+    } elseif ($auth -eq 'Guest') {
+        'Гостевой доступ Nous Portal'
+    } elseif ($auth -eq 'SignedOut' -or ($matchingList -and $snapshot.state -eq 'missing')) {
+        'Подключений нет'
+    } else {
+        'Проверка подключения недоступна'
+    }
+    $accountStatus = if ($matchingList -and $accountList.Feedback) {
+        $accountList.Feedback
+    } elseif ($matchingList -and $providerId -ceq 'openai-codex' -and (!$snapshot.canAdd -or !$snapshot.canPrefer) -and $snapshot.notice) {
+        $snapshot.notice
+    } else { $loginStatus }
+    $accountMessage.Text = (@($accountStatus, $modelStatus) | Where-Object { $_ }) -join '  '
+    $accountHint = $accountSummary.Text
     if ($matchingList -and $snapshot.notice) { $accountHint += [Environment]::NewLine + $snapshot.notice }
-    $panelHints.SetToolTip($accountPicker, $accountHint)
+    $panelHints.SetToolTip($showAccounts, $accountHint)
+    $panelHints.SetToolTip($accountSummary, $accountHint)
     $panelHints.SetToolTip($accountMessage, $accountMessage.Text)
 }
 
@@ -1339,7 +1441,7 @@ $prepareMessage.Name = 'prepareMessage'
 $prepareMessage.AutoEllipsis = $true
 $prepareCard.Controls.Add($prepareMessage, 2, 0)
 $projectFolderCard = New-PanelCard 'projectFolderCard' @(-100, 12, 132) @(30, 38, 42, 34)
-$modelConnectCard = New-PanelCard 'modelConnectCard' @(-100, 10, 156, 10, 168) @(30, 22, 38, 22, 38, 22, 38, 52)
+$modelConnectCard = New-PanelCard 'modelConnectCard' @(-100, 10, 156, 10, 192) @(30, 22, 38, 22, 38, 22, 38, 52)
 $projectHeading = New-PanelLabel 'Папка проекта' -Heading
 $projectFolderCard.Controls.Add($projectHeading, 0, 0)
 $projectFolderCard.SetColumnSpan($projectHeading, 3)
@@ -1453,25 +1555,15 @@ $connect = New-PanelButton 'Войти в браузере' {
 $modelConnectCard.Controls.Add($connect, 2, 2)
 $modelWizard = New-PanelButton 'Настроить модель…' { Start-PanelAction 'Model' }
 $modelConnectCard.Controls.Add($modelWizard, 4, 2)
-$modelConnectCard.Controls.Add((New-PanelLabel 'Основной аккаунт'), 0, 3)
-$accountPicker = New-Object Windows.Forms.ComboBox
-$accountPicker.Name = 'accountPicker'
-$accountPicker.AccessibleName = 'Основной аккаунт'
-$accountPicker.DropDownStyle = 'DropDownList'
-$accountPicker.DisplayMember = 'Label'
-$accountPicker.Dock = 'Fill'
-$modelConnectCard.Controls.Add($accountPicker, 0, 4)
-$modelConnectCard.SetColumnSpan($accountPicker, 5)
-$accountPicker.Add_SelectionChangeCommitted({
-    $selection = $accountPicker.SelectedItem
-    if ($selection.CanPrefer -and !$selection.Preferred) {
-        $panelInteraction.UserInteracted = $true
-        Request-PanelAccounts -Action Prefer -AccountOptions @('-AccountId', $selection.Id, '-AccountScope', $selection.Scope)
-    } else {
-        Show-PanelAccountChoices
-    }
-    Show-PanelAccountChoices
-})
+$modelConnectCard.Controls.Add((New-PanelLabel 'Аккаунт'), 0, 3)
+$accountSummary = New-PanelLabel ''
+$accountSummary.Name = 'accountSummary'
+$accountSummary.AutoEllipsis = $true
+$modelConnectCard.Controls.Add($accountSummary, 0, 4)
+$modelConnectCard.SetColumnSpan($accountSummary, 3)
+$showAccounts = New-PanelButton 'Подключённые аккаунты' { Show-PanelAccountList }
+$showAccounts.Name = 'showAccounts'
+$modelConnectCard.Controls.Add($showAccounts, 4, 4)
 $modelConnectCard.Controls.Add((New-PanelLabel 'Модель'), 0, 5)
 $modelId = New-PanelChoice
 $modelId.Name = 'modelId'
@@ -1492,6 +1584,7 @@ $providerPicker.Add_SelectionChangeCommitted({ $providerPicker.Tag = $true; $pan
 $modelId.Add_SelectionChangeCommitted({ $providerPicker.Tag = $true; $panelInteraction.UserInteracted = $true })
 $modelId.Add_TextUpdate({ $providerPicker.Tag = $true; $panelInteraction.UserInteracted = $true })
 $providerPicker.Add_SelectedIndexChanged({
+    $accountList.Feedback = ''
     $modelId.Items.Clear()
     $modelId.Text = ''
     $providerId = $providerPicker.SelectedItem.Value
@@ -1535,6 +1628,7 @@ $accountListWatch.Add_Tick({
     $accountListWatch.Stop()
     $provider = [string]$providerPicker.SelectedItem.Value
     $isPreference = $accountList.Action -eq 'Prefer'
+    $confirmed = $null
     try {
         if ($provider -ceq $accountList.Request) {
             $result = ConvertFrom-Json -InputObject $accountList.Stdout.Result -ErrorAction Stop
@@ -1557,25 +1651,35 @@ $accountListWatch.Add_Tick({
                     }
                 }
             }
+            $confirmed = if ($isPreference) {
+                $entries | Where-Object { $_.preferred -and $_.id -ceq $accountList.Target.id -and $_.scope -ceq $accountList.Target.scope }
+            }
+            if ($isPreference -and !$confirmed) { throw 'Hermes did not confirm the requested account.' }
             $accountList.Result = @{
-                provider = $provider; state = [string]$result.state; accounts = @($entries)
+                provider = $provider; state = [string]$result.state; accounts = @($entries | Where-Object { $_ })
                 notice = ([string]$result.message -replace '[\p{Cc}\p{Cf}]', ' ').Trim()
                 canAdd = $process.ExitCode -eq 0 -and $result.canAdd
                 canPrefer = $process.ExitCode -eq 0 -and $result.canPrefer -and $result.selectionMode -ceq 'preferred'
             }
-            if ($isPreference) { $panelMessage.Text = 'Приоритет аккаунта сохранён.' }
+            if ($isPreference) {
+                $accountList.Feedback = "Новый чат начнёт с аккаунта «$($confirmed.label)», если он доступен."
+                $panelMessage.Text = 'Основной аккаунт для нового чата сохранён.'
+            }
         }
     } catch {
-        if ($isPreference) { $panelMessage.Text = 'Не удалось подтвердить выбор основного аккаунта.' }
-        else { $accountList.Result = @{ provider = $provider; state = 'unknown'; accounts = @(); canAdd = $false; canPrefer = $false } }
+        if ($isPreference) {
+            $accountList.Feedback = 'Hermes не подтвердил выбор аккаунта.'
+            $panelMessage.Text = $accountList.Feedback
+        }
+        $accountList.Result = @{ provider = $provider; state = 'unknown'; accounts = @(); canAdd = $false; canPrefer = $false }
     } finally {
         $accountList.Process = $null
         $accountList.Stdout = $null
         $accountList.Stderr = $null
         $process.Dispose()
-        Show-PanelAccountChoices
+        Update-AccountControls
     }
-    if ($isPreference -or $accountList.Retry -or $provider -cne $accountList.Request) { Request-PanelAccounts }
+    if (($isPreference -and !$confirmed) -or $accountList.Retry -or $provider -cne $accountList.Request) { Request-PanelAccounts }
 })
 $projectPicker.Add_KeyDown({ if ($_.KeyCode -eq 'Enter') { $_.Handled = $true; $_.SuppressKeyPress = $true } })
 $modelId.Add_KeyDown({ if ($_.KeyCode -eq 'Enter') { $_.Handled = $true; $_.SuppressKeyPress = $true } })
@@ -1863,7 +1967,6 @@ if ($lastChoice) {
 }
 $modelId.Add_TextChanged({ Update-AccountControls })
 Update-AccountControls
-Show-PanelAccountChoices
 Add-PanelStatus
 Set-PanelPage 'Project'
 $form.ActiveControl = $projectPicker

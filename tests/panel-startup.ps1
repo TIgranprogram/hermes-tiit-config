@@ -31,6 +31,38 @@ try {
     $source = $source.Replace(
         'if ($dialog.ShowDialog($form) -eq [Windows.Forms.DialogResult]::OK) { return $label.Text.Trim() }',
         "return 'Команда QA'")
+    $dialogSmoke = @'
+if ($dialog.Name -eq 'accountListDialog') {
+    $dialog.Opacity = 0.0
+    $dialog.Add_Shown({
+        try {
+            $bounds = $list.ClientRectangle
+            if ($bounds.Height -lt 100 -or $list.Columns[0].Width + $list.Columns[1].Width -gt $bounds.Width -or
+                $apply.Right -gt $actions.ClientSize.Width -or $close.Right -gt $actions.ClientSize.Width) {
+                throw 'The account list or its buttons are clipped.'
+            }
+            if ($list.Items.Count -ne 3 -or $list.SelectedItems.Count -ne 1 -or
+                $list.SelectedItems[0].Text -ne 'Вымышленный личный' -or
+                $list.Items[2].SubItems[1].Text -notmatch 'общий профиль' -or
+                $note.Text -notmatch 'может выбрать другой') {
+                throw 'The account list is missing its names, confirmed default, inherited scope or fallback guidance.'
+            }
+            $list.Items[0].Selected = $false
+            $list.Items[2].Selected = $true
+            if ($apply.Enabled) { throw 'An inherited account was made selectable as primary.' }
+            $list.Items[2].Selected = $false
+            $list.Items[1].Selected = $true
+            if (!$apply.Enabled) { throw 'A local named account was not selectable.' }
+            $apply.PerformClick()
+        } catch {
+            [IO.File]::AppendAllText($env:HERMES_TIIT_PANEL_TEST_EXCEPTION_LOG, ($_ | Out-String))
+            $dialog.Close()
+        }
+    })
+}
+'@
+    $source = $source.Replace('if ($dialog.ShowDialog($form) -eq [Windows.Forms.DialogResult]::OK) { $target = $dialog.Tag }',
+        ($dialogSmoke + "`r`n" + 'if ($dialog.ShowDialog($form) -eq [Windows.Forms.DialogResult]::OK) { $target = $dialog.Tag }'))
     $source = $source.Replace('Start-Process -FilePath $executable -ArgumentList $commandLine',
         'Start-Process -WindowStyle Hidden -FilePath $executable -ArgumentList $commandLine')
     $threadHandler = @'
@@ -284,26 +316,31 @@ function Test-PanelAccountsSmoke {
             $smokeState.Accounts = 1
         }
         1 {
-            if ($accountPicker.SelectedItem.Id -ne 'codex-a' -or !$accountPicker.SelectedItem.Preferred -or
-                $panelHints.GetToolTip($accountPicker) -notmatch 'может переключиться на другой') {
-                throw 'The native default account or fallback guidance is missing.'
+            $form.Size = $form.MinimumSize
+            $pageProject.ScrollControlIntoView($showAccounts)
+            if ($accountSummary.Text -notmatch '^Основной: Вымышленный личный' -or !$showAccounts.Enabled -or
+                $showAccounts.GetPreferredSize([Drawing.Size]::Empty).Width -gt $showAccounts.Width -or
+                !($pageProject.RectangleToScreen($pageProject.ClientRectangle).Contains($showAccounts.RectangleToScreen($showAccounts.ClientRectangle)))) {
+                throw "Account summary/button is missing or clipped at minimum size. Summary: $($accountSummary.Text). Enabled: $($showAccounts.Enabled). Button: $($showAccounts.Width) of $($showAccounts.GetPreferredSize([Drawing.Size]::Empty).Width). Bounds: $($showAccounts.RectangleToScreen($showAccounts.ClientRectangle)) in $($pageProject.RectangleToScreen($pageProject.ClientRectangle))."
             }
-            $rootAccount = $accountPicker.Items | Where-Object Id -eq 'codex-root'
-            if (!$rootAccount -or $rootAccount.CanPrefer) { throw 'An inherited account was made selectable as primary.' }
-            $accountPicker.SelectedItem = $accountPicker.Items | Where-Object Id -eq 'codex-b'
-            $commit = $accountPicker.GetType().GetMethod('OnSelectionChangeCommitted', [Reflection.BindingFlags]'Instance,NonPublic')
-            [void]$commit.Invoke($accountPicker, @([EventArgs]::Empty))
-            if (!$accountList.Process -or $accountList.Action -ne 'Prefer' -or $accountPicker.Enabled) {
+            $smokeWatch.Stop()
+            try { $showAccounts.PerformClick() } finally { $smokeWatch.Start() }
+            if (!$accountList.Process -or $accountList.Action -ne 'Prefer' -or $showAccounts.Enabled -or $providerPicker.Enabled) {
                 throw 'Changing the primary account did not start a protected background operation.'
             }
-            if ($accountPicker.SelectedItem.Id -ne 'codex-a') { throw 'A preference was displayed before native confirmation.' }
+            if ($accountList.Result.accounts[0].preferred -ne $true -or $accountSummary.Text -notmatch '^Сохраняю выбор') {
+                throw 'A preference was displayed before native confirmation.'
+            }
             $smokeState.Accounts = 2
         }
         2 {
-            if ($accountPicker.SelectedItem.Id -ne 'codex-b' -or
+            if ($accountSummary.Text -notmatch '^Основной: Вымышленный рабочий' -or
                 (Get-Content -LiteralPath $preferRequest -Raw).Trim() -ne 'openai-codex|codex-b|profile' -or
                 $connect.Text -ne 'Добавить аккаунт…') {
                 throw 'Confirmed priority or browser-add action did not match the native fixture.'
+            }
+            if ($accountMessage.Text -notmatch 'Новый чат начнёт с аккаунта «Вымышленный рабочий»') {
+                throw 'The successful prompt did not identify the account used for the next chat.'
             }
             $connect.PerformClick()
             $smokeState.Accounts = 3
@@ -318,7 +355,7 @@ function Test-PanelAccountsSmoke {
             $smokeState.Accounts = 4
         }
         4 {
-            if ($accountList.Result.state -ne 'unknown' -or $connect.Enabled -or $accountPicker.Items.Count -ne 1) {
+            if ($accountList.Result.state -ne 'unknown' -or $connect.Enabled -or $showAccounts.Enabled) {
                 throw 'Invalid metadata did not remove stale account controls.'
             }
             Remove-Item -LiteralPath $badMetadata
@@ -326,16 +363,16 @@ function Test-PanelAccountsSmoke {
             $smokeState.Accounts = 5
         }
         5 {
-            if ($accountPicker.SelectedItem.Id -ne 'codex-b') { throw 'Account metadata did not recover.' }
+            if ($accountSummary.Text -notmatch '^Основной: Вымышленный рабочий') { throw 'Account metadata did not recover.' }
             Request-PanelAccounts
             if (!$accountList.Process -or $accountList.Request -ne 'openai-codex') { throw 'No Codex request available to test a stale response.' }
             $providerPicker.SelectedIndex = 0
-            if (@($accountPicker.Items | Where-Object Id -like 'codex-*').Count) { throw 'Codex accounts were shown under Nous.' }
+            if ($accountSummary.Text -match 'Вымышленный') { throw 'Codex accounts were shown under Nous.' }
             $smokeState.Accounts = 6
         }
         6 {
             if ($accountList.Result.provider -ne 'nous' -or $connect.Text -ne 'Войти в браузере' -or
-                @($accountPicker.Items | Where-Object CanPrefer).Count) {
+                $accountSummary.Text -notmatch 'Вход Nous Portal' -or $accountList.Result.canPrefer) {
                 throw 'Nous was exposed as a multi-account provider.'
             }
             [IO.File]::WriteAllText((Join-Path $fixture 'custom-provider'), '1')
@@ -426,16 +463,24 @@ if ($Action -eq 'Prefer') {
     [IO.File]::WriteAllText($preferredPath, "$Provider|$AccountId|$AccountScope")
     $preferred = $AccountId
 }
-$result = @{ provider=$Provider; state='saved'; ok=$true; canAdd=$false; canPrefer=$false; selectionMode='preferred'; accounts=@() }
+$result = @{ provider=$Provider; state='saved'; ok=$true; canAdd=$false; canPrefer=$false; selectionMode='none'; accounts=@() }
 if ($Provider -eq 'openai-codex') {
     $result.canAdd=$true
     $result.canPrefer=$true
+    $result.selectionMode='preferred'
+    $result.message='При ошибке или лимите Hermes может выбрать другой аккаунт.'
+    $labels = @{ 'codex-a'='Вымышленный личный'; 'codex-b'='Вымышленный рабочий'; 'codex-root'='Вымышленный общий' }
     foreach ($id in 'codex-a', 'codex-b', 'codex-root') {
         $scope = if ($id -eq 'codex-root') { 'root' } else { 'profile' }
         $result.accounts += @{
-            provider=$Provider; id=$id; label=$id; scope=$scope; state='saved'
+            provider=$Provider; id=$id; label=$labels[$id]; scope=$scope; state='saved'
             canPrefer=$scope -eq 'profile'; preferred=$id -eq $preferred
         }
+    }
+} elseif ($Provider -eq 'nous') {
+    $result.accounts += @{
+        provider=$Provider; id='singleton'; label='Вход Nous Portal'; scope='profile'; state='saved'
+        canPrefer=$false; preferred=$false
     }
 }
 $result | ConvertTo-Json -Compress -Depth 4
