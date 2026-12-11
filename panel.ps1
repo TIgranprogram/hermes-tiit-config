@@ -45,6 +45,9 @@ $accountsScriptPath = Join-Path $panelDirectory 'accounts.ps1'
 $updateScriptPath = Join-Path $panelDirectory 'update.ps1'
 $experienceScriptPath = Join-Path $panelDirectory 'experience.ps1'
 $statusScriptPath = Join-Path $panelDirectory 'status.ps1'
+$studyReportScriptPath = Join-Path $panelDirectory 'study-report.ps1'
+$studyReportAvailable = Test-Path -LiteralPath $studyReportScriptPath -PathType Leaf
+if ($studyReportAvailable) { . $studyReportScriptPath }
 $skillsPanelPath = Join-Path $panelDirectory 'panel-skills.ps1'
 $skillsPanelAvailable = Test-Path -LiteralPath $skillsPanelPath -PathType Leaf
 $modelIdPattern = '^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,159}$'
@@ -315,7 +318,7 @@ $experienceState = @{
     ArchivePath = ''
     Queued = $false
 }
-$studyState = @{ Process = $null; Watch = $null }
+$studyState = @{ Process = $null; Watch = $null; ProjectDirectory = ''; RunId = ''; Message = '' }
 $accountState = @{
     Auth = @{ nous = 'Pending'; 'openai-codex' = 'Pending' }
     Selection = $null
@@ -393,6 +396,15 @@ function Get-PanelPowerShellPath {
     return $candidate
 }
 
+function Update-PanelStudyStatus {
+    $projectNote.Text = if ($studyState.Message -and
+        [string]::Equals($projectPicker.Text.Trim(), $studyState.ProjectDirectory, [StringComparison]::OrdinalIgnoreCase)) {
+        $studyState.Message
+    } elseif ($studyState.Process) {
+        'Идёт изучение ранее выбранной папки.'
+    } else { $projectNote.Tag }
+}
+
 function Start-PanelAction([string]$Action, [string[]]$Options = @()) {
     try {
         if ($prepareState.Process) { throw 'Дождитесь завершения подготовки Hermes TIIT.' }
@@ -411,7 +423,10 @@ function Start-PanelAction([string]$Action, [string[]]$Options = @()) {
             Start-PanelChange (@('-NonInteractive') + $launchArguments) $workingDirectory $successMessage
             return
         }
-        $launchArguments += '-Pause'
+        if ($Action -eq 'StudyProject') {
+            if (!$studyReportAvailable) { throw 'Обновите пульт, чтобы запустить изучение проекта.' }
+            $launchArguments = @('-NonInteractive') + $launchArguments
+        } else { $launchArguments += '-Pause' }
         if ($Action -in 'Chat', 'StudyProject') {
             $projectPath = $projectPicker.Text.Trim()
             if (!$projectPath) { throw 'Сначала выберите папку проекта.' }
@@ -421,7 +436,10 @@ function Start-PanelAction([string]$Action, [string[]]$Options = @()) {
                 throw 'Выберите папку проекта.'
             }
             $workingDirectory = $project.FullName
-            if ($Action -eq 'StudyProject') { $launchArguments += @('-ProjectDirectory', $workingDirectory) }
+            if ($Action -eq 'StudyProject') {
+                $studyRunId = [guid]::NewGuid().ToString('N')
+                $launchArguments += @('-ProjectDirectory', $workingDirectory, '-StudyRunId', $studyRunId)
+            }
 
             $id = $modelId.Text.Trim()
             if ($providerPicker.SelectedItem.NativeOnly) {
@@ -469,10 +487,15 @@ function Start-PanelAction([string]$Action, [string[]]$Options = @()) {
             $studyStartInfo.FileName = $executable
             $studyStartInfo.Arguments = $commandLine
             $studyStartInfo.WorkingDirectory = $workingDirectory
-            $studyStartInfo.UseShellExecute = $true
+            $studyStartInfo.UseShellExecute = $false
+            $studyStartInfo.CreateNoWindow = $true
+            $studyStartInfo.RedirectStandardInput = $true
             $studyState.Process = [Diagnostics.Process]::Start($studyStartInfo)
-            $panelMessage.Text = 'Изучение проекта запущено в Hermes.'
-            $panelHints.SetToolTip($panelMessage, $panelMessage.Text)
+            $studyState.Process.StandardInput.Close()
+            $studyState.ProjectDirectory = $workingDirectory
+            $studyState.RunId = $studyRunId
+            $studyState.Message = 'Идёт изучение проекта…'
+            Update-PanelStudyStatus
             Update-AccountControls
             $studyState.Watch.Start()
         } else {
@@ -1648,7 +1671,7 @@ $chatButton.Enabled = $panelEnvironment.HermesAvailable
 $chatRow.Controls.Add($chatButton, 0, 0)
 $studyButton = New-PanelButton 'Изучить проект' { Start-PanelAction 'StudyProject' }
 $studyButton.Name = 'studyButton'
-$studyButton.AccessibleDescription = 'Открывает Hermes с заданием изучить выбранную папку и сохранить проверенные навыки в личной библиотеке tiit.'
+$studyButton.AccessibleDescription = 'Запускает фоновое изучение выбранной папки и сохраняет проверенные навыки в личной библиотеке tiit.'
 $studyButton.Enabled = $panelEnvironment.HermesAvailable
 $chatRow.Controls.Add($studyButton, 2, 0)
 $unattended = New-Object System.Windows.Forms.CheckBox
@@ -1663,6 +1686,9 @@ $chatRow.Controls.Add($unattended, 4, 0)
 $projectFolderCard.Controls.Add($chatRow, 0, 2)
 $projectFolderCard.SetColumnSpan($chatRow, 3)
 $projectNote = New-PanelLabel 'Папка задаёт старт чата и не ограничивает доступ к файлам.'
+$projectNote.Name = 'projectNote'
+$projectNote.Tag = $projectNote.Text
+$projectPicker.Add_TextChanged({ Update-PanelStudyStatus })
 $projectFolderCard.Controls.Add($projectNote, 0, 3)
 $projectFolderCard.SetColumnSpan($projectNote, 3)
 
@@ -1791,9 +1817,20 @@ $studyState.Watch.Add_Tick({
     if (!$process -or !$process.HasExited) { return }
     $studyState.Watch.Stop()
     $studyState.Process = $null
-    $panelMessage.Text = if ($process.ExitCode -eq 0) { 'Сеанс изучения завершён.' } else { 'Сеанс изучения завершился с ошибкой.' }
-    $panelHints.SetToolTip($panelMessage, $panelMessage.Text)
+    $exitCode = $process.ExitCode
     $process.Dispose()
+    $studyState.Message = 'Не удалось завершить изучение проекта.'
+    try {
+        $report = Get-TiitStudyReport -ProjectDirectory $studyState.ProjectDirectory -StudyRunId $studyState.RunId
+        if ($report.runId -ceq $studyState.RunId) {
+            if ($exitCode -eq 0 -and $report.state -ceq 'complete') {
+                $studyState.Message = 'Изучение проекта завершено.'
+            } elseif ($report.state -ceq 'partial' -and ($exitCode -eq 0 -or @($report.sections | Where-Object { $_ }).Count)) {
+                $studyState.Message = 'Проект изучен частично.'
+            }
+        }
+    } catch { Write-Verbose 'Не удалось прочитать состояние изучения проекта.' }
+    Update-PanelStudyStatus
     Update-AccountControls
     if ($skillsPanelAvailable) {
         $skillCatalogState.RefreshAfter = [DateTime]::MinValue
