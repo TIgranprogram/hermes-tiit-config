@@ -28,37 +28,108 @@ try {
     $source = $source.Replace($specialFolder, $isolatedFallback)
     $source = $source.Replace("`$ErrorActionPreference = 'Stop'", "`$ErrorActionPreference = 'Stop'`r`nif (`$env:LOCALAPPDATA) { throw 'LOCALAPPDATA was not cleared in the isolated child.' }")
 
-    $source = $source.Replace(
-        'if ($dialog.ShowDialog($form) -eq [Windows.Forms.DialogResult]::OK) { return $label.Text.Trim() }',
-        "return 'Команда QA'")
+    $labelSmoke = @'
+if ($dialog.Name -eq 'accountLabelDialog') {
+    if (!$Rename) { return 'Команда QA' }
+    $dialog.Opacity = 0.0
+    $dialog.Add_Shown({
+        if ($label.Text -ne 'Вымышленный рабочий') { throw 'Rename did not open with the label of the second account.' }
+        $value = [IO.File]::ReadAllText((Join-Path $env:HERMES_TIIT_PANEL_TEST_ROOT 'rename.input'))
+        if ($value -eq 'cancel') {
+            $label.Text = 'Отменённое название'
+            $cancel.PerformClick()
+        } else {
+            $label.Text = $value
+            $continue.PerformClick()
+        }
+    })
+}
+'@
+    $showLabel = 'if ($dialog.ShowDialog($Owner) -eq [Windows.Forms.DialogResult]::OK) {'
+    $source = $source.Replace($showLabel, ($labelSmoke + "`r`n" + $showLabel))
     $dialogSmoke = @'
 if ($dialog.Name -eq 'accountListDialog') {
     $dialog.Opacity = 0.0
-    $dialog.Add_Shown({
+    $renameSmoke = @{ Step = 0 }
+    $renameInput = Join-Path $env:HERMES_TIIT_PANEL_TEST_ROOT 'rename.input'
+    $renamedPath = Join-Path $env:HERMES_TIIT_PANEL_TEST_ROOT 'renamed-account'
+    $renameWatch = New-Object Windows.Forms.Timer
+    $renameWatch.Interval = 100
+    $renameWatch.Add_Tick({
+        if ($liveAccounts.Process) { return }
+        $renameWatch.Stop()
         try {
-            $bounds = $list.ClientRectangle
-            if ($bounds.Height -lt 100 -or $list.Columns[0].Width + $list.Columns[1].Width -gt $bounds.Width -or
-                $apply.Right -gt $actions.ClientSize.Width -or $close.Right -gt $actions.ClientSize.Width) {
-                throw 'The account list or its buttons are clipped.'
+            switch ($renameSmoke.Step) {
+                0 {
+                    $bounds = $list.ClientRectangle
+                    if ($bounds.Height -lt 100 -or
+                        $list.Columns[0].Width + $list.Columns[1].Width -gt $bounds.Width -or
+                        $rename.Width -lt $rename.GetPreferredSize([Drawing.Size]::Empty).Width -or
+                        $apply.Right -gt $actions.ClientSize.Width -or $close.Right -gt $actions.ClientSize.Width) {
+                        throw "Clipped account dialog. List $bounds, columns $($list.Columns[0].Width)/$($list.Columns[1].Width), rename $($rename.Width)/$($rename.GetPreferredSize([Drawing.Size]::Empty).Width), apply right $($apply.Right), close right $($close.Right), actions width $($actions.ClientSize.Width)."
+                    }
+                    if ($list.Items.Count -ne 3 -or $list.SelectedItems.Count -ne 1 -or
+                        $list.SelectedItems[0].Text -ne 'Вымышленный личный' -or
+                        $list.Items[2].SubItems[1].Text -notmatch 'общий профиль' -or
+                        $note.Text -notmatch 'может выбрать другой') {
+                        throw 'The account list is missing its names, confirmed default, inherited scope or fallback guidance.'
+                    }
+                    $list.Items[0].Selected = $false
+                    $list.Items[2].Selected = $true
+                    if ($apply.Enabled -or $rename.Enabled) { throw 'An inherited account could be changed.' }
+                    $list.Items[2].Selected = $false
+                    $list.Items[1].Selected = $true
+                    if (!$apply.Enabled -or !$rename.Enabled) { throw 'A local named account was not selectable.' }
+
+                    [IO.File]::WriteAllText($renameInput, 'cancel')
+                    $rename.PerformClick()
+                    if ($liveAccounts.Process -or (Test-Path -LiteralPath $renamedPath) -or
+                        $list.Items[1].Text -ne 'Вымышленный рабочий') {
+                        throw 'Cancelling Rename changed the selected account.'
+                    }
+
+                    [IO.File]::WriteAllText($renameInput, 'Причина отказа')
+                    $rename.PerformClick()
+                    if (!$liveAccounts.Process -or $liveAccounts.Action -ne 'Rename' -or $rename.Enabled) {
+                        throw 'Rename did not start a protected background operation.'
+                    }
+                    $renameSmoke.Step = 1
+                    $renameWatch.Start()
+                }
+                1 {
+                    if (Test-Path -LiteralPath $renamedPath) { throw 'The refused Rename wrote a new label.' }
+                    if ($list.Items[1].Text -ne 'Вымышленный рабочий' -or
+                        $note.Text -notmatch 'Hermes не подтвердил новое название') {
+                        throw 'Rename refusal did not preserve the old label and show an error.'
+                    }
+                    [IO.File]::WriteAllText($renameInput, 'Команда  QA')
+                    $rename.PerformClick()
+                    if ($list.Items[1].Text -ne 'Вымышленный рабочий' -or $rename.Enabled) {
+                        throw 'The new label appeared before the native response.'
+                    }
+                    $renameSmoke.Step = 2
+                    $renameWatch.Start()
+                }
+                2 {
+                    if ($list.Items[1].Text -ne 'Команда QA' -or $list.SelectedItems[0].Text -ne 'Команда QA' -or
+                        $note.Text -notmatch 'Новое название аккаунта сохранено' -or
+                        !$list.Items[0].Tag.preferred -or $list.Items[1].Tag.preferred -or
+                        [IO.File]::ReadAllText($renamedPath) -ne 'Команда QA') {
+                        throw 'Rename did not update the second row in the same list while preserving priority.'
+                    }
+                    $apply.PerformClick()
+                }
             }
-            if ($list.Items.Count -ne 3 -or $list.SelectedItems.Count -ne 1 -or
-                $list.SelectedItems[0].Text -ne 'Вымышленный личный' -or
-                $list.Items[2].SubItems[1].Text -notmatch 'общий профиль' -or
-                $note.Text -notmatch 'может выбрать другой') {
-                throw 'The account list is missing its names, confirmed default, inherited scope or fallback guidance.'
-            }
-            $list.Items[0].Selected = $false
-            $list.Items[2].Selected = $true
-            if ($apply.Enabled) { throw 'An inherited account was made selectable as primary.' }
-            $list.Items[2].Selected = $false
-            $list.Items[1].Selected = $true
-            if (!$apply.Enabled) { throw 'A local named account was not selectable.' }
-            $apply.PerformClick()
         } catch {
             [IO.File]::AppendAllText($env:HERMES_TIIT_PANEL_TEST_EXCEPTION_LOG, ($_ | Out-String))
             $dialog.Close()
         }
-    })
+    }.GetNewClosure())
+    $dialog.Add_FormClosed({
+        $renameWatch.Stop()
+        $renameWatch.Dispose()
+    }.GetNewClosure())
+    $dialog.Add_Shown({ $renameWatch.Start() }.GetNewClosure())
 }
 '@
     $source = $source.Replace('if ($dialog.ShowDialog($form) -eq [Windows.Forms.DialogResult]::OK) { $target = $dialog.Tag }',
@@ -334,12 +405,12 @@ function Test-PanelAccountsSmoke {
             $smokeState.Accounts = 2
         }
         2 {
-            if ($accountSummary.Text -notmatch '^Основной: Вымышленный рабочий' -or
+            if ($accountSummary.Text -notmatch '^Основной: Команда QA' -or
                 (Get-Content -LiteralPath $preferRequest -Raw).Trim() -ne 'openai-codex|codex-b|profile' -or
                 $connect.Text -ne 'Добавить аккаунт…') {
                 throw 'Confirmed priority or browser-add action did not match the native fixture.'
             }
-            if ($accountMessage.Text -notmatch 'Новый чат начнёт с аккаунта «Вымышленный рабочий»') {
+            if ($accountMessage.Text -notmatch 'Новый чат начнёт с аккаунта «Команда QA»') {
                 throw 'The successful prompt did not identify the account used for the next chat.'
             }
             $connect.PerformClick()
@@ -363,7 +434,7 @@ function Test-PanelAccountsSmoke {
             $smokeState.Accounts = 5
         }
         5 {
-            if ($accountSummary.Text -notmatch '^Основной: Вымышленный рабочий') { throw 'Account metadata did not recover.' }
+            if ($accountSummary.Text -notmatch '^Основной: Команда QA') { throw 'Account metadata did not recover.' }
             Request-PanelAccounts
             if (!$accountList.Process -or $accountList.Request -ne 'openai-codex') { throw 'No Codex request available to test a stale response.' }
             $providerPicker.SelectedIndex = 0
@@ -451,10 +522,11 @@ function Get-TiitFixtureHermesFailure {
 }
 '@ | Set-Content -LiteralPath (Join-Path $testRoot 'fixture-hermes-path.ps1') -Encoding UTF8
     @'
-param([string]$Action, [string]$Provider, [string]$AccountId, [string]$AccountScope)
+param([string]$Action, [string]$Provider, [string]$AccountId, [string]$AccountScope, [string]$AccountLabel)
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 $root = $env:HERMES_TIIT_PANEL_TEST_ROOT
 $preferredPath = Join-Path $root 'preferred-account'
+$renamedPath = Join-Path $root 'renamed-account'
 if (Test-Path -LiteralPath (Join-Path $root 'bad-metadata')) { 'invalid response'; exit 0 }
 $preferred = if (Test-Path -LiteralPath $preferredPath) { 'codex-b' } else { 'codex-a' }
 if ($Action -eq 'Prefer') {
@@ -464,17 +536,29 @@ if ($Action -eq 'Prefer') {
     $preferred = $AccountId
 }
 $result = @{ provider=$Provider; state='saved'; ok=$true; canAdd=$false; canPrefer=$false; selectionMode='none'; accounts=@() }
+if ($Action -eq 'Rename') {
+    if ($Provider -ne 'openai-codex' -or $AccountId -ne 'codex-b' -or $AccountScope -ne 'profile') { exit 11 }
+    Start-Sleep -Milliseconds 500
+    if ($AccountLabel -eq 'Причина отказа') {
+        $result.ok = $false
+        $result | ConvertTo-Json -Compress -Depth 4
+        exit 1
+    }
+    if ($AccountLabel -cne 'Команда QA') { exit 11 }
+    [IO.File]::WriteAllText($renamedPath, $AccountLabel)
+}
 if ($Provider -eq 'openai-codex') {
     $result.canAdd=$true
     $result.canPrefer=$true
     $result.selectionMode='preferred'
     $result.message='При ошибке или лимите Hermes может выбрать другой аккаунт.'
     $labels = @{ 'codex-a'='Вымышленный личный'; 'codex-b'='Вымышленный рабочий'; 'codex-root'='Вымышленный общий' }
+    if (Test-Path -LiteralPath $renamedPath) { $labels['codex-b'] = [IO.File]::ReadAllText($renamedPath) }
     foreach ($id in 'codex-a', 'codex-b', 'codex-root') {
         $scope = if ($id -eq 'codex-root') { 'root' } else { 'profile' }
         $result.accounts += @{
             provider=$Provider; id=$id; label=$labels[$id]; scope=$scope; state='saved'
-            canPrefer=$scope -eq 'profile'; preferred=$id -eq $preferred
+            canPrefer=$scope -eq 'profile'; preferred=$id -eq $preferred; canRename=$scope -eq 'profile'
         }
     }
 } elseif ($Provider -eq 'nous') {

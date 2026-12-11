@@ -49,6 +49,12 @@ function Invoke-TiitRuntimeProcess($FileName, $Arguments, $TimeoutSeconds) {
         $result.ok = $Arguments -ccontains '--account-id=beta' -and $Arguments[-1] -ceq 'profile'
         $code = [int](!$result.ok)
     }
+    if ($Arguments[9] -eq 'Rename') {
+        $result.ok = $Arguments -ccontains '--account-id=beta' -and $Arguments -ccontains '--scope' -and
+            $Arguments -ccontains 'profile' -and $Arguments -ccontains '--account-label=Second profile'
+        $result.accounts = @(@{id='beta';label='Second profile';scope='profile';canRename=$true})
+        $code = [int](!$result.ok)
+    }
     return @{Started=$true;TimedOut=$false;ExitCode=$code;Stdout=($result | ConvertTo-Json -Compress);Stderr='synthetic-secret'}
 }
 '@, $utf8)
@@ -58,6 +64,10 @@ function Invoke-TiitRuntimeProcess($FileName, $Arguments, $TimeoutSeconds) {
     Assert-AccountFlow ($preferred.ok) 'Profile account preference did not reach the runtime.'
     $refused = Invoke-AccountFacade $facade @('-Action','Prefer','-AccountId','beta','-AccountScope','root') 1
     Assert-AccountFlow (!$refused.ok) 'Root preference was reported as saved.'
+    $renamed = Invoke-AccountFacade $facade @('-Action','Rename','-AccountId','beta','-AccountScope','profile','-AccountLabel','Second profile') 0
+    Assert-AccountFlow ($renamed.ok -and $renamed.accounts[0].label -eq 'Second profile') 'Rename request did not reach the runtime or return its refreshed list.'
+    $invalidRename = Invoke-AccountFacade $facade @('-Action','Rename','-AccountId','beta','-AccountScope','profile','-AccountLabel','   ') 1
+    Assert-AccountFlow (!$invalidRename.ok) 'Blank account label was accepted.'
 
     $env:Path = $originalPath
     Initialize-TiitProcessEnvironment
@@ -89,7 +99,7 @@ function Get-TiitHermesBootstrapCode {
             $profile = Join-Path $env:TIIT_ACCOUNTS_TEST_ROOT 'profiles\tiit'
             [void][IO.Directory]::CreateDirectory($profile)
             [IO.File]::WriteAllText((Join-Path $profile 'config.yaml'), '{}', $utf8)
-            $manifest = @{name='tiit';source=$app;version='0.6.1'} | ConvertTo-Json -Compress
+            $manifest = @{name='tiit';source=$app;version='0.6.2'} | ConvertTo-Json -Compress
             [IO.File]::WriteAllText((Join-Path $profile 'distribution.yaml'), $manifest, $utf8)
             $store = @{version=1; providers=@{};credential_pool=@{'openai-codex'=@(
                 @{id='alpha';label='Alpha';source='manual:loopback_pkce';priority=0;auth_type='oauth';access_token='synthetic-secret-A';refresh_token='grant-alpha'},

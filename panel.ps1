@@ -323,7 +323,7 @@ $accountState = @{
     Refresh = $null
     Reading = $false
 }
-$accountList = @{ Process = $null; Stdout = $null; Stderr = $null; Request = ''; Action = ''; Retry = $false; Result = $null; Target = $null; Feedback = '' }
+$accountList = @{ Process = $null; Stdout = $null; Stderr = $null; Request = ''; Action = ''; Retry = $false; Result = $null; Target = $null; Label = ''; Feedback = ''; RefreshDialog = $null }
 
 function ConvertTo-PanelCommandLine([string[]]$Arguments) {
     return ($Arguments | ForEach-Object { Quote-TiitRuntimeArgument $_ }) -join ' '
@@ -397,7 +397,7 @@ function Start-PanelAction([string]$Action, [string[]]$Options = @()) {
         if ($prepareState.Process) { throw 'Дождитесь завершения подготовки Hermes TIIT.' }
         if ($updateState.Running) { throw 'Дождитесь завершения обновления пульта и профиля Hermes.' }
         if (!$panelEnvironment.HermesAvailable) { throw 'Сначала нажмите «Подготовить Hermes TIIT».' }
-        if ($accountList.Process -and $accountList.Action -eq 'Prefer') { throw 'Дождитесь сохранения основного аккаунта.' }
+        if ($accountList.Process -and $accountList.Action -in 'Prefer', 'Rename') { throw 'Дождитесь сохранения изменений аккаунта.' }
         if ($Action -in 'Tools', 'Connect', 'Model', 'Chat' -and $pendingChange.Running) { throw 'Дождитесь сохранения предыдущей настройки.' }
         if ($Action -eq 'Chat' -and $accountState.Flow) { throw 'Сначала завершите настройку аккаунта.' }
         $workingDirectory = $panelDirectory
@@ -469,7 +469,7 @@ function Start-PanelAction([string]$Action, [string[]]$Options = @()) {
 
 function Start-PanelUpdate([switch]$Startup) {
     if ($prepareState.Process) { return }
-    if ($accountList.Process -and $accountList.Action -eq 'Prefer') { return }
+    if ($accountList.Process -and $accountList.Action -in 'Prefer', 'Rename') { return }
     if ($updateState.Running -or (!$Startup -and !$updateState.InitialCompleted)) { return }
     if ($experienceState.Running) {
         $panelMessage.Text = 'Дождитесь синхронизации опыта перед обновлением.'
@@ -555,7 +555,7 @@ function Update-ExperienceArchiveControl {
 
 function Start-ExperienceSync([switch]$Automatic) {
     if ($prepareState.Process) { return }
-    if ($accountList.Process -and $accountList.Action -eq 'Prefer') { return }
+    if ($accountList.Process -and $accountList.Action -in 'Prefer', 'Rename') { return }
     if ($updateState.Running) {
         $experienceState.Queued = $true
         $experienceMessage.Text = 'Опыт будет синхронизирован после обновления.'
@@ -654,35 +654,81 @@ function Show-PanelAccountList {
     $statusWidth = [Math]::Min(305, [int]($dialog.ClientSize.Width * 0.48))
     [void]$list.Columns.Add('Аккаунт', $dialog.ClientSize.Width - $statusWidth - 48)
     [void]$list.Columns.Add('Состояние', $statusWidth)
-    $preferred = $null
-    foreach ($row in $snapshot.accounts) {
-        $item = [Windows.Forms.ListViewItem]::new($row.label)
-        $status = Get-PanelAccountStatus $row
-        [void]$item.SubItems.Add($status)
-        $item.ToolTipText = "$($row.label) · $status"
-        $item.Tag = $row
-        [void]$list.Items.Add($item)
-        if ($row.preferred) { $preferred = $item }
-    }
-    if ($preferred) {
-        $preferred.Selected = $true
-        $preferred.Focused = $true
-    }
     $layout.Controls.Add($list, 0, 0)
     $note = New-PanelLabel $snapshot.notice
     $note.Name = 'accountListNote'
     $note.AutoEllipsis = $true
     $layout.Controls.Add($note, 0, 1)
-    $actions = New-PanelGrid @(-100, 174, 10, 100) @(-100)
+    $actions = New-PanelGrid @(-100, 176, 10, 174, 10, 100) @(-100)
+    $rename = New-PanelButton 'Переименовать…' {}
+    $rename.Name = 'renameAccountButton'
     $apply = New-PanelButton 'Сделать основным' {} -Primary
     $apply.Name = 'preferAccountButton'
-    $apply.Enabled = $false
-    $apply.Visible = $snapshot.canPrefer -and $snapshot.accounts.Count -gt 1
     $close = New-PanelButton 'Закрыть' {}
     $close.DialogResult = 'Cancel'
-    $list.Add_SelectedIndexChanged({
+    $liveAccounts = $accountList
+    $dialogState = @{ Snapshot = $null }
+    $statusForRow = ${function:Get-PanelAccountStatus}
+    $readLabel = ${function:Get-PanelAccountLabel}
+    $requestAccounts = ${function:Request-PanelAccounts}
+    $updateActions = {
         $row = if ($list.SelectedItems.Count) { $list.SelectedItems[0].Tag }
-        $apply.Enabled = $row -and $row.canPrefer -and !$row.preferred
+        $apply.Enabled = !$liveAccounts.Process -and $liveAccounts.Result.canPrefer -and $row -and $row.canPrefer -and !$row.preferred
+        $rename.Enabled = !$liveAccounts.Process -and $row -and $row.canRename
+    }.GetNewClosure()
+    $refreshDialog = {
+        $latest = $liveAccounts.Result
+        if ($latest.provider -cne $snapshot.provider) {
+            $dialog.Close()
+            return
+        }
+        if ($dialogState.Snapshot -ne $latest) {
+            $dialogState.Snapshot = $latest
+            $previous = if ($list.SelectedItems.Count) { $list.SelectedItems[0].Tag }
+            $selected = $null
+            $preferred = $null
+            $list.BeginUpdate()
+            try {
+                $list.Items.Clear()
+                foreach ($row in $latest.accounts) {
+                    $item = [Windows.Forms.ListViewItem]::new($row.label)
+                    $status = & $statusForRow $row
+                    [void]$item.SubItems.Add($status)
+                    $item.ToolTipText = "$($row.label) · $status"
+                    $item.Tag = $row
+                    [void]$list.Items.Add($item)
+                    if ($row.preferred) { $preferred = $item }
+                    if ($row.id -ceq $previous.id -and $row.scope -ceq $previous.scope) { $selected = $item }
+                }
+                if (!$selected) { $selected = $preferred }
+                if ($selected) {
+                    $selected.Selected = $true
+                    $selected.Focused = $true
+                }
+            } finally { $list.EndUpdate() }
+            $apply.Visible = $latest.canPrefer -and $latest.accounts.Count -gt 1
+            $rename.Visible = $snapshot.provider -ceq 'openai-codex'
+        }
+        $note.Text = if ($liveAccounts.Process -and $liveAccounts.Action -eq 'Rename') {
+            'Сохраняю название аккаунта…'
+        } elseif ($liveAccounts.Feedback) {
+            $liveAccounts.Feedback + [Environment]::NewLine + $latest.notice
+        } else { $latest.notice }
+        & $updateActions
+    }.GetNewClosure()
+    $list.Add_SelectedIndexChanged($updateActions)
+    $rename.Add_Click({
+        if (!$rename.Enabled) { return }
+        $row = $list.SelectedItems[0].Tag
+        $newLabel = & $readLabel -Owner $dialog -ExistingLabel $row.label -Rename
+        if (!$newLabel -or $newLabel -ceq $row.label) { return }
+        $latest = $liveAccounts.Result
+        $fresh = $latest.accounts | Where-Object {
+            $_.id -ceq $row.id -and $_.scope -ceq $row.scope -and $_.canRename
+        } | Select-Object -First 1
+        if ($latest.provider -ceq $snapshot.provider -and $fresh -and !$liveAccounts.Process) {
+            & $requestAccounts -Action Rename -Target $fresh -Label $newLabel
+        } else { $note.Text = 'Список изменился. Выберите аккаунт снова.' }
     }.GetNewClosure())
     $apply.Add_Click({
         if ($apply.Enabled) {
@@ -690,16 +736,22 @@ function Show-PanelAccountList {
             $dialog.DialogResult = 'OK'
         }
     }.GetNewClosure())
-    $actions.Controls.Add($apply, 1, 0)
-    $actions.Controls.Add($close, 3, 0)
+    $actions.Controls.Add($rename, 1, 0)
+    $actions.Controls.Add($apply, 3, 0)
+    $actions.Controls.Add($close, 5, 0)
     $layout.Controls.Add($actions, 0, 2)
     $dialog.Controls.Add($layout)
     $dialog.CancelButton = $close
     $dialog.ActiveControl = $list
+    $accountList.RefreshDialog = $refreshDialog
+    & $refreshDialog
     $target = $null
     try {
         if ($dialog.ShowDialog($form) -eq [Windows.Forms.DialogResult]::OK) { $target = $dialog.Tag }
-    } finally { $dialog.Dispose() }
+    } finally {
+        $accountList.RefreshDialog = $null
+        $dialog.Dispose()
+    }
     if (!$target) { return }
     $latest = $accountList.Result
     if ($showAccounts.Enabled -and $latest.provider -ceq $snapshot.provider -and $latest.canPrefer) {
@@ -714,7 +766,7 @@ function Show-PanelAccountList {
     $panelMessage.Text = 'Список изменился. Откройте подключённые аккаунты и выберите снова.'
 }
 
-function Request-PanelAccounts([ValidateSet('List', 'Prefer')][string]$Action = 'List', $Target) {
+function Request-PanelAccounts([ValidateSet('List', 'Prefer', 'Rename')][string]$Action = 'List', $Target, [string]$Label) {
     $provider = [string]$providerPicker.SelectedItem.Value
     if ($provider -cnotin 'nous', 'openai-codex', 'openrouter', 'deepseek', 'anthropic' -or !$panelEnvironment.HermesAvailable -or
         !(Test-Path -LiteralPath $accountsScriptPath -PathType Leaf)) {
@@ -734,10 +786,12 @@ function Request-PanelAccounts([ValidateSet('List', 'Prefer')][string]$Action = 
     $accountList.Request = $provider
     $accountList.Action = $Action
     $accountList.Target = $Target
+    $accountList.Label = $Label
     $accountOptions = @()
-    if ($Action -eq 'Prefer') {
+    if ($Action -in 'Prefer', 'Rename') {
         $accountList.Feedback = ''
         $accountOptions = @('-AccountId', $Target.id, '-AccountScope', $Target.scope)
+        if ($Action -eq 'Rename') { $accountOptions += @('-AccountLabel', $Label) }
     }
     $accountList.Retry = $false
     try {
@@ -763,15 +817,21 @@ function Request-PanelAccounts([ValidateSet('List', 'Prefer')][string]$Action = 
     } catch {
         if ($accountList.Process) { $accountList.Process.Dispose() }
         $accountList.Process = $null
-        $accountList.Result = $null
-        if ($Action -eq 'Prefer') { $accountList.Feedback = 'Не удалось сохранить выбор.' }
+        if ($Action -eq 'Rename') {
+            $accountList.Feedback = 'Не удалось сохранить новое название аккаунта.'
+            $panelMessage.Text = $accountList.Feedback
+        } else {
+            $accountList.Result = $null
+            if ($Action -eq 'Prefer') { $accountList.Feedback = 'Не удалось сохранить выбор.' }
+        }
     }
     Update-AccountControls
 }
 
-function Get-PanelAccountLabel {
+function Get-PanelAccountLabel($Owner = $form, [string]$ExistingLabel, [switch]$Rename) {
     $dialog = New-Object System.Windows.Forms.Form
-    $dialog.Text = 'Добавить аккаунт ChatGPT / Codex'
+    $dialog.Name = 'accountLabelDialog'
+    $dialog.Text = if ($Rename) { 'Переименовать аккаунт' } else { 'Добавить аккаунт ChatGPT / Codex' }
     $dialog.StartPosition = 'CenterParent'
     $dialog.FormBorderStyle = 'FixedDialog'
     $dialog.ClientSize = [Drawing.Size]::new(470, 172)
@@ -781,20 +841,28 @@ function Get-PanelAccountLabel {
     $dialog.ShowInTaskbar = $false
     $layout = New-PanelGrid @(-100) @(-100, 30, 10, 36)
     $layout.Padding = [Windows.Forms.Padding]::new(12)
-    $description = New-PanelLabel 'Введите название, по которому узнаете аккаунт. В браузере выберите нужный аккаунт. Повторный вход в тот же аккаунт может обновить его авторизацию.'
+    $descriptionText = if ($Rename) { 'Введите новое название. Оно будет отображаться в списке аккаунтов на этом компьютере.' }
+    else { 'Введите название, по которому узнаете аккаунт. В браузере выберите нужный аккаунт. Повторный вход в тот же аккаунт может обновить его авторизацию.' }
+    $description = New-PanelLabel $descriptionText
     $layout.Controls.Add($description, 0, 0)
     $label = New-Object System.Windows.Forms.TextBox
     $label.AccessibleName = 'Название аккаунта'
     $label.Dock = 'Fill'
-    $label.MaxLength = 48
+    $label.MaxLength = if ($Rename) { 80 } else { 48 }
     $layout.Controls.Add($label, 0, 1)
     $actions = New-PanelGrid @(-100, 112, 10, 100) @(-100)
-    $continue = New-PanelButton 'Продолжить' {} -Primary
+    $continueText = if ($Rename) { 'Сохранить' } else { 'Продолжить' }
+    $continue = New-PanelButton $continueText {} -Primary
     $continue.DialogResult = 'OK'
     $continue.Enabled = $false
     $label.Add_TextChanged({
-        $continue.Enabled = $label.Text.Trim() -match '^[\p{L}\p{Nd}][\p{L}\p{Nd} ._()@-]{0,47}$'
+        $value = $label.Text.Trim()
+        $continue.Enabled = if ($Rename) { $value -and $value -cne $ExistingLabel -and $value -notmatch '[\p{Cc}\p{Cf}]' -and
+            $value -ine 'TBD' }
+        else { $value -match '^[\p{L}\p{Nd}][\p{L}\p{Nd} ._()@-]{0,47}$' }
     }.GetNewClosure())
+    if ($ExistingLabel.Length -le $label.MaxLength) { $label.Text = $ExistingLabel }
+    $label.SelectAll()
     $cancel = New-PanelButton 'Отмена' {}
     $cancel.DialogResult = 'Cancel'
     $actions.Controls.Add($continue, 1, 0)
@@ -805,7 +873,11 @@ function Get-PanelAccountLabel {
     $dialog.CancelButton = $cancel
     $dialog.ActiveControl = $label
     try {
-        if ($dialog.ShowDialog($form) -eq [Windows.Forms.DialogResult]::OK) { return $label.Text.Trim() }
+        if ($dialog.ShowDialog($Owner) -eq [Windows.Forms.DialogResult]::OK) {
+            $value = $label.Text.Trim()
+            if ($Rename) { $value = $value -replace '\s+', ' ' }
+            return $value
+        }
     } finally { $dialog.Dispose() }
 }
 
@@ -815,7 +887,7 @@ function Update-AccountControls {
     $auth = $accountState.Auth[$providerId]
     $saved = $auth -eq 'Saved'
     $activeModel = $accountState.Selection
-    $changingAccount = $accountList.Process -and $accountList.Action -eq 'Prefer'
+    $changingAccount = $accountList.Process -and $accountList.Action -in 'Prefer', 'Rename'
     $canChange = $panelEnvironment.HermesAvailable -and !$accountState.Flow -and !$prepareState.Process -and
         !$pendingChange.Running -and !$updateState.Running -and !$changingAccount
     $snapshot = $accountList.Result
@@ -859,7 +931,7 @@ function Update-AccountControls {
     } else {
         "Активная модель: $($activeModel.Model). Чтобы сменить провайдера, нажмите «Настроить модель…»."
     }
-    $accountSummary.Text = if ($changingAccount) {
+    $accountSummary.Text = if ($changingAccount -and $accountList.Action -eq 'Prefer') {
         "Сохраняю выбор: $($accountList.Target.label)…"
     } elseif ($primary) {
         "Основной: $($primary.label) · $(Get-PanelAccountStatus $primary -OmitPrimary)"
@@ -893,6 +965,7 @@ function Update-AccountControls {
     $panelHints.SetToolTip($showAccounts, $accountHint)
     $panelHints.SetToolTip($accountSummary, $accountHint)
     $panelHints.SetToolTip($accountMessage, $accountMessage.Text)
+    if ($accountList.RefreshDialog) { & $accountList.RefreshDialog }
 }
 
 function Set-PanelPreparationMessage([string]$Message, [string]$Detail = '') {
@@ -903,7 +976,7 @@ function Set-PanelPreparationMessage([string]$Message, [string]$Detail = '') {
 function Start-PanelPreparation {
     if ($prepareState.Process) { return }
     if ($updateState.Running -or $experienceState.Running -or $pendingChange.Running -or $accountState.Reading -or
-        ($accountList.Process -and $accountList.Action -eq 'Prefer') -or
+        ($accountList.Process -and $accountList.Action -in 'Prefer', 'Rename') -or
         ($accountState.Flow -and !$accountState.Flow.HasExited)) {
         Set-PanelPreparationMessage 'Дождитесь завершения текущей операции и повторите подготовку.'
         return
@@ -1628,6 +1701,7 @@ $accountListWatch.Add_Tick({
     $accountListWatch.Stop()
     $provider = [string]$providerPicker.SelectedItem.Value
     $isPreference = $accountList.Action -eq 'Prefer'
+    $isRename = $accountList.Action -eq 'Rename'
     $confirmed = $null
     try {
         if ($provider -ceq $accountList.Request) {
@@ -1636,8 +1710,8 @@ $accountListWatch.Add_Tick({
                 $result.state -cnotin 'saved', 'missing', 'unknown', 'unsupported', 'missing_profile') {
                 throw 'Invalid Hermes account metadata.'
             }
-            if ($isPreference -and ($process.ExitCode -ne 0 -or $result.ok -ne $true)) {
-                throw 'Hermes did not confirm the account preference.'
+            if (($isPreference -or $isRename) -and ($process.ExitCode -ne 0 -or $result.ok -ne $true)) {
+                throw 'Hermes did not confirm the account change.'
             }
             $entries = foreach ($entry in @($result.accounts)) {
                 if ($entry.id -cmatch '^[A-Za-z0-9_-]{1,64}$' -and $entry.scope -cin 'profile', 'root' -and
@@ -1648,13 +1722,18 @@ $accountListWatch.Add_Tick({
                         id = [string]$entry.id; scope = [string]$entry.scope; state = [string]$entry.state
                         label = $label.Substring(0, [Math]::Min(120, $label.Length))
                         canPrefer = $entry.canPrefer -eq $true; preferred = $entry.preferred -eq $true
+                        canRename = $entry.canRename -is [bool] -and $entry.canRename -and $entry.scope -ceq 'profile'
                     }
                 }
             }
-            $confirmed = if ($isPreference) {
-                $entries | Where-Object { $_.preferred -and $_.id -ceq $accountList.Target.id -and $_.scope -ceq $accountList.Target.scope }
+            if ($isPreference -or $isRename) {
+                $confirmed = @($entries | Where-Object {
+                    $_.id -ceq $accountList.Target.id -and $_.scope -ceq $accountList.Target.scope -and
+                        (($isPreference -and $_.preferred) -or ($isRename -and $_.label -ceq $accountList.Label))
+                })
+                if ($confirmed.Count -ne 1) { throw 'Hermes did not confirm the requested account change.' }
+                $confirmed = $confirmed[0]
             }
-            if ($isPreference -and !$confirmed) { throw 'Hermes did not confirm the requested account.' }
             $accountList.Result = @{
                 provider = $provider; state = [string]$result.state; accounts = @($entries | Where-Object { $_ })
                 notice = ([string]$result.message -replace '[\p{Cc}\p{Cf}]', ' ').Trim()
@@ -1664,6 +1743,9 @@ $accountListWatch.Add_Tick({
             if ($isPreference) {
                 $accountList.Feedback = "Новый чат начнёт с аккаунта «$($confirmed.label)», если он доступен."
                 $panelMessage.Text = 'Основной аккаунт для нового чата сохранён.'
+            } elseif ($isRename) {
+                $accountList.Feedback = 'Новое название аккаунта сохранено.'
+                $panelMessage.Text = $accountList.Feedback
             }
         }
     } catch {
@@ -1671,7 +1753,12 @@ $accountListWatch.Add_Tick({
             $accountList.Feedback = 'Hermes не подтвердил выбор аккаунта.'
             $panelMessage.Text = $accountList.Feedback
         }
-        $accountList.Result = @{ provider = $provider; state = 'unknown'; accounts = @(); canAdd = $false; canPrefer = $false }
+        if ($isRename) {
+            $accountList.Feedback = 'Hermes не подтвердил новое название аккаунта.'
+            $panelMessage.Text = $accountList.Feedback
+        } else {
+            $accountList.Result = @{ provider = $provider; state = 'unknown'; accounts = @(); canAdd = $false; canPrefer = $false }
+        }
     } finally {
         $accountList.Process = $null
         $accountList.Stdout = $null
@@ -1696,10 +1783,10 @@ $form.Add_FormClosing({
         Set-PanelPreparationMessage 'Дождитесь завершения подготовки. Окно можно свернуть.'
         return
     }
-    if ($accountList.Process -and $accountList.Action -eq 'Prefer' -and $eventArgs.CloseReason -eq 'UserClosing') {
+    if ($accountList.Process -and $accountList.Action -in 'Prefer', 'Rename' -and $eventArgs.CloseReason -eq 'UserClosing') {
         $eventArgs.Cancel = $true
         $sender.Activate()
-        $panelMessage.Text = 'Дождитесь сохранения основного аккаунта.'
+        $panelMessage.Text = 'Дождитесь сохранения изменений аккаунта.'
         return
     }
     $accountWatch.Stop()

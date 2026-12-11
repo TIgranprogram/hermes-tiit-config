@@ -1,4 +1,4 @@
-"""Read-only account metadata and a profile-owned Codex priority operation."""
+"""Local account metadata, display names and profile-owned Codex priority."""
 
 import argparse
 import base64
@@ -22,7 +22,12 @@ API_VARS = {
     "deepseek": ("DEEPSEEK_API_KEY",),
 }
 ACCOUNT_ID = re.compile(r"[A-Za-z0-9_-]{1,64}\Z")
-TECHNICAL_LABEL = re.compile(r"(?:openai-codex-oauth-\d+|device_code|(?:manual:)?[a-z_]*pkce)\Z", re.I)
+TECHNICAL_LABEL = re.compile(
+    r"(?:openai-codex-oauth-\d+|device_code|(?:manual:)?[a-z_]*pkce|tbd|unknown|n/?a|none|null|[-—]+)\Z",
+    re.I,
+)
+EMAIL = re.compile(r"[^\s@]+@[^\s@]+\.[^\s@]+\Z")
+LABEL_FILE = ".tiit-account-labels.json"
 
 
 def value_present(value):
@@ -90,6 +95,26 @@ def credential_secrets(rows):
             if value_present(row.get(key))}
 
 
+def codex_secrets(*stores):
+    secrets = set()
+    for store in stores:
+        secrets.update(credential_secrets(provider_rows(store, CODEX)))
+        tokens = provider_state(store, CODEX).get("tokens")
+        if isinstance(tokens, dict):
+            secrets.update(credential_secrets([tokens]))
+    return secrets
+
+
+def read_account_labels(profile):
+    path = profile / LABEL_FILE
+    if path.is_symlink():
+        raise ValueError("Unexpected local account label path")
+    labels = read_store(path)
+    if any(not ACCOUNT_ID.fullmatch(key) or not isinstance(value, str) for key, value in labels.items()):
+        raise ValueError("Invalid local account labels")
+    return labels
+
+
 def safe_display_name(value, secrets):
     if not isinstance(value, str) or any(secret in value for secret in secrets):
         return ""
@@ -97,48 +122,67 @@ def safe_display_name(value, secrets):
     return name[:80] if name and not any(secret in name for secret in secrets) else ""
 
 
-def account_name(row, secrets):
-    label = safe_display_name(row.get("label"), secrets)
-    if label and label not in (row.get("id"), row.get("source")) and not TECHNICAL_LABEL.fullmatch(label):
-        return label
-    # Display only native account-name claims from a locally saved grant. The
-    # decoded JWT is never treated as proof of identity or returned to the caller.
-    token = row.get("access_token")
+def identity_claims(token):
     if not isinstance(token, str) or len(token) > 65536 or token.count(".") != 2:
-        return ""
+        return {}
     encoded = token.split(".")[1]
     try:
         claims = json.loads(base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)))
     except (ValueError, RecursionError):
+        return {}
+    return claims if isinstance(claims, dict) else {}
+
+
+def readable_name(value, row, secrets):
+    name = safe_display_name(value, secrets)
+    if name in (row.get("id"), row.get("source")) or TECHNICAL_LABEL.fullmatch(name):
         return ""
-    if not isinstance(claims, dict):
-        return ""
-    profile = claims.get("https://api.openai.com/profile")
-    if not isinstance(profile, dict):
-        profile = {}
-    candidates = (profile.get("name"), claims.get("name"), claims.get("preferred_username"),
-                  profile.get("email"), claims.get("email"), claims.get("upn"))
-    return next((name for value in candidates if (name := safe_display_name(value, secrets))), "")
+    return name
+
+
+def account_name(row, secrets):
+    # Display the allowlisted names and emails from this saved grant only.
+    # Decoding JWTs here never authenticates the account.
+    names, emails = [], []
+    for token_field in ("access_token", "id_token"):
+        claims = identity_claims(row.get(token_field))
+        profile = claims.get("https://api.openai.com/profile")
+        for data in (profile if isinstance(profile, dict) else {}, claims):
+            names.extend(data.get(key) for key in ("name", "preferred_username"))
+            emails.extend(data.get(key) for key in ("email", "upn"))
+    name = next((name for value in names if (name := readable_name(value, row, secrets))), "")
+    email = next((email for value in emails if EMAIL.fullmatch(email := readable_name(value, row, secrets))), "")
+    label = readable_name(row.get("label"), row, secrets)
+    automatic = not label or label.casefold() == name.casefold()
+    return label or name or email, email if automatic else ""
 
 
 def name_accounts(accounts):
     counts = Counter(account["label"].casefold() for account in accounts)
+    for account in accounts:
+        if counts[account["label"].casefold()] > 1 and account["_email"]:
+            account["label"] = account["_email"]
+    counts = Counter(account["label"].casefold() for account in accounts)
     # A preference change reorders the rows. Number the names by stable ID so
     # labels still refer to the same account after refreshing the list.
     named = set()
-    for number, account in enumerate(sorted(accounts, key=lambda a: a["id"]), 1):
+    numbered = sorted(enumerate(sorted(accounts, key=lambda a: a["id"]), 1), key=lambda x: not x[1]["_custom"])
+    for number, account in numbered:
         label = account["label"]
         if not label:
             label = "Аккаунт ChatGPT" if len(accounts) == 1 else f"Аккаунт ChatGPT №{number}"
-        elif counts[label.casefold()] > 1:
+        elif counts[label.casefold()] > 1 and not account["_custom"]:
             label = f"{label} (№{number})"
         while label.casefold() in named:
             label = f"{label} (№{number})"
         named.add(label.casefold())
         account["label"] = label
+        account.pop("_custom")
+        account.pop("_email")
 
 
-def display_accounts(rows, provider, scope, strategy, writable, copied_ids=(), secrets=()):
+def display_accounts(rows, provider, scope, strategy, writable, copied_ids=(), secrets=(),
+                     labels=None, can_rename=False):
     accounts = []
     seen = set()
     secrets = credential_secrets(rows).union(secrets)
@@ -157,12 +201,14 @@ def display_accounts(rows, provider, scope, strategy, writable, copied_ids=(), s
         if account_id in seen:
             raise ValueError("Ambiguous account ID")
         seen.add(account_id)
-        label = account_name(row, secrets)
+        custom = readable_name((labels or {}).get(account_id), row, secrets)
+        label, email = (custom, "") if custom else account_name(row, secrets)
         state = account_state(row, sole)
         preferred = (strategy == "fill_first" and row.get("priority", 0) == first and ranks.count(first) == 1
                      and account_id not in copied_ids)
         accounts.append(dict(id=account_id, label=label, provider=provider, scope=scope,
-                             state=state, preferred=preferred,
+                             state=state, preferred=preferred, _email=email, _custom=bool(custom),
+                             canRename=can_rename and scope == "profile" and account_id not in copied_ids,
                              canPrefer=writable and len(rows) > 1 and scope == "profile" and strategy == "fill_first"
                              and state == "saved" and account_id not in copied_ids))
     name_accounts(accounts)
@@ -194,19 +240,24 @@ def inspect_accounts(action, profile, root, provider, *, supports_add, env_value
     if action == "List":
         root_rows = provider_rows(root_store, provider)
         copied_ids = inherited_copy_ids(local_rows, root_rows)
-        root_state = provider_state(root_store, provider)
-        token_records = [candidate.get("tokens") for candidate in (local_state, root_state)]
-        secrets = credential_secrets([*local_rows, *root_rows])
-        secrets.update(credential_secrets(record for record in token_records if isinstance(record, dict)))
-        accounts = display_accounts(rows, provider, scope, strategy, supports_add, copied_ids, secrets)
+        secrets = codex_secrets(local, root_store)
+        can_rename = supports_add
+        labels = {}
+        if scope == "profile":
+            try:
+                labels = read_account_labels(profile)
+            except (OSError, ValueError):
+                can_rename = False
+        accounts = display_accounts(rows, provider, scope, strategy, supports_add, copied_ids, secrets,
+                                    labels, can_rename)
         message = ROOT_POOL if accounts and scope == "root" else STRATEGY if strategy != "fill_first" else PREFERENCE
         if not accounts:
             tokens = state.get("tokens")
             if not rows and isinstance(tokens, dict) and value_present(tokens.get("access_token")):
                 scope = "profile" if local_state else "root"
-                label = account_name({**tokens, "label": state.get("label")}, secrets) or "Аккаунт ChatGPT"
-                accounts = [dict(id="singleton", label=label, provider=provider, scope=scope,
-                                 state="saved", preferred=True, canPrefer=False)]
+                label, _ = account_name({**tokens, "label": state.get("label")}, secrets)
+                accounts = [dict(id="singleton", label=label or "Аккаунт ChatGPT", provider=provider, scope=scope,
+                                 state="saved", preferred=True, canPrefer=False, canRename=False)]
                 message = (ROOT_POOL if scope == "root" else
                            "Сохранённый вход ChatGPT используется для этого профиля.")
             else:
@@ -323,15 +374,55 @@ def prefer_account(profile, account_id, scope, writable):
         return True, PREFERENCE
 
 
+def rename_account(profile, root, account_id, scope, label, writable):
+    from hermes_cli import auth
+
+    unavailable = "Переименовать можно отдельный аккаунт из собственного пула профиля tiit."
+    if not writable or scope != "profile" or not ACCOUNT_ID.fullmatch(account_id or ""):
+        return False, unavailable
+    if not value_present(label) or not label.strip().isprintable() or len(" ".join(label.split())) > 80:
+        return False, "Введите название аккаунта длиной от 1 до 80 символов."
+    auth_path = profile / "auth.json"
+    if auth_path.is_symlink() or auth._auth_file_path().resolve() != auth_path.resolve():
+        return False, "Не удалось подтвердить хранилище профиля tiit."
+    try:
+        # Revalidate the exact ID under the same lock used by Hermes writers.
+        # Rename processes also serialize sidecar updates with this lock.
+        with auth._auth_store_lock():
+            local = read_store(auth_path)
+            shared = read_store(root / "auth.json")
+            rows = provider_rows(local, CODEX)
+            copied_ids = inherited_copy_ids(rows, provider_rows(shared, CODEX))
+            entries = [row for row in rows if row.get("id") == account_id and row.get("auth_type") == "oauth"]
+            if len(entries) != 1 or account_id in copied_ids:
+                return False, unavailable
+            secrets = codex_secrets(local, shared)
+            label = readable_name(label, entries[0], secrets)
+            if not label:
+                return False, "Введите название аккаунта без технических меток и данных авторизации."
+            labels = read_account_labels(profile)
+            accounts = display_accounts(rows, CODEX, "profile", "unknown", False, copied_ids, secrets, labels)
+            if any(row["id"] != account_id and row["label"].casefold() == label.casefold() for row in accounts):
+                return False, "Это название уже используется. Введите другое название."
+            if labels.get(account_id) != label:
+                labels[account_id] = label
+                auth._save_private_json(profile / LABEL_FILE, labels, fsync_dir=True)
+    except (OSError, ValueError):
+        return False, "Не удалось сохранить локальное название аккаунта."
+    return True, "Название аккаунта сохранено."
+
+
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=["List", "Status", "Prefer"])
+    parser.add_argument("action", choices=["List", "Status", "Prefer", "Rename"])
     parser.add_argument("--provider", required=True)
     parser.add_argument("--profile", type=Path)
     parser.add_argument("--account-id")
     parser.add_argument("--scope")
+    parser.add_argument("--account-label")
     args = parser.parse_args()
     provider = args.provider if re.fullmatch("[a-z0-9][a-z0-9_-]{0,63}", args.provider) else "unknown"
+    mutation = args.action in ("Prefer", "Rename")
     try:
         from hermes_constants import get_default_hermes_root, named_profile_is_live
 
@@ -357,19 +448,24 @@ def main():
                     ok, message = prefer_account(profile, args.account_id, args.scope, writable)
                 else:
                     ok, message = False, "Этот провайдер не поддерживает выбор основного аккаунта."
-            action = "List" if args.action == "Prefer" else args.action
+            elif args.action == "Rename":
+                if provider == CODEX:
+                    ok, message = rename_account(profile, root, args.account_id, args.scope, args.account_label, writable)
+                else:
+                    ok, message = False, "Для этого провайдера переименование аккаунта недоступно."
+            action = "List" if mutation else args.action
             strategy = read_strategy(profile) if action == "List" and provider == CODEX else "unknown"
             result = inspect_accounts(action, profile, root, provider, supports_add=writable, strategy=strategy,
                                       env_value=get_env_value_prefer_dotenv, guest_active=free_inference_active)
             if action == "List" and provider == CODEX and not writable:
                 result["message"] = ("Изменения доступны из пульта, которому принадлежит профиль tiit." if not owned
                                      else "Изменение приоритета доступно в Hermes 0.23.4 и 0.23.6. Сейчас доступен просмотр.")
-            if args.action == "Prefer":
+            if mutation:
                 result.update(ok=ok, message=message)
     except Exception:
         # Native diagnostic text can contain credential material. Only return fixed messages to the UI.
         result = payload(provider, "unknown", "Не удалось прочитать локальные данные подключения.")
-    if args.action == "Prefer":
+    if mutation:
         result.setdefault("ok", False)
     print(json.dumps(result, ensure_ascii=True, separators=(",", ":")))
     return int(result.get("ok") is False)

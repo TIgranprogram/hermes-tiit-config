@@ -5,6 +5,7 @@ import base64
 import json
 import os
 import socket
+import sys
 import tempfile
 import time
 import unittest
@@ -50,6 +51,19 @@ class AccountsTest(unittest.TestCase):
                         strategy="fill_first")
         defaults.update(options)
         return accounts.inspect_accounts(action, self.profile, self.root, provider, **defaults)
+
+    def rename(self, profile, account_id, scope, label):
+        from contextlib import nullcontext
+        def save_private_json(path, data, **_):
+            path.write_text(json.dumps(data), encoding="utf-8")
+        fake_auth = SimpleNamespace(
+            _auth_file_path=lambda: profile / "auth.json",
+            _global_auth_file_path=lambda: self.root / "auth.json",
+            _auth_store_lock=nullcontext,
+            _save_private_json=save_private_json,
+        )
+        with patch.dict(sys.modules, {"hermes_cli": SimpleNamespace(auth=fake_auth)}):
+            return accounts.rename_account(profile, self.root, account_id, scope, label, True)
 
     def test_raw_list_redacts_and_preserves_source(self):
         rows = [grant("alpha", 0, extra={"debug": "private-debug"}),
@@ -97,6 +111,85 @@ class AccountsTest(unittest.TestCase):
         self.assertEqual(listed["accounts"][0]["label"], "Jordan's work")
         self.assertNotIn(token, json.dumps(listed))
         self.assertNotIn("private@example.test", json.dumps(listed))
+
+    def test_tbd_claims_fall_back_to_each_accounts_email_and_can_be_renamed(self):
+        rows = [grant("alpha", 0), grant("beta", 1)]
+        def token(name, email):
+            claims = {"https://api.openai.com/profile": {"name": name, "email": email}}
+            segment = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip("=")
+            return "synthetic-header." + segment + ".synthetic-signature"
+        rows[0]["label"] = "TBD"
+        rows[0]["access_token"] = token("TBD", "alice@example.test")
+        rows[1]["label"] = "TBD"
+        rows[1]["access_token"] = token("TBD", "bob@example.test")
+        self.save(self.profile, rows)
+        original_auth = (self.profile / "auth.json").read_bytes()
+        before = [(row["id"], row["priority"]) for row in rows]
+        listed = self.inspect()
+        self.assertEqual([row["label"] for row in listed["accounts"]],
+                         ["alice@example.test", "bob@example.test"])
+        self.assertTrue(all(row["canRename"] for row in listed["accounts"]))
+        self.assertNotIn("example.test", json.dumps({k: v for k, v in listed.items() if k != "accounts"}))
+
+        other = self.root / "profiles" / "other"
+        other.mkdir(parents=True)
+        (other / "config.yaml").write_text("{}", encoding="utf-8")
+        self.save(other, rows)
+        result = self.rename(self.profile, "beta", "profile", "Second profile")
+        self.assertTrue(result[0], result[1])
+        self.assertEqual((self.profile / "auth.json").read_bytes(), original_auth)
+        self.assertEqual([(row["id"], row["priority"]) for row in accounts.provider_rows(
+            accounts.read_store(self.profile / "auth.json"), PROVIDER)], before)
+        renamed = self.inspect()
+        self.assertEqual(next(row["label"] for row in renamed["accounts"] if row["id"] == "beta"), "Second profile")
+        self.assertEqual((self.profile / ".tiit-account-labels.json").exists(), True)
+        other_result = accounts.inspect_accounts("List", other, self.root, PROVIDER, supports_add=True,
+                                                 env_value=lambda _: "", guest_active=lambda _: False,
+                                                 strategy="fill_first")
+        self.assertEqual(next(row["label"] for row in other_result["accounts"] if row["id"] == "beta"),
+                         "bob@example.test")
+
+    def test_same_tbd_email_has_stable_numbers_after_priority_reorder(self):
+        def token():
+            claims = {"https://api.openai.com/profile": {"name": "TBD", "email": "shared@example.test"}}
+            segment = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip("=")
+            return "synthetic-header." + segment + ".synthetic-signature"
+        rows = [grant("alpha", 0), grant("beta", 1)]
+        for row in rows:
+            row["label"] = "TBD"
+            row["access_token"] = token()
+        self.save(self.profile, rows)
+        first = {row["id"]: row["label"] for row in self.inspect()["accounts"]}
+        self.assertEqual(first, {"alpha": "shared@example.test (№1)", "beta": "shared@example.test (№2)"})
+        for row in rows:
+            row["priority"] = 1 - row["priority"]
+        self.save(self.profile, rows)
+        second = {row["id"]: row["label"] for row in self.inspect()["accounts"]}
+        self.assertEqual(second, first)
+
+    def test_duplicate_useful_automatic_names_are_distinguished_by_email(self):
+        rows = [grant("alpha", 0), grant("beta", 1)]
+        for row, email in zip(rows, ("alice@example.test", "bob@example.test")):
+            claims = {"https://api.openai.com/profile": {"name": "Jordan", "email": email}}
+            segment = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip("=")
+            row["label"] = "Jordan"
+            row["access_token"] = "synthetic-header." + segment + ".synthetic-signature"
+        self.save(self.profile, rows)
+        self.assertEqual([row["label"] for row in self.inspect()["accounts"]],
+                         ["alice@example.test", "bob@example.test"])
+
+    def test_rename_validation_rejects_bad_label_and_unknown_account_without_mutation(self):
+        self.save(self.profile, [grant("alpha", 0)])
+        path = self.profile / "auth.json"
+        before = path.read_bytes()
+        for account_id, scope, label in (("missing", "profile", "Renamed"),
+                                         ("alpha", "root", "Renamed"),
+                                         ("alpha", "profile", "  "),
+                                         ("alpha", "profile", "X" * 81)):
+            result = self.rename(self.profile, account_id, scope, label)
+            self.assertFalse(result[0])
+            self.assertEqual(path.read_bytes(), before)
+        self.assertFalse((self.profile / ".tiit-account-labels.json").exists())
 
     def test_singleton_saved_login_is_named_without_fabricated_selector(self):
         profile = {"https://api.openai.com/profile": {"name": "Personal Codex"}}
@@ -193,6 +286,18 @@ class AccountsTest(unittest.TestCase):
         shared = (self.root / "auth.json").read_bytes()
         self.save(self.profile, rows, {"nous": {"access_token": "synthetic-nous"}})
         config = (self.profile / "config.yaml").read_bytes()
+        auth_before_rename = (self.profile / "auth.json").read_bytes()
+        labels_before_rename = [(row["id"], row["priority"]) for row in rows]
+        renamed, rename_message = accounts.rename_account(self.profile, self.root, "beta", "profile",
+                                                          "Synthetic second", True)
+        self.assertTrue(renamed, rename_message)
+        self.assertEqual((self.profile / "auth.json").read_bytes(), auth_before_rename)
+        renamed_list = self.inspect()
+        self.assertEqual(next(row["label"] for row in renamed_list["accounts"] if row["id"] == "beta"),
+                         "Synthetic second")
+        self.assertEqual([(row["id"], row["priority"]) for row in
+                          accounts.provider_rows(accounts.read_store(self.profile / "auth.json"), PROVIDER)],
+                         labels_before_rename)
         first = accounts.prefer_account(self.profile, "beta", "profile", True)
         self.assertTrue(first[0], first[1])
         store = accounts.read_store(self.profile / "auth.json")
