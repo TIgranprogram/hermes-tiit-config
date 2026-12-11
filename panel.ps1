@@ -315,6 +315,7 @@ $experienceState = @{
     ArchivePath = ''
     Queued = $false
 }
+$studyState = @{ Process = $null; Watch = $null }
 $accountState = @{
     Auth = @{ nous = 'Pending'; 'openai-codex' = 'Pending' }
     Selection = $null
@@ -398,8 +399,9 @@ function Start-PanelAction([string]$Action, [string[]]$Options = @()) {
         if ($updateState.Running) { throw 'Дождитесь завершения обновления пульта и профиля Hermes.' }
         if (!$panelEnvironment.HermesAvailable) { throw 'Сначала нажмите «Подготовить Hermes TIIT».' }
         if ($accountList.Process -and $accountList.Action -in 'Prefer', 'Rename', 'Remove') { throw 'Дождитесь сохранения изменений аккаунта.' }
-        if ($Action -in 'Tools', 'Connect', 'Model', 'Chat' -and $pendingChange.Running) { throw 'Дождитесь сохранения предыдущей настройки.' }
-        if ($Action -eq 'Chat' -and $accountState.Flow) { throw 'Сначала завершите настройку аккаунта.' }
+        if ($Action -in 'Tools', 'Connect', 'Model', 'Chat', 'StudyProject' -and $pendingChange.Running) { throw 'Дождитесь сохранения предыдущей настройки.' }
+        if ($Action -in 'Chat', 'StudyProject' -and $accountState.Flow) { throw 'Сначала завершите настройку аккаунта.' }
+        if ($Action -eq 'StudyProject' -and $studyState.Process) { return }
         $workingDirectory = $panelDirectory
         $launchArguments = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $setupScriptPath)
         $launchArguments += @('-Action', $Action) + $Options
@@ -410,14 +412,16 @@ function Start-PanelAction([string]$Action, [string[]]$Options = @()) {
             return
         }
         $launchArguments += '-Pause'
-        if ($Action -eq 'Chat') {
+        if ($Action -in 'Chat', 'StudyProject') {
             $projectPath = $projectPicker.Text.Trim()
             if (!$projectPath) { throw 'Сначала выберите папку проекта.' }
-            $project = Get-Item -LiteralPath $projectPath -ErrorAction Stop
+            $project = Get-Item -LiteralPath $projectPath -ErrorAction SilentlyContinue
+            if (!$project) { throw 'Выбранная папка проекта недоступна.' }
             if (!$project.PSIsContainer -or $project.PSProvider.Name -ne 'FileSystem') {
                 throw 'Выберите папку проекта.'
             }
             $workingDirectory = $project.FullName
+            if ($Action -eq 'StudyProject') { $launchArguments += @('-ProjectDirectory', $workingDirectory) }
 
             $id = $modelId.Text.Trim()
             if ($providerPicker.SelectedItem.NativeOnly) {
@@ -436,7 +440,7 @@ function Start-PanelAction([string]$Action, [string[]]$Options = @()) {
                 throw 'Сначала выберите модель в пульте или в мастере Hermes.'
             }
 
-            if ($unattended.Checked) {
+            if ($Action -eq 'Chat' -and $unattended.Checked) {
                 $confirmation = [System.Windows.Forms.MessageBox]::Show(
                     $form,
                     'В этом чате Hermes сможет выполнять опасные команды без вопросов в пределах прав вашей учётной записи Windows. Продолжить?',
@@ -459,6 +463,18 @@ function Start-PanelAction([string]$Action, [string[]]$Options = @()) {
             $accountState.Flow = Start-Process -FilePath $executable -ArgumentList $commandLine -WorkingDirectory $workingDirectory -PassThru
             Update-AccountControls
             $accountWatch.Start()
+        } elseif ($Action -eq 'StudyProject') {
+            # Pass the literal working directory to Windows, including names with wildcard characters.
+            $studyStartInfo = New-Object Diagnostics.ProcessStartInfo
+            $studyStartInfo.FileName = $executable
+            $studyStartInfo.Arguments = $commandLine
+            $studyStartInfo.WorkingDirectory = $workingDirectory
+            $studyStartInfo.UseShellExecute = $true
+            $studyState.Process = [Diagnostics.Process]::Start($studyStartInfo)
+            $panelMessage.Text = 'Изучение проекта запущено в Hermes.'
+            $panelHints.SetToolTip($panelMessage, $panelMessage.Text)
+            Update-AccountControls
+            $studyState.Watch.Start()
         } else {
             Start-Process -FilePath $executable -ArgumentList $commandLine -WorkingDirectory $workingDirectory
         }
@@ -469,6 +485,10 @@ function Start-PanelAction([string]$Action, [string[]]$Options = @()) {
 
 function Start-PanelUpdate([switch]$Startup) {
     if ($prepareState.Process) { return }
+    if ($studyState.Process) {
+        $panelMessage.Text = 'Завершите сеанс изучения перед обновлением.'
+        return
+    }
     if ($accountList.Process -and $accountList.Action -in 'Prefer', 'Rename', 'Remove') { return }
     if ($updateState.Running -or (!$Startup -and !$updateState.InitialCompleted)) { return }
     if ($experienceState.Running) {
@@ -533,6 +553,10 @@ function Invoke-PendingAutoRestart {
 
 function Restart-PanelAfterUpdate {
     if ($prepareState.Process -or $updateState.Running -or !$updateState.RestartRequired) { return }
+    if ($studyState.Process) {
+        $panelMessage.Text = 'Завершите сеанс изучения перед перезапуском пульта.'
+        return
+    }
     try {
         $executable = Get-PanelPowerShellPath
         $script = $panelScriptPath
@@ -965,6 +989,7 @@ function Update-AccountControls {
     $providerPicker.Enabled = $canChange
     $showAccounts.Enabled = $canChange -and !$accountList.Process -and $rows.Count -gt 0
     $chatButton.Enabled = $canChange
+    $studyButton.Enabled = $canChange -and !$studyState.Process
     $modelWizard.Enabled = $canChange
     $canInitialize = $saved -and $activeModel.CanInitialize
     $modelId.Enabled = $canChange -and !$providerPicker.SelectedItem.NativeOnly
@@ -1035,7 +1060,7 @@ function Set-PanelPreparationMessage([string]$Message, [string]$Detail = '') {
 
 function Start-PanelPreparation {
     if ($prepareState.Process) { return }
-    if ($updateState.Running -or $experienceState.Running -or $pendingChange.Running -or $accountState.Reading -or
+    if ($updateState.Running -or $experienceState.Running -or $pendingChange.Running -or $accountState.Reading -or $studyState.Process -or
         ($accountList.Process -and $accountList.Action -in 'Prefer', 'Rename', 'Remove') -or
         ($accountState.Flow -and !$accountState.Flow.HasExited)) {
         Set-PanelPreparationMessage 'Дождитесь завершения текущей операции и повторите подготовку.'
@@ -1616,11 +1641,16 @@ $pickProjectButton = New-PanelButton 'Выбрать папку…' {
 }
 $pickProjectButton.Name = 'pickProjectButton'
 $projectFolderCard.Controls.Add($pickProjectButton, 2, 1)
-$chatRow = New-PanelGrid @(156, 16, -100) @(-100)
+$chatRow = New-PanelGrid @(144, 8, 144, 14, -100) @(-100)
 $chatButton = New-PanelButton 'Открыть чат' { Start-PanelAction 'Chat' } -Primary
 $chatButton.Name = 'chatButton'
 $chatButton.Enabled = $panelEnvironment.HermesAvailable
 $chatRow.Controls.Add($chatButton, 0, 0)
+$studyButton = New-PanelButton 'Изучить проект' { Start-PanelAction 'StudyProject' }
+$studyButton.Name = 'studyButton'
+$studyButton.AccessibleDescription = 'Открывает Hermes с заданием изучить выбранную папку и сохранить проверенные навыки в личной библиотеке tiit.'
+$studyButton.Enabled = $panelEnvironment.HermesAvailable
+$chatRow.Controls.Add($studyButton, 2, 0)
 $unattended = New-Object System.Windows.Forms.CheckBox
 $unattended.Text = 'Без подтверждений в этом чате'
 $unattended.AccessibleDescription = @(
@@ -1629,7 +1659,7 @@ $unattended.AccessibleDescription = @(
 ) -join [Environment]::NewLine
 $unattended.Dock = 'Fill'
 $unattended.Margin = [System.Windows.Forms.Padding]::Empty
-$chatRow.Controls.Add($unattended, 2, 0)
+$chatRow.Controls.Add($unattended, 4, 0)
 $projectFolderCard.Controls.Add($chatRow, 0, 2)
 $projectFolderCard.SetColumnSpan($chatRow, 3)
 $projectNote = New-PanelLabel 'Папка задаёт старт чата и не ограничивает доступ к файлам.'
@@ -1706,6 +1736,7 @@ $modelConnectCard.SetColumnSpan($modelId, 3)
 $modelHint = New-Object System.Windows.Forms.ToolTip
 $modelHint.AutoPopDelay = 15000
 $modelHint.SetToolTip($unattended, $unattended.AccessibleDescription)
+$modelHint.SetToolTip($studyButton, $studyButton.AccessibleDescription)
 $modelWizard.AccessibleDescription = @(
     'Открывает мастер Hermes в терминале. В нём можно выбрать провайдера и модель, а также настроить подключение.'
     'Используйте мастер при первой настройке или смене провайдера или модели. Выбор сохраняется в профиле tiit.'
@@ -1752,6 +1783,22 @@ $accountWatch.Add_Tick({
     if ($accountState.Refresh) { & $accountState.Refresh }
     Request-PanelAccounts
     Update-AccountControls
+})
+$studyState.Watch = New-Object Windows.Forms.Timer
+$studyState.Watch.Interval = 300
+$studyState.Watch.Add_Tick({
+    $process = $studyState.Process
+    if (!$process -or !$process.HasExited) { return }
+    $studyState.Watch.Stop()
+    $studyState.Process = $null
+    $panelMessage.Text = if ($process.ExitCode -eq 0) { 'Сеанс изучения завершён.' } else { 'Сеанс изучения завершился с ошибкой.' }
+    $panelHints.SetToolTip($panelMessage, $panelMessage.Text)
+    $process.Dispose()
+    Update-AccountControls
+    if ($skillsPanelAvailable) {
+        $skillCatalogState.RefreshAfter = [DateTime]::MinValue
+        Start-TiitSkillCatalog -Force
+    }
 })
 $accountListWatch = New-Object Windows.Forms.Timer
 $accountListWatch.Interval = 200
@@ -2175,6 +2222,9 @@ try {
     $accountWatch.Dispose()
     $accountListWatch.Stop()
     $accountListWatch.Dispose()
+    $studyState.Watch.Stop()
+    $studyState.Watch.Dispose()
+    if ($studyState.Process) { $studyState.Process.Dispose() }
     if ($accountList.Process) { $accountList.Process.Dispose() }
     $prepareState.Watch.Stop()
     $prepareState.Watch.Dispose()

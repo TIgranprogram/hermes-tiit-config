@@ -209,6 +209,10 @@ if ($dialog.Name -eq 'accountListDialog') {
         ($dialogSmoke + "`r`n" + 'if ($dialog.ShowDialog($form) -eq [Windows.Forms.DialogResult]::OK) { $target = $dialog.Tag }'))
     $source = $source.Replace('Start-Process -FilePath $executable -ArgumentList $commandLine',
         'Start-Process -WindowStyle Hidden -FilePath $executable -ArgumentList $commandLine')
+    $source = $source.Replace('[void][System.Windows.Forms.MessageBox]::Show($form, $_.Exception.Message, ''Hermes TIIT'')',
+        '[IO.File]::WriteAllText((Join-Path $env:HERMES_TIIT_PANEL_TEST_ROOT ''panel-action-error''), $_.Exception.Message)')
+    $source = $source.Replace('$studyStartInfo.UseShellExecute = $true',
+        '$studyStartInfo.UseShellExecute = $true' + [Environment]::NewLine + '$studyStartInfo.WindowStyle = ''Hidden''')
     $threadHandler = @'
 [System.Windows.Forms.Application]::add_ThreadException({
     param($sender, $eventArgs)
@@ -230,7 +234,7 @@ if ($dialog.Name -eq 'accountListDialog') {
     $catalogSmoke = @'
 $smokeState = @{
     PhaseClock = [Diagnostics.Stopwatch]::new()
-    Stage = 0; Preparation = 0; Tools = 0; Accounts = 0
+    Stage = 0; Preparation = 0; Tools = 0; Accounts = 0; Study = 0
     LastPhase = ''; LastStatus = ''
 }
 $smokeProgress = Join-Path $env:HERMES_TIIT_PANEL_TEST_ROOT 'panel.progress'
@@ -239,7 +243,7 @@ $smokeWatch.Interval = 100
 $smokeWatch.Add_Tick({
     try {
         # One deadline per confirmed test step, rather than one for the entire startup sequence.
-        $phase = '{0}/{1}/{2}/{3}' -f $smokeState.Stage, $smokeState.Preparation, $smokeState.Tools, $smokeState.Accounts
+        $phase = '{0}/{1}/{2}/{3}/{4}' -f $smokeState.Stage, $smokeState.Preparation, $smokeState.Tools, $smokeState.Accounts, $smokeState.Study
         if ($phase -cne $smokeState.LastPhase) {
             $smokeState.LastPhase = $phase
             $smokeState.PhaseClock.Restart()
@@ -264,6 +268,10 @@ $smokeWatch.Add_Tick({
         [IO.File]::AppendAllText($env:HERMES_TIIT_PANEL_TEST_EXCEPTION_LOG, ($_ | Out-String))
         $smokeWatch.Stop()
         if ($prepareState.Process) { [void]$prepareState.Process.WaitForExit(5000); Finish-PanelPreparation }
+        if ($studyState.Process -and !$studyState.Process.WaitForExit(5000)) {
+            $studyState.Process.Kill()
+            [void]$studyState.Process.WaitForExit(5000)
+        }
         $form.Close()
     }
 })
@@ -283,8 +291,11 @@ function Invoke-CatalogSmokeStep {
                 throw "Model setup needs $requiredWidth px but has $($modelWizard.Width) px."
             }
             if (!((Test-PanelPreparationSmoke) -eq 'Done')) { return }
-            if (!((Test-PanelToolsSmoke) -eq 'Done')) { return }
-            if (!((Test-PanelAccountsSmoke) -eq 'Done')) { return }
+            if ($smokeState.Study -eq 0) {
+                if (!((Test-PanelToolsSmoke) -eq 'Done')) { return }
+                if (!((Test-PanelAccountsSmoke) -eq 'Done')) { return }
+            }
+            if (!((Test-PanelStudySmoke) -eq 'Done')) { return }
             Set-PanelPage 'Skills'
             $smokeState.Stage = 1
         }
@@ -297,7 +308,7 @@ function Invoke-CatalogSmokeStep {
         }
         $skillCategory.SelectedItem = 'Inventor'
         if ($skillList.Nodes.Count -ne 1 -or $skillList.SelectedNode.Tag.id -ne 'assembly' -or
-            $skillSteps.Text -notmatch 'Check interference' -or !$skillSteps.ReadOnly -or $skillSteps.ScrollBars -ne 'Vertical') {
+            $skillSteps.Text -notmatch 'Check interference' -or $skillSteps.Text -notmatch 'Проверено при изучении проекта' -or !$skillSteps.ReadOnly -or $skillSteps.ScrollBars -ne 'Vertical') {
             throw 'The category filter or selected read-only details did not render.'
         }
         if ($skillUsageCost.Text -notmatch 'нет данных') { throw 'Unknown cost was not marked as unavailable.' }
@@ -341,7 +352,7 @@ function Test-PanelPreparationSmoke {
                 throw 'Preparation or YOLO guidance does not fit the default project view.'
             }
             $prepareButton.PerformClick()
-            if (!$prepareState.Process -or $prepareButton.Enabled -or $chatButton.Enabled -or
+            if (!$prepareState.Process -or $prepareButton.Enabled -or $chatButton.Enabled -or $studyButton.Enabled -or
                 $updateButton.Enabled -or $experienceButton.Enabled -or $modelWizard.Enabled -or $saveModel.Enabled) {
                 throw 'Preparation did not start asynchronously or did not disable conflicting actions.'
             }
@@ -577,6 +588,58 @@ function Test-PanelAccountsSmoke {
         }
     }
 }
+function Test-PanelStudySmoke {
+    if ($accountList.Process -or $accountState.Flow -or $accountState.Reading) { return }
+    $fixture = $env:HERMES_TIIT_PANEL_TEST_ROOT
+    $projectFolder = Join-Path $fixture 'Исходный проект [QA]'
+    $studyRequest = Join-Path $fixture 'study.request'
+    $actionError = Join-Path $fixture 'panel-action-error'
+    switch ($smokeState.Study) {
+        0 {
+            $pageProject.ScrollControlIntoView($studyButton)
+            if (!$studyButton.Enabled -or $studyButton.Text -ne 'Изучить проект' -or
+                $studyButton.GetPreferredSize([Drawing.Size]::Empty).Width -gt $studyButton.Width -or
+                $studyButton.Right -gt $chatRow.ClientSize.Width -or $form.AcceptButton -ne $chatButton) {
+                throw 'The study shortcut is unavailable, clipped or replaces the ordinary chat default.'
+            }
+            $projectPicker.Text = ''
+            $studyButton.PerformClick()
+            if ($studyState.Process -or [IO.File]::ReadAllText($actionError) -ne 'Сначала выберите папку проекта.') {
+                throw 'Study started with an empty project path.'
+            }
+            $projectPicker.Text = Join-Path $fixture 'Отсутствующая папка'
+            $studyButton.PerformClick()
+            if ($studyState.Process -or [IO.File]::ReadAllText($actionError) -ne 'Выбранная папка проекта недоступна.') {
+                throw 'Study started with a missing project path.'
+            }
+            [void][IO.Directory]::CreateDirectory($projectFolder)
+            $providerPicker.SelectedIndex = 1
+            $modelId.Text = 'gpt-6-sol'
+            $smokeState.Study = 1
+        }
+        1 {
+            $projectPicker.Text = $projectFolder
+            $unattended.Checked = $true
+            $skillCatalogState.RefreshAfter = [DateTime]::UtcNow.AddMinutes(10)
+            [IO.File]::WriteAllText($actionError, '')
+            $studyButton.PerformClick()
+            if (!$studyState.Process -or $studyButton.Enabled -or !$chatButton.Enabled -or !$unattended.Checked) {
+                throw "Study launch: process $([bool]$studyState.Process), study $($studyButton.Enabled), chat $($chatButton.Enabled), unattended $($unattended.Checked), action error $([IO.File]::ReadAllText($actionError))."
+            }
+            $smokeState.Study = 2
+        }
+        2 {
+            if ($studyState.Process) { return }
+            if (!(Test-Path -LiteralPath $studyRequest) -or [IO.File]::ReadAllText($studyRequest) -cne $projectFolder -or
+                !$studyButton.Enabled -or $panelMessage.Text -ne 'Сеанс изучения завершён.' -or
+                $skillCatalogState.RefreshAfter -ne [DateTime]::MinValue) {
+                throw 'Study launch did not preserve the path or invalidate the skill catalogue on completion.'
+            }
+            $unattended.Checked = $false
+            return 'Done'
+        }
+    }
+}
 $form.Add_Shown({
     [IO.File]::WriteAllText($smokeProgress, ('shown' + [Environment]::NewLine))
     $smokeWatch.Start()
@@ -731,7 +794,7 @@ if ($failure) {
 '@ | Set-Content -LiteralPath (Join-Path $testRoot 'experience.ps1') -Encoding UTF8
     $setupFixture = @'
 param([string]$Action, [int]$Days, [string]$Tool, [switch]$Pause, [switch]$Yolo,
-    [string]$Provider, [string]$ModelId, [string]$AccountLabel)
+    [string]$Provider, [string]$ModelId, [string]$AccountLabel, [string]$ProjectDirectory)
 if ($Action -eq 'Connect') {
     [IO.File]::WriteAllText((Join-Path $env:HERMES_TIIT_PANEL_TEST_ROOT 'connect.request'), "$Provider|$AccountLabel", [Text.UTF8Encoding]::new($false))
     exit 0
@@ -739,6 +802,14 @@ if ($Action -eq 'Connect') {
 if ($Action -eq 'Chat') {
     if ($Provider -or $ModelId -or $AccountLabel -or $Yolo) { exit 5 }
     Set-Content -LiteralPath (Join-Path $env:HERMES_TIIT_PANEL_TEST_ROOT 'chat.request') -Value 'native'
+    exit 0
+}
+if ($Action -eq 'StudyProject') {
+    $expected = Join-Path $env:HERMES_TIIT_PANEL_TEST_ROOT 'Исходный проект [QA]'
+    if ($ProjectDirectory -cne $expected -or [IO.Directory]::GetCurrentDirectory() -cne $expected -or
+        $Provider -cne 'openai-codex' -or $ModelId -cne 'gpt-6-sol' -or $Yolo -or !$Pause) { exit 14 }
+    Start-Sleep -Milliseconds 500
+    [IO.File]::WriteAllText((Join-Path $env:HERMES_TIIT_PANEL_TEST_ROOT 'study.request'), $ProjectDirectory)
     exit 0
 }
 if ($Action -in 'EnableAllTools', 'EnableTool', 'DisableTool') {
@@ -756,6 +827,9 @@ $skills = @(
     @{id='assembly'; title='Check the assembly'; category='Inventor'; scope='portable'; description='Review the fit.'; steps='Check interference in the assembly.'}
     @{id='layers'; title='Review the drawing layers'; category='AutoCAD'; scope='project'; description='Review the layers.'; steps='Compare with the project template.'}
 )
+if (Test-Path -LiteralPath (Join-Path $env:HERMES_TIIT_PANEL_TEST_ROOT 'study.request')) {
+    $skills[0].steps += ' Проверено при изучении проекта.'
+}
 $status = if ($Days -eq 30) { 'unknown' } else { 'included' }
 $cost = if ($status -eq 'unknown') { $null } else { 0 }
 if ($count -ge 2) {

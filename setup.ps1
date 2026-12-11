@@ -3,7 +3,7 @@
 param(
     [switch]$Update,
     [switch]$CheckProfile,
-    [ValidateSet('Install', 'Chat', 'Nous', 'Model', 'Tools', 'Mcp', 'Gateway', 'Sync', 'Connect', 'SaveModel', 'EnableTool', 'DisableTool', 'EnableAllTools', 'Skills')]
+    [ValidateSet('Install', 'Chat', 'StudyProject', 'Nous', 'Model', 'Tools', 'Mcp', 'Gateway', 'Sync', 'Connect', 'SaveModel', 'EnableTool', 'DisableTool', 'EnableAllTools', 'Skills')]
     [string]$Action = 'Install',
     [ValidateSet(7, 30, 90)]
     [int]$Days = 30,
@@ -15,6 +15,7 @@ param(
     [string]$AccountLabel,
     [ValidateSet('web', 'terminal', 'file', 'memory', 'browser')]
     [string]$Tool,
+    [string]$ProjectDirectory,
     [switch]$Yolo,
     [switch]$Pause
 )
@@ -35,6 +36,21 @@ function Invoke-HermesChecked([string[]]$Command, [string]$Failure, [switch]$Qui
         & hermes @Command
     }
     if ($LASTEXITCODE -ne 0) { throw "$Failure (код Hermes: $LASTEXITCODE)." }
+}
+
+function Resolve-TiitStudyDirectory([string]$Path) {
+    if ([string]::IsNullOrWhiteSpace($Path)) { throw 'Выберите папку проекта для изучения.' }
+    try {
+        $directory = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+        if ($directory.PSProvider.Name -ne 'FileSystem' -or !$directory.PSIsContainer) {
+            throw 'Invalid project directory'
+        }
+        $entry = Get-ChildItem -LiteralPath $directory.FullName -Force -ErrorAction Stop | Select-Object -First 1
+    } catch {
+        throw 'Выбранная папка проекта недоступна.'
+    }
+    if ($null -eq $entry) { throw 'Выбранная папка проекта пуста.' }
+    return $directory.FullName
 }
 
 function Read-TiitModelLogin([string]$ProviderId, [string]$ProfileDirectory) {
@@ -285,6 +301,7 @@ function Invoke-UpdateScript {
 
 $result = 0
 $chatStarted = $false
+$isStudy = $Action -eq 'StudyProject'
 $chatReadyAfterTicks = [DateTime]::UtcNow.Ticks
 $experiencePath = Join-Path $PSScriptRoot 'experience.ps1'
 try {
@@ -301,30 +318,47 @@ try {
     } elseif ($Action -eq 'Install') {
         Ensure-TiitProfile
     } else {
+        if ($isStudy) {
+            $studyDirectory = Resolve-TiitStudyDirectory $ProjectDirectory
+            $studyPrompt = Join-Path (Join-Path $PSScriptRoot 'prompts') 'study-project.md'
+            if (!(Test-Path -LiteralPath $studyPrompt -PathType Leaf) -or
+                [string]::IsNullOrWhiteSpace([IO.File]::ReadAllText($studyPrompt, [Text.Encoding]::UTF8))) {
+                throw 'Не найдено начальное задание для изучения проекта.'
+            }
+        }
         $profileDirectory = ''
         Ensure-TiitProfile -Path ([ref]$profileDirectory)
         switch ($Action) {
-            'Chat' {
-                $chatOptions = @('--cli', '--in', (Get-Location).ProviderPath)
+            { $_ -in 'Chat', 'StudyProject' } {
+                # The native query-file transport seeds the first turn and keeps the
+                # REPL attached to this console without putting its contents in argv.
+                $chatOptions = if ($isStudy) {
+                    @('--cli', 'chat', '--in', $studyDirectory, '--query-file', $studyPrompt)
+                } else {
+                    @('--cli', '--in', (Get-Location).ProviderPath)
+                }
                 if ($Provider -or $ModelId) {
                     if (!$Provider -or !$ModelId) { throw 'Для запуска укажите провайдера и модель.' }
                     $chatOptions += @('--provider', $Provider, '--model', $ModelId)
                 }
-                if ($Yolo) { $chatOptions += '--yolo' }
+                if ($Yolo -and !$isStudy) { $chatOptions += '--yolo' }
                 $shellPath = (Get-Process -Id $PID -ErrorAction Stop).Path
                 if (Test-Path -LiteralPath $experiencePath -PathType Leaf) {
                     Wait-ChatExperience $profileDirectory $experiencePath $shellPath $chatReadyAfterTicks
                 }
                 $previousExperienceScript = $env:TIIT_EXPERIENCE_SCRIPT
                 $previousShellPath = $env:TIIT_POWERSHELL
+                $previousYoloMode = $env:HERMES_YOLO_MODE
                 $env:TIIT_EXPERIENCE_SCRIPT = $experiencePath
                 $env:TIIT_POWERSHELL = $shellPath
+                if ($isStudy) { $env:HERMES_YOLO_MODE = '0' }
                 $chatStarted = $true
                 try {
                     Invoke-HermesChecked (@('-p', 'tiit') + $chatOptions) 'Не удалось запустить чат tiit'
                 } finally {
                     $env:TIIT_EXPERIENCE_SCRIPT = $previousExperienceScript
                     $env:TIIT_POWERSHELL = $previousShellPath
+                    if ($isStudy) { $env:HERMES_YOLO_MODE = $previousYoloMode }
                 }
             }
             'Nous' { Invoke-HermesChecked @('-p', 'tiit', 'auth', 'add', 'nous', '--type', 'oauth') 'Не удалось завершить вход в Nous' }

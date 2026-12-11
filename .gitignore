@@ -56,11 +56,15 @@
 !/docs/launch-006.md
 !/docs/audit-007.md
 !/docs/accounts-008.md
+!/docs/project-study-009.md
 !/accounts-runtime.py
 !/accounts.ps1
 !/tests/test_accounts_runtime.py
 !/tests/accounts-flow.ps1
 !/tests/tools-flow.ps1
+!/prompts/
+/prompts/*
+!/prompts/study-project.md
 !/packaging/
 /packaging/*
 !/packaging/Installer.cs
