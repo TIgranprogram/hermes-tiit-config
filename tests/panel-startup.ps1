@@ -211,8 +211,21 @@ if ($dialog.Name -eq 'accountListDialog') {
         'Start-Process -WindowStyle Hidden -FilePath $executable -ArgumentList $commandLine')
     $source = $source.Replace('[void][System.Windows.Forms.MessageBox]::Show($form, $_.Exception.Message, ''Hermes TIIT'')',
         '[IO.File]::WriteAllText((Join-Path $env:HERMES_TIIT_PANEL_TEST_ROOT ''panel-action-error''), $_.Exception.Message)')
-    $source = $source.Replace('$studyStartInfo.UseShellExecute = $true',
-        '$studyStartInfo.UseShellExecute = $true' + [Environment]::NewLine + '$studyStartInfo.WindowStyle = ''Hidden''')
+    $studyLaunchDiagnostics = @'
+[IO.File]::WriteAllText((Join-Path $env:HERMES_TIIT_PANEL_TEST_ROOT 'study.launch'),
+    (ConvertTo-Json -Compress -InputObject @{
+        file = $studyStartInfo.FileName; arguments = $studyStartInfo.Arguments
+        workingDirectory = $studyStartInfo.WorkingDirectory
+    }))
+$studyStartInfo.WindowStyle = 'Hidden'
+'@
+    $launchStudy = '$studyState.Process = [Diagnostics.Process]::Start($studyStartInfo)'
+    $source = $source.Replace($launchStudy, ($studyLaunchDiagnostics + [Environment]::NewLine + $launchStudy))
+    $studyExitDiagnostics = @'
+[IO.File]::WriteAllText((Join-Path $env:HERMES_TIIT_PANEL_TEST_ROOT 'study.exit'), [string]$process.ExitCode)
+'@
+    $studyExitWatch = '    $studyState.Process = $null'
+    $source = $source.Replace($studyExitWatch, ($studyExitDiagnostics + [Environment]::NewLine + $studyExitWatch))
     $threadHandler = @'
 [System.Windows.Forms.Application]::add_ThreadException({
     param($sender, $eventArgs)
@@ -613,6 +626,7 @@ function Test-PanelStudySmoke {
                 throw 'Study started with a missing project path.'
             }
             [void][IO.Directory]::CreateDirectory($projectFolder)
+            [IO.File]::WriteAllText((Join-Path $projectFolder 'study-fixture.marker'), [guid]::NewGuid().ToString())
             $providerPicker.SelectedIndex = 1
             $modelId.Text = 'gpt-6-sol'
             $smokeState.Study = 1
@@ -630,10 +644,17 @@ function Test-PanelStudySmoke {
         }
         2 {
             if ($studyState.Process) { return }
-            if (!(Test-Path -LiteralPath $studyRequest) -or [IO.File]::ReadAllText($studyRequest) -cne $projectFolder -or
+            $expectedArgument = (Get-Item -LiteralPath $projectFolder).FullName
+            if (!(Test-Path -LiteralPath $studyRequest) -or
+                ![string]::Equals([IO.File]::ReadAllText($studyRequest), $expectedArgument, [StringComparison]::OrdinalIgnoreCase) -or
                 !$studyButton.Enabled -or $panelMessage.Text -ne 'Сеанс изучения завершён.' -or
                 $skillCatalogState.RefreshAfter -ne [DateTime]::MinValue) {
-                throw 'Study launch did not preserve the path or invalidate the skill catalogue on completion.'
+                $diagnostics = foreach ($name in 'study.launch', 'study.child', 'study.exit') {
+                    $path = Join-Path $fixture $name
+                    $value = if (Test-Path -LiteralPath $path) { [IO.File]::ReadAllText($path) } else { 'not recorded' }
+                    "$name=$value"
+                }
+                throw "Study launch did not preserve the path or invalidate the skill catalogue on completion. $($diagnostics -join '; ')"
             }
             $unattended.Checked = $false
             return 'Done'
@@ -806,8 +827,25 @@ if ($Action -eq 'Chat') {
 }
 if ($Action -eq 'StudyProject') {
     $expected = Join-Path $env:HERMES_TIIT_PANEL_TEST_ROOT 'Исходный проект [QA]'
-    if ($ProjectDirectory -cne $expected -or [IO.Directory]::GetCurrentDirectory() -cne $expected -or
-        $Provider -cne 'openai-codex' -or $ModelId -cne 'gpt-6-sol' -or $Yolo -or !$Pause) { exit 14 }
+    $cwd = [IO.Directory]::GetCurrentDirectory()
+    $markerName = 'study-fixture.marker'
+    $expectedMarker = [IO.File]::ReadAllText((Join-Path $expected $markerName))
+    $argumentIsAbsolute = ([IO.Path]::GetPathRoot($ProjectDirectory)).Length -gt 2
+    # The Windows runner may give us the same directory through a short-name TEMP alias.
+    $cwdMarker = Join-Path $cwd $markerName
+    $cwdMatches = [IO.File]::Exists($cwdMarker) -and [IO.File]::ReadAllText($cwdMarker) -ceq $expectedMarker
+    $argumentMatches = $false
+    if ($argumentIsAbsolute) {
+        $argumentMarker = Join-Path $ProjectDirectory $markerName
+        $argumentMatches = [IO.File]::Exists($argumentMarker) -and [IO.File]::ReadAllText($argumentMarker) -ceq $expectedMarker
+    }
+    [IO.File]::WriteAllText((Join-Path $env:HERMES_TIIT_PANEL_TEST_ROOT 'study.child'),
+        (ConvertTo-Json -Compress -InputObject @{
+            expectedPath = $expected; currentDirectory = $cwd; projectDirectory = $ProjectDirectory
+            argumentIsAbsolute = $argumentIsAbsolute; argumentMatches = $argumentMatches; cwdMatches = $cwdMatches
+            provider = $Provider; modelId = $ModelId; yolo = [bool]$Yolo; pause = [bool]$Pause
+        }))
+    if (!$cwdMatches -or !$argumentMatches -or $Provider -cne 'openai-codex' -or $ModelId -cne 'gpt-6-sol' -or $Yolo -or !$Pause) { exit 14 }
     Start-Sleep -Milliseconds 500
     [IO.File]::WriteAllText((Join-Path $env:HERMES_TIIT_PANEL_TEST_ROOT 'study.request'), $ProjectDirectory)
     exit 0
