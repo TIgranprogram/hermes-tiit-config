@@ -1,6 +1,6 @@
 ﻿#requires -Version 5.1
 [CmdletBinding()]
-param([switch]$Repair)
+param([switch]$Repair, [switch]$CleanInstall, [switch]$RemoveTiit, [switch]$ConfirmDataRemoval, [switch]$ResumeSync)
 
 $script:TiitOrigin = 'https://github.com/TIgranprogram/hermes-tiit-config.git'
 $script:HermesBootstrap = 'https://hermes-agent.nousresearch.com/install.ps1'
@@ -388,7 +388,387 @@ function Register-TiitLaunch([string]$Root, [string]$Checkout) {
     }
 }
 
-function Invoke-TiitInstaller([switch]$Repair) {
+function Assert-TiitResetPath([string]$Path, [bool]$Directory) {
+    $current = $Path
+    do {
+        $entry = Get-Item -LiteralPath $current -Force -ErrorAction SilentlyContinue
+        if ($entry -and ($entry.PSIsContainer -ne $Directory -or ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint))) {
+            Stop-TiitInstall 'Сброс остановлен: обнаружена ссылка или конфликт файлов.'
+        }
+        $current = Split-Path -Parent $current
+        $Directory = $true
+    } while ($current)
+}
+
+function Assert-TiitResetOwner([string]$Path) {
+    $owner = (Get-Acl -LiteralPath $Path).GetOwner([Security.Principal.SecurityIdentifier])
+    if ($owner -notin $resetOwners) {
+        Stop-TiitInstall 'Сброс остановлен: обнаружены данные другого владельца.'
+    }
+}
+
+function Assert-TiitResetIdle([string]$Profile, [string]$Checkout) {
+    $pidPath = Join-Path $Profile 'gateway.pid'
+    Assert-TiitResetPath $pidPath $false
+    if (Test-Path -LiteralPath $pidPath) {
+        $pidInfo = [IO.File]::ReadAllText($pidPath).Trim()
+        try { $gatewayProcessId = [int]$pidInfo } catch { $gatewayProcessId = [int](ConvertFrom-Json -InputObject $pidInfo).pid }
+        if ($gatewayProcessId -le 0 -or (Get-Process -Id $gatewayProcessId -ErrorAction SilentlyContinue)) {
+            Stop-TiitInstall 'Закройте активный сеанс или шлюз Hermes TIIT и повторите.'
+        }
+    }
+    $sessionId = (Get-Process -Id $PID).SessionId
+    $tiitScript = '(?i)[\\/](?:panel|setup|update|experience|Launch)\.ps1(?=["\s]|$)'
+    foreach ($process in Get-CimInstance Win32_Process -Filter "SessionId=$sessionId") {
+        if ($process.ProcessId -eq $PID) { continue }
+        $command = $process.CommandLine
+        $hermesProcess = $process.Name -match '^(?:hermes|python|pythonw)(?:[\w.-]*)\.exe$'
+        if (($hermesProcess -and (!$command -or $process.Name -match '^hermes' -or
+                $command -match '(?i)hermes(?:_cli\b|-agent[\\/]|\.exe\b|[\\/]cli\.py\b)')) -or
+            ($command -match $tiitScript -and $command.IndexOf($Checkout, [StringComparison]::OrdinalIgnoreCase) -ge 0) -or
+            ($command -match '(?i)[\\/]Hermes-TIIT[\\/]Launch\.ps1(?=["\s]|$)')) {
+            Stop-TiitInstall 'Закройте окна Hermes, пульт и синхронизацию TIIT перед повтором.'
+        }
+    }
+}
+
+function Test-TiitResetWithin([string]$Path, [string]$Parent) {
+    $parentPath = $Parent.TrimEnd('\', '/')
+    return ($Path -eq $parentPath -or $Path.StartsWith($parentPath + '\', [StringComparison]::OrdinalIgnoreCase))
+}
+
+function Get-TiitResetProfile([string]$Checkout) {
+    $show = Invoke-TiitProcess $script:Hermes @('profile', 'show', 'tiit')
+    $location = [regex]::Match($show.Text, '(?m)^Path:\s*(?<path>.+?)\s*$')
+    if ($show.Code -ne 0 -or !$location.Success) {
+        Stop-TiitInstall 'Hermes не подтвердил расположение профиля tiit.'
+    }
+    $profile = Get-TiitLaunchDirectory $location.Groups['path'].Value.Trim().Trim('"') 'profile'
+    $parent = Split-Path -Parent $profile
+    if ((Split-Path -Leaf $profile) -ne 'tiit' -or (Split-Path -Leaf $parent) -ne 'profiles' -or
+        (Test-TiitResetWithin $profile $Checkout) -or (Test-TiitResetWithin $Checkout $profile)) {
+        Stop-TiitInstall 'Hermes сообщил небезопасное расположение профиля tiit.'
+    }
+    $manifest = Join-Path $profile 'distribution.yaml'
+    Assert-TiitResetPath $manifest $false
+    if (!(Test-Path -LiteralPath $manifest -PathType Leaf)) { Stop-TiitInstall 'В профиле отсутствует дистрибутив Hermes TIIT.' }
+    $info = Invoke-TiitProcess $script:Hermes @('profile', 'info', 'tiit')
+    $source = [regex]::Match($info.Text, '(?m)^Source:\s*(?<path>.+?)\s*$')
+    if ($info.Code -ne 0 -or !$source.Success -or
+        (Get-TiitLaunchDirectory $source.Groups['path'].Value.Trim().Trim('"') 'profile source').TrimEnd('\', '/') -ne $Checkout) {
+        Stop-TiitInstall 'Профиль tiit принадлежит другому источнику. Его данные сохранены.'
+    }
+    return $profile
+}
+
+function Assert-TiitResetProjects([string]$ProjectList, $Items) {
+    Assert-TiitResetPath $ProjectList $false
+    if (!(Test-Path -LiteralPath $ProjectList -PathType Leaf)) { return }
+    try { $saved = [IO.File]::ReadAllText($ProjectList) | ConvertFrom-Json }
+    catch { return } # The panel does not load malformed project lists either.
+    $paths = if ($saved -is [pscustomobject]) { $saved.paths } else { $saved }
+    foreach ($path in $paths) {
+        if ($path -isnot [string] -or !(Test-Path -LiteralPath $path -PathType Container)) { continue }
+        $fullPath = (Get-Item -LiteralPath $path -Force).FullName
+        foreach ($item in $Items) {
+            if ($item.Directory -and (Test-TiitResetWithin $fullPath $item.Path)) {
+                Stop-TiitInstall 'Один из проектов расположен внутри данных Hermes TIIT. Переместите проект перед очисткой.'
+            }
+        }
+    }
+}
+
+function Get-TiitResetMarkerContent { 'Hermes TIIT: automatic experience sync paused after clean installation (v1).' }
+
+function Get-TiitResetMarker([string]$LocalData) {
+    return (Join-Path $LocalData 'Hermes-TIIT-Panel\experience\disabled-hooks\sync-disabled-after-clean-install.txt')
+}
+
+function Get-TiitResetFingerprint([string]$Path, [bool]$Directory, [string]$CopyTo, [switch]$VerifyContentOnly) {
+    $entry = Get-Item -LiteralPath $Path -Force
+    if ($entry.PSIsContainer -ne $Directory -or ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        Stop-TiitInstall 'Сброс остановлен: внутри данных обнаружена ссылка или конфликт файлов.'
+    }
+    if (!$VerifyContentOnly) { Assert-TiitResetOwner $Path }
+    if ($Directory) {
+        if ($CopyTo) { [void][IO.Directory]::CreateDirectory($CopyTo) }
+        $entries = @(Get-ChildItem -LiteralPath $Path -Force | Sort-Object Name | ForEach-Object {
+            $childCopy = if ($CopyTo) { Join-Path $CopyTo $_.Name }
+            @( $_.Name; Get-TiitResetFingerprint $_.FullName $_.PSIsContainer $childCopy -VerifyContentOnly:$VerifyContentOnly )
+        })
+        $sha = [Security.Cryptography.SHA256]::Create()
+        try { return 'D' + [Convert]::ToBase64String($sha.ComputeHash($script:Utf8.GetBytes(($entries -join "`n")))) }
+        finally { $sha.Dispose() }
+    }
+    $hash = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash
+    if ($CopyTo) { [IO.File]::Copy($Path, $CopyTo, $false) }
+    return 'F' + $hash
+}
+
+function Move-TiitResetItem([string]$Source, [string]$Destination, [bool]$Directory) {
+    Assert-TiitResetPath $Source $Directory
+    Assert-TiitResetPath $Destination $Directory
+    if ($Directory) { [IO.Directory]::Move($Source, $Destination) }
+    else { [IO.File]::Move($Source, $Destination) }
+}
+
+function New-TiitResetBackup([string]$Path, [Security.Principal.SecurityIdentifier]$User) {
+    [void][IO.Directory]::CreateDirectory($Path)
+    $security = [Security.AccessControl.DirectorySecurity]::new()
+    $security.SetAccessRuleProtection($true, $false)
+    $inheritance = [Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
+    $security.SetOwner($User)
+    $security.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+        $User, 'FullControl', $inheritance, 'None', 'Allow'))
+    Set-Acl -LiteralPath $Path -AclObject $security
+    $actual = Get-Acl -LiteralPath $Path
+    $rules = @($actual.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))
+    if (!$actual.AreAccessRulesProtected -or $rules.Count -ne 1 -or $rules[0].IdentityReference -ne $User) {
+        Stop-TiitInstall 'Не удалось ограничить доступ к резервной папке текущим пользователем.'
+    }
+}
+
+function Invoke-TiitReset([string]$Root, [switch]$RemoveTiit, [switch]$ResumeSync) {
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    try { $resetUser = $identity.User; $resetOwners = @($resetUser, $identity.Owner) } finally { $identity.Dispose() }
+    $localData = [IO.Path]::GetFullPath($env:LOCALAPPDATA)
+    $root = [IO.Path]::GetFullPath($Root)
+    $key = Get-TiitUninstallKey
+    $ownerPath = Join-Path $root 'install-owner'
+    $lockPath = Join-Path $root 'install.lock'
+    $statePath = Join-Path $root 'launch.json'
+    foreach ($path in @($ownerPath, $lockPath, $statePath)) {
+        Assert-TiitResetPath $path $false
+        if (!(Test-Path -LiteralPath $path -PathType Leaf)) {
+            Stop-TiitInstall 'Установку Hermes TIIT не удалось подтвердить. Сначала выполните переустановку с сохранением данных.'
+        }
+        Assert-TiitResetOwner $path
+    }
+    Assert-TiitResetOwner $root
+    if ([IO.File]::ReadAllText($ownerPath) -cne $script:TiitOrigin) {
+        Stop-TiitInstall 'Папка принадлежит другой установке. Данные не изменены.'
+    }
+    try { $lock = [IO.File]::Open($lockPath, 'Open', 'ReadWrite', 'Delete') }
+    catch [IO.IOException] { Stop-TiitInstall 'Установка Hermes TIIT уже выполняется. Повторите позже.' }
+    $oldHermesHome = $env:HERMES_HOME
+    $script:Scratch = $root
+    try {
+        $registration = Get-TiitResetRegistration $key $root $script:PowerShell
+        $panel = Join-Path $localData 'Hermes-TIIT-Panel'
+        $experience = Join-Path $panel 'experience'
+        $marker = Get-TiitResetMarker $localData
+        if ($ResumeSync) {
+            Assert-TiitResetPath $marker $false
+            Assert-TiitResetOwner $marker
+            if ([IO.File]::ReadAllText($marker) -cne (Get-TiitResetMarkerContent)) {
+                Stop-TiitInstall 'Пауза синхронизации не подтверждена. Файл сохранён без изменений.'
+            }
+            Remove-Item -LiteralPath $marker
+            Write-TiitInstallStatus 'Пауза снята. Откройте пульт для синхронизации личного опыта.'
+            return
+        }
+
+        $state = [IO.File]::ReadAllText($statePath) | ConvertFrom-Json
+        $checkout = (Get-TiitLaunchDirectory $state.checkout 'checkout').TrimEnd('\', '/')
+        Assert-TiitResetPath $checkout $true
+        $managedCheckout = Join-Path $root 'app'
+        if ((Test-TiitResetWithin $checkout $root) -and $checkout -ne $managedCheckout) {
+            Stop-TiitInstall 'Источник профиля конфликтует с папкой установки.'
+        }
+        $env:HERMES_HOME = Get-TiitLaunchDirectory $state.hermesHome 'hermesHome' -Optional
+        if ($env:HERMES_HOME) { Assert-TiitResetPath $env:HERMES_HOME $true }
+        $hermesBin = Get-TiitLaunchDirectory $state.hermesBin 'hermesBin'
+        $script:Hermes = Join-Path $hermesBin 'hermes.exe'
+        Assert-TiitResetPath $script:Hermes $false
+        $gitDirectory = Get-TiitLaunchDirectory $state.gitDirectory 'gitDirectory' -Optional
+        if (!$gitDirectory) { $gitDirectory = Get-TiitHermesGitPath (Get-TiitLaunchDirectory $state.managedHermesInstallDirectory 'managedHermesInstallDirectory' -Optional) }
+        $script:Git = if ($gitDirectory) { Join-Path $gitDirectory 'git.exe' } else { Get-TiitApplication 'git' }
+        Assert-TiitResetPath $script:Git $false
+        if (!(Test-Path -LiteralPath $script:Hermes -PathType Leaf) -or !(Test-Path -LiteralPath $script:Git -PathType Leaf)) {
+            Stop-TiitInstall 'Нужны рабочие Hermes и Git из регистрации этой установки.'
+        }
+        $script:PublicGitEnvironment['GIT_OPTIONAL_LOCKS'] = '0'
+        $script:PublicGitEnvironment['GIT_CONFIG_COUNT'] = '4'
+        $script:PublicGitEnvironment['GIT_CONFIG_KEY_3'] = 'core.fsmonitor'
+        $script:PublicGitEnvironment['GIT_CONFIG_VALUE_3'] = 'false'
+        Assert-TiitCheckout $checkout
+        if (!(Test-TiitPublishedSupport $checkout)) { Stop-TiitInstall 'Источник профиля не поддерживает обслуживание Hermes TIIT.' }
+        $profile = Get-TiitResetProfile $checkout
+        $profilesDirectory = Split-Path -Parent $profile
+        $journal = Join-Path $profilesDirectory '.tiit-update-pending'
+        Assert-TiitResetPath $journal $true
+        if (Test-Path -LiteralPath $journal) { Stop-TiitInstall 'Сначала завершите начатое обновление профиля tiit.' }
+        $tombstone = Join-Path $profilesDirectory '.deleted\tiit'
+        Assert-TiitResetPath $tombstone $true
+        if (Test-Path -LiteralPath $tombstone) { Stop-TiitInstall 'Hermes хранит незавершённое удаление tiit. Восстановите профиль перед повтором.' }
+        Assert-TiitResetIdle $profile $checkout
+
+        $privateStore = Join-Path $experience 'repo'
+        $syncLockPath = Join-Path $experience 'sync.lock'
+        Assert-TiitResetPath $privateStore $true
+        Assert-TiitResetPath $syncLockPath $false
+        if (Test-Path -LiteralPath $syncLockPath) {
+            try { $syncLock = [IO.File]::Open($syncLockPath, 'Open', 'ReadWrite', 'None'); $syncLock.Dispose() }
+            catch [IO.IOException] { Stop-TiitInstall 'Дождитесь завершения синхронизации личного опыта.' }
+        }
+        if (Test-Path -LiteralPath $privateStore) {
+            Assert-TiitResetPath (Join-Path $privateStore '.git') $true
+            if (((Get-TiitGitText @('-C', $privateStore, 'rev-parse', '--show-toplevel')) -replace '/', '\') -ne $privateStore -or
+                (Get-TiitGitText @('-C', $privateStore, 'config', '--local', '--get-all', 'remote.origin.url')) -cne
+                    'https://github.com/TIgranprogram/hermes-tiit-experience.git') {
+                Stop-TiitInstall 'Локальное хранилище опыта принадлежит другому репозиторию.'
+            }
+        }
+        $items = @(
+            [pscustomobject]@{ Path = $profile; Slot = 'profile'; Directory = $true }
+            [pscustomobject]@{ Path = Join-Path $panel 'projects.json'; Slot = 'projects.json'; Directory = $false }
+            [pscustomobject]@{ Path = Join-Path $panel 'model-choice.json'; Slot = 'model-choice.json'; Directory = $false }
+            [pscustomobject]@{ Path = $experience; Slot = 'experience'; Directory = $true }
+        )
+        if ($RemoveTiit) {
+            $items += @(Get-TiitResetIntegrationFiles $root (Get-TiitProgramsDirectory) (Get-TiitDesktopDirectory) $script:PowerShell |
+                Where-Object Path -ne $lockPath)
+            if (Test-Path -LiteralPath $managedCheckout) {
+                Assert-TiitResetPath (Join-Path $managedCheckout '.git') $true
+                if ($managedCheckout -ne $checkout) { Assert-TiitCheckout $managedCheckout }
+                $items += [pscustomobject]@{ Path = $managedCheckout; Slot = 'app'; Directory = $true }
+            }
+            foreach ($tool in @{ git = 'cmd\git.exe'; gcm = 'git-credential-manager.exe' }.GetEnumerator()) {
+                $directory = Join-Path $root $tool.Key
+                $entry = Join-Path $directory $tool.Value
+                Assert-TiitResetPath $entry $false
+                if (Test-Path -LiteralPath $directory) {
+                    if (!(Test-Path -LiteralPath $entry -PathType Leaf)) { Stop-TiitInstall 'В папке зависимости найдены файлы неизвестной установки.' }
+                    $items += [pscustomobject]@{ Path = $directory; Slot = $tool.Key; Directory = $true }
+                }
+            }
+            $activeProfile = Join-Path (Split-Path -Parent $profilesDirectory) 'active_profile'
+            Assert-TiitResetPath $activeProfile $false
+            if ((Test-Path -LiteralPath $activeProfile) -and [IO.File]::ReadAllText($activeProfile).Trim() -ceq 'tiit') {
+                $items += [pscustomobject]@{ Path = $activeProfile; Slot = 'active_profile'; Directory = $false }
+            }
+        }
+        Assert-TiitResetProjects (Join-Path $panel 'projects.json') $items
+
+        $backupRoot = Join-Path $localData 'Hermes-TIIT-Backups'
+        Assert-TiitResetPath $backupRoot $true
+        for ($ancestor = $backupRoot; $ancestor; $ancestor = Split-Path -Parent $ancestor) {
+            if ((Get-Item -LiteralPath (Join-Path $ancestor '.git') -Force -ErrorAction SilentlyContinue) -or
+                ((Test-Path -LiteralPath (Join-Path $ancestor 'objects') -PathType Container) -and
+                    (Test-Path -LiteralPath (Join-Path $ancestor 'HEAD') -PathType Leaf) -and
+                    (Test-Path -LiteralPath (Join-Path $ancestor 'config') -PathType Leaf))) {
+                Stop-TiitInstall 'Резервная папка оказалась внутри репозитория Git.'
+            }
+        }
+        if (Test-Path -LiteralPath $backupRoot) { Assert-TiitResetOwner $backupRoot }
+        $existing = @(
+            foreach ($item in $items) {
+                Assert-TiitResetPath $item.Path $item.Directory
+                if ((Test-TiitResetWithin $backupRoot $item.Path) -or (Test-TiitResetWithin $item.Path $backupRoot) -or
+                    [IO.Path]::GetPathRoot($item.Path) -ne [IO.Path]::GetPathRoot($backupRoot)) {
+                    Stop-TiitInstall 'Для безопасного перемещения нужна резервная папка на том же диске вне исходных данных.'
+                }
+                if (Test-Path -LiteralPath $item.Path) { $item }
+            }
+        )
+        $backup = Join-Path $backupRoot ((Get-Date -Format 'yyyyMMdd-HHmmss') + '-' + [guid]::NewGuid().ToString('N'))
+        Write-TiitInstallStatus 'Проверяю локальные данные и создаю резервную копию Hermes TIIT.'
+        New-TiitResetBackup $backup $resetUser
+        $copies = Join-Path $backup 'copy'
+        $originals = Join-Path $backup 'originals'
+        [void][IO.Directory]::CreateDirectory($copies)
+        [void][IO.Directory]::CreateDirectory($originals)
+        $receiptPath = Join-Path $backup 'restore.clixml'
+        @{ Paths = $existing; Registry = if ($RemoveTiit) { $key }; RegistryValues = if ($RemoveTiit) { $registration } } |
+            Export-Clixml -LiteralPath $receiptPath -Depth 6
+        [void](Import-Clixml -LiteralPath $receiptPath)
+        $fingerprints = @{}
+        foreach ($item in $existing) {
+            $copyPath = Join-Path $copies $item.Slot
+            $fingerprints[$item.Slot] = Get-TiitResetFingerprint $item.Path $item.Directory $copyPath
+            if ((Get-TiitResetFingerprint $copyPath $item.Directory -VerifyContentOnly) -cne $fingerprints[$item.Slot]) {
+                Stop-TiitInstall 'Резервная копия не прошла проверку. Исходные данные сохранены.'
+            }
+        }
+        Write-TiitInstallStatus "Резервная копия Hermes TIIT: $backup"
+
+        $moved = New-Object 'Collections.Generic.List[object]'
+        $registryRemoved = $false
+        $profileInstallStarted = $false
+        $markerCreated = $false
+        try {
+            Assert-TiitResetIdle $profile $checkout
+            Assert-TiitCheckout $checkout
+            foreach ($item in $existing) {
+                if ((Get-TiitResetFingerprint $item.Path $item.Directory) -cne $fingerprints[$item.Slot]) {
+                    Stop-TiitInstall 'Данные изменились во время резервирования. Закройте Hermes и повторите.'
+                }
+                Move-TiitResetItem $item.Path (Join-Path $originals $item.Slot) $item.Directory
+                $moved.Add($item)
+            }
+            if ($RemoveTiit) {
+                [void](Get-TiitResetRegistration $key $root $script:PowerShell)
+                Remove-Item -LiteralPath $key
+                $registryRemoved = $true
+                Move-TiitResetItem $lockPath (Join-Path $originals 'install.lock') $false
+                Write-TiitInstallStatus 'Hermes TIIT удалён. Профиль и данные пульта сохранены в резервной папке.'
+            } else {
+                Assert-TiitResetPath $marker $false
+                if (Test-Path -LiteralPath $experience) { Stop-TiitInstall 'Хранилище опыта изменилось во время установки.' }
+                [void][IO.Directory]::CreateDirectory((Split-Path -Parent $marker))
+                $markerCreated = $true
+                $markerStream = [IO.File]::Open($marker, 'CreateNew', 'Write', 'None')
+                try {
+                    $content = $script:Utf8.GetBytes((Get-TiitResetMarkerContent))
+                    $markerStream.Write($content, 0, $content.Length)
+                } finally { $markerStream.Dispose() }
+                if ((Get-TiitGitText @('-C', $checkout, 'ls-files', '--error-unmatch', '--', 'setup.ps1')) -cne 'setup.ps1') {
+                    Stop-TiitInstall 'Исходный установщик профиля не подтверждён.'
+                }
+                $profileInstallStarted = $true
+                Add-TiitPath (Split-Path -Parent $script:Git)
+                Add-TiitPath $hermesBin
+                $result = Invoke-TiitProcess $script:PowerShell @(
+                    '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $checkout 'setup.ps1'), '-Action', 'Install'
+                ) 120 $script:PublicGitEnvironment
+                if ($result.Code -ne 0) { Stop-TiitInstall 'Hermes не смог создать чистый профиль tiit.' $result.Code }
+                if ((Get-TiitResetProfile $checkout) -ne $profile) { Stop-TiitInstall 'Hermes создал профиль по другому пути.' }
+                Write-TiitInstallStatus 'Чистый профиль tiit создан. Прежние данные в резерве. Возобновить синхронизацию можно отдельным действием в мастере.'
+            }
+        } catch {
+            $failure = $_
+            $rollbackFailed = $false
+            if ($profileInstallStarted -and (Test-Path -LiteralPath $profile)) {
+                try {
+                    if ((Get-TiitResetProfile $checkout) -ne $profile) { throw 'Профиль занял другой источник.' }
+                    Move-TiitResetItem $profile (Join-Path $backup 'failed-profile') $true
+                } catch { $rollbackFailed = $true }
+            }
+            if ($markerCreated) {
+                try { Move-TiitResetItem $experience (Join-Path $backup 'failed-experience') $true }
+                catch { $rollbackFailed = $true }
+            }
+            for ($index = $moved.Count - 1; $index -ge 0; $index--) {
+                $item = $moved[$index]
+                try { Move-TiitResetItem (Join-Path $originals $item.Slot) $item.Path $item.Directory }
+                catch { $rollbackFailed = $true }
+            }
+            if ($registryRemoved) {
+                try { Restore-TiitResetRegistration $key $registration }
+                catch { $rollbackFailed = $true }
+            }
+            if ($rollbackFailed) { Stop-TiitInstall "Автоматический откат не завершился. Проверьте резервную копию: $backup" }
+            Write-TiitInstallStatus 'Изменения отменены. Исходные данные возвращены на место.'
+            throw $failure
+        }
+    } finally {
+        $env:HERMES_HOME = $oldHermesHome
+        $lock.Dispose()
+    }
+}
+
+function Invoke-TiitInstaller([switch]$Repair, [switch]$CleanInstall, [switch]$RemoveTiit, [switch]$ConfirmDataRemoval,
+    [switch]$ResumeSync) {
     $ErrorActionPreference = 'Stop'
     $ProgressPreference = 'SilentlyContinue'
     if ([Console]::IsOutputRedirected) { [Console]::OutputEncoding = $script:Utf8 }
@@ -401,6 +781,10 @@ function Invoke-TiitInstaller([switch]$Repair) {
     $fallback = 'Установка не завершена. Проверьте локальные файлы и повторите запуск.'
     $unsupported = 'Опубликованная ветка main ещё не содержит поддержку установщика. Повторите после публикации совместимого выпуска.'
     try {
+        if ((@($Repair, $CleanInstall, $RemoveTiit, $ResumeSync) | Where-Object { $_ } | Measure-Object).Count -gt 1 -or
+            [bool]$ConfirmDataRemoval -ne ($CleanInstall -or $RemoveTiit)) {
+            Stop-TiitInstall 'Выберите один режим. Сброс и удаление требуют отдельного подтверждения.'
+        }
         $script:PowerShell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
         $script:PublicGitEnvironment = @{
             GIT_CONFIG_COUNT = '3'
@@ -418,6 +802,11 @@ function Invoke-TiitInstaller([switch]$Repair) {
         }
         if (!$env:LOCALAPPDATA) { $env:LOCALAPPDATA = Get-TiitWindowsLocalDataDirectory }
         $root = Join-Path $env:LOCALAPPDATA 'Programs\Hermes-TIIT'
+        if ($CleanInstall -or $RemoveTiit -or $ResumeSync) {
+            $fallback = 'Не удалось безопасно выполнить обслуживание. Проверьте профиль, ярлыки и доступ к локальным данным.'
+            Invoke-TiitReset $root -RemoveTiit:$RemoveTiit -ResumeSync:$ResumeSync
+            return 0
+        }
         Assert-TiitPlainEntry (Split-Path -Parent $root) $true
         Assert-TiitPlainEntry $root $true
         [void][IO.Directory]::CreateDirectory($root)
@@ -535,4 +924,7 @@ $script:PayloadDirectory = if (Test-Path -LiteralPath (Join-Path $PSScriptRoot '
     else { Join-Path $PSScriptRoot 'packaging' }
 . (Join-Path $script:PayloadDirectory 'Launch.ps1')
 . (Join-Path $script:PayloadDirectory 'DesktopShortcut.ps1')
-if ($MyInvocation.InvocationName -ne '.') { exit (Invoke-TiitInstaller -Repair:$Repair) }
+. (Join-Path $script:PayloadDirectory 'Uninstall.ps1')
+if ($MyInvocation.InvocationName -ne '.') {
+    exit (Invoke-TiitInstaller -Repair:$Repair -CleanInstall:$CleanInstall -RemoveTiit:$RemoveTiit -ConfirmDataRemoval:$ConfirmDataRemoval -ResumeSync:$ResumeSync)
+}

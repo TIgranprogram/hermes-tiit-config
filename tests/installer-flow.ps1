@@ -213,6 +213,10 @@ Remove-TiitIntegration $Root $Key $Programs $Desktop
         $script:VersionDetails = ' (fixture)'
         $script:PythonExists = $true
         $script:ProfileSource = ''
+        $script:ResetProfile = $null
+        $script:CleanInstallCode = 0
+        $script:PrivateStore = $null
+        $script:PrivateStoreOrigin = 'https://github.com/TIgranprogram/hermes-tiit-experience.git'
         $script:InterruptedProfile = $null
         $script:ForeignOrigin = $false
         $script:Dirty = $false
@@ -229,6 +233,7 @@ Remove-TiitIntegration $Root $Key $Programs $Desktop
         $script:ReportedRevision = $script:FixtureRevision
         $script:UseWindowsIntegration = $false
         $script:Calls = New-Object 'Collections.Generic.List[string]'
+        $script:StatusMessages = New-Object 'Collections.Generic.List[string]'
         New-TiitFixtureFile $script:FixtureGit
     }
 
@@ -272,6 +277,11 @@ Remove-TiitIntegration $Root $Key $Programs $Desktop
                 return @{ Code = 0; Text = "Hermes Agent v$($script:Version)$($script:VersionDetails)`nInstall directory: $env:HERMES_HOME\hermes-agent" }
             }
             if ($Arguments[2] -eq '--help') { return @{ Code = 0; Text = "usage: hermes profile $($Arguments[1]) --yes" } }
+            if ($script:ResetProfile -and $Arguments[0] -eq 'profile') {
+                if ($Arguments[1] -in 'show', 'info' -and (Test-Path -LiteralPath $script:ResetProfile)) {
+                    return @{ Code = 0; Text = "Path: $script:ResetProfile`nSource: $script:ProfileSource" }
+                }
+            }
             if ($script:InterruptedProfile) {
                 if ($Arguments[1] -eq 'show') { return @{ Code = 0; Text = "Path: $script:InterruptedProfile" } }
                 if ($Arguments[1] -eq 'info') { return @{ Code = 1; Text = 'Profile manifest unavailable.' } }
@@ -297,6 +307,20 @@ Remove-TiitIntegration $Root $Key $Programs $Desktop
                 return @{ Code = $script:UpdateCode; Text = ('{"ok":true,"revision":"' + $script:ReportedRevision + '"}') }
             }
             if ($Arguments[5] -like '*setup.ps1') {
+                if ($Arguments[6] -eq '-Action') {
+                    $script:Calls.Add('clean-profile-install')
+                    Assert-TiitFixture ($Arguments[5] -ceq (Join-Path $script:ProfileSource 'setup.ps1') -and
+                        $Arguments[7] -ceq 'Install') 'Clean install did not use setup from the verified checkout.'
+                    Assert-TiitFixture (!(Test-Path -LiteralPath $script:ResetProfile)) 'Clean install reached setup with the old profile still active.'
+                    foreach ($path in $script:ResetPanelData[0], $experienceFile) {
+                        Assert-TiitFixture (!(Test-Path -LiteralPath $path)) 'Clean install reached setup with old panel data still active.'
+                    }
+                    Assert-TiitFixture (Test-Path -LiteralPath (Get-TiitResetMarker $env:LOCALAPPDATA) -PathType Leaf) 'Clean profile creation started before the synchronization pause.'
+                    New-TiitFixtureFile (Join-Path $script:ResetProfile 'config.yaml') 'fresh fixture config'
+                    New-TiitFixtureFile (Join-Path $script:ResetProfile 'distribution.yaml') 'name: tiit'
+                    New-TiitFixtureFile (Join-Path $script:ResetProfile '.tiit-experience-launch.json') '{}'
+                    return @{ Code = $script:CleanInstallCode; Text = 'CANARY-CREDENTIAL' }
+                }
                 $script:Calls.Add('repair')
                 Assert-TiitFixture ($Arguments.Count -eq 7 -and $Arguments[6] -ceq '-Update' -and
                     $Arguments[5] -ceq (Join-Path $script:ProfileSource 'setup.ps1')) 'Repair did not call the active checkout setup with -Update.'
@@ -328,6 +352,7 @@ Remove-TiitIntegration $Root $Key $Programs $Desktop
                         return @{ Code = 0; Text = $directory }
                     }
                     { $_ -in 'config', 'remote' } {
+                        if ($directory -eq $script:PrivateStore) { return @{ Code = 0; Text = $script:PrivateStoreOrigin } }
                         if ($script:ForeignOrigin) { return @{ Code = 0; Text = 'https://github.com/example/not-tiit.git' } }
                         return @{ Code = 0; Text = $script:TiitOrigin }
                     }
@@ -356,6 +381,7 @@ Remove-TiitIntegration $Root $Key $Programs $Desktop
     function Write-TiitInstallStatus([string]$Message) {
         Assert-TiitFixture ($Message -notmatch 'CANARY-CREDENTIAL') 'A raw process or exception escaped into the log.'
         $script:LastMessage = $Message
+        $script:StatusMessages.Add($Message)
     }
 
     Reset-TiitFixture 'new-install'
@@ -537,7 +563,201 @@ Remove-TiitIntegration $Root $Key $Programs $Desktop
         (Test-Path -LiteralPath $script:FixtureRegistry) -and
         (Test-Path -LiteralPath (Join-Path $testPrograms 'Hermes TIIT.lnk'))) 'Reinstall after removal did not reuse the existing checkout and restore registration.'
     Assert-TiitFixture (((Get-FileHash -LiteralPath $preservedFiles).Hash -join ',') -ceq $originalHashes) 'Maintenance or removal changed personal fixture files.'
-    Write-Output 'Installer checks passed: fresh install, repair, retry, removal and reinstall, lock, managed dependencies, conflicts, legacy upgrade, exit codes, and Windows integration.'
+    function Get-TiitResetFixtureSnapshot {
+        $files = foreach ($directory in $env:LOCALAPPDATA, $testPrograms, $testDesktop) {
+            Get-ChildItem -LiteralPath $directory -Recurse -Force -File |
+                Where-Object { !$_.FullName.StartsWith($resetBackups + '\', [StringComparison]::OrdinalIgnoreCase) } |
+                Sort-Object FullName | ForEach-Object { '{0} {1}' -f $_.FullName, (Get-FileHash -LiteralPath $_.FullName).Hash }
+        }
+        $registration = Get-Item -LiteralPath $script:FixtureRegistry
+        $values = $registration.GetValueNames() | Sort-Object | ForEach-Object {
+            '{0} {1}' -f $_, $registration.GetValue($_)
+        }
+        return (@($files) + @($values)) -join "`n"
+    }
+
+    # Keep workstation processes outside the fixture. The gateway check below uses this
+    # test process as a live PID and covers the real preflight without stopping a process.
+    function Get-CimInstance([string]$ClassName, [string]$Filter) {
+        Assert-TiitFixture ($ClassName -ceq 'Win32_Process' -and $Filter -match '^SessionId=\d+$') 'Unexpected process enumeration in the reset fixture.'
+    }
+
+    $script:ResetProfile = Join-Path $env:HERMES_HOME 'profiles\tiit'
+    New-TiitFixtureFile (Join-Path $script:ResetProfile 'distribution.yaml') 'name: tiit'
+    $script:ResetPanelData = @(
+        (Join-Path $env:LOCALAPPDATA 'Hermes-TIIT-Panel\projects.json')
+        (Join-Path $env:LOCALAPPDATA 'Hermes-TIIT-Panel\experience')
+    )
+    $resetBackups = Join-Path $env:LOCALAPPDATA 'Hermes-TIIT-Backups'
+    $experienceFile = Join-Path $script:ResetPanelData[1] 'state\baseline.json'
+    $script:PrivateStore = Join-Path $script:ResetPanelData[1] 'repo'
+    $privateRepoCanary = Join-Path $script:PrivateStore '.git\fixture.txt'
+    New-TiitFixtureFile $privateRepoCanary 'fake private repository metadata'
+    $projectFile = Join-Path $env:LOCALAPPDATA 'actual project\keep.txt'
+    New-TiitFixtureFile $projectFile 'project files stay on disk'
+    $projectRecord = @{ projects = @(@{ path = (Split-Path -Parent $projectFile) }) } | ConvertTo-Json -Depth 4
+    New-TiitFixtureFile $script:ResetPanelData[0] $projectRecord
+    New-TiitFixtureFile $experienceFile 'fake private sync canary'
+    $resetFiles = $preservedFiles + @($script:ResetPanelData[0], $experienceFile, $privateRepoCanary)
+    $resetHashes = @(Get-FileHash -LiteralPath $resetFiles | ForEach-Object Hash)
+    $keptFiles = @($projectFile, $script:FixtureHermes, $script:FixtureGit,
+        (Join-Path $env:HERMES_HOME 'profiles\other\config.yaml'))
+    New-TiitFixtureFile $keptFiles[-1] 'other profile stays intact'
+    $keptHashes = (Get-FileHash -LiteralPath $keptFiles).Hash -join ','
+    $script:Calls.Clear()
+    $resetSnapshot = Get-TiitResetFixtureSnapshot
+    $rejectedModes = @(
+        @{ CleanInstall = $true }
+        @{ RemoveTiit = $true }
+        @{ ConfirmDataRemoval = $true }
+        @{ CleanInstall = $true; RemoveTiit = $true; ConfirmDataRemoval = $true }
+        @{ CleanInstall = $true; Repair = $true; ConfirmDataRemoval = $true }
+        @{ RemoveTiit = $true; Repair = $true; ConfirmDataRemoval = $true }
+    )
+    foreach ($arguments in $rejectedModes) {
+        Assert-TiitFixture ((Invoke-TiitInstaller @arguments) -ne 0) ('Invalid reset flags were accepted: ' + ($arguments.Keys -join ', '))
+    }
+    Assert-TiitFixture ((Get-TiitResetFixtureSnapshot) -ceq $resetSnapshot) 'Declining to confirm a reset changed the existing installation.'
+    $verifiedSource = $script:ProfileSource
+    foreach ($mode in 'CleanInstall', 'RemoveTiit') {
+        $arguments = @{ ConfirmDataRemoval = $true }
+        $arguments[$mode] = $true
+        $script:ProfileSource = (Join-Path $env:LOCALAPPDATA 'foreign checkout')
+        Assert-TiitFixture ((Invoke-TiitInstaller @arguments) -ne 0) "$mode accepted a foreign profile owner."
+        $script:ProfileSource = $verifiedSource
+        $privateOrigin = $script:PrivateStoreOrigin
+        $script:PrivateStoreOrigin = 'https://github.com/example/foreign-experience.git'
+        Assert-TiitFixture ((Invoke-TiitInstaller @arguments) -ne 0) "$mode accepted a foreign experience repository."
+        $script:PrivateStoreOrigin = $privateOrigin
+        $lock = [IO.File]::Open((Join-Path $script:InstallRoot 'install.lock'), 'Open', 'ReadWrite', 'None')
+        try { Assert-TiitFixture ((Invoke-TiitInstaller @arguments) -ne 0) "$mode entered an active installer session." }
+        finally { $lock.Dispose() }
+        $gatewayPidFile = Join-Path $script:ResetProfile 'gateway.pid'
+        New-TiitFixtureFile $gatewayPidFile ([string]$PID)
+        try {
+            $activeSnapshot = Get-TiitResetFixtureSnapshot
+            Assert-TiitFixture ((Invoke-TiitInstaller @arguments) -ne 0 -and
+                (Get-TiitResetFixtureSnapshot) -ceq $activeSnapshot) "$mode changed a profile with an active gateway."
+        } finally { Remove-Item -LiteralPath $gatewayPidFile }
+        New-TiitFixtureFile $resetBackups 'file blocking creation of the backup directory'
+        try {
+            Assert-TiitFixture ((Invoke-TiitInstaller @arguments) -ne 0 -and
+                [IO.File]::ReadAllText($resetBackups) -ceq 'file blocking creation of the backup directory') "$mode proceeded without a usable backup location."
+        } finally { Remove-Item -LiteralPath $resetBackups }
+    }
+    Assert-TiitFixture ((Get-TiitResetFixtureSnapshot) -ceq $resetSnapshot -and
+        !(Test-Path -LiteralPath $resetBackups) -and $script:Calls.Count -eq 0) 'A rejected reset changed the installation or started a mutating command.'
+
+    $linkTarget = Split-Path -Parent $keptFiles[-1]
+    $profileLink = Join-Path $script:ResetProfile 'foreign data link'
+    [void](New-Item -ItemType Junction -Path $profileLink -Target $linkTarget)
+    try {
+        Assert-TiitFixture ((Invoke-TiitInstaller -CleanInstall -ConfirmDataRemoval) -ne 0 -and
+            (Invoke-TiitInstaller -RemoveTiit -ConfirmDataRemoval) -ne 0 -and
+            $script:Calls.Count -eq 0 -and
+            (Get-Item -LiteralPath $profileLink -Force).Attributes.HasFlag([IO.FileAttributes]::ReparsePoint)) 'A reset accepted a linked profile entry.'
+    } finally { [IO.Directory]::Delete($profileLink) }
+    Assert-TiitFixture ((Get-TiitResetFixtureSnapshot) -ceq $resetSnapshot) 'The linked-profile refusal changed fixture data.'
+
+    $script:CleanInstallCode = 37
+    Assert-TiitFixture ((Invoke-TiitInstaller -CleanInstall -ConfirmDataRemoval) -eq 37 -and
+        ($script:Calls -join ',') -ceq 'clean-profile-install') "Clean install did not reach the simulated partial CLI failure: $script:LastMessage"
+    Assert-TiitFixture ((Get-TiitResetFixtureSnapshot) -ceq $resetSnapshot) 'A failed clean install did not restore the old profile, panel data and registration.'
+    $script:Calls.Clear()
+    $script:StatusMessages.Clear()
+    $script:CleanInstallCode = 0
+    Assert-TiitFixture ((Invoke-TiitInstaller -CleanInstall -ConfirmDataRemoval) -eq 0) "Clean install failed: $script:LastMessage"
+    Assert-TiitFixture ([IO.File]::ReadAllText((Join-Path $script:ResetProfile 'config.yaml')) -ceq 'fresh fixture config') 'Clean install did not create a fresh profile.'
+    foreach ($path in $resetFiles | Where-Object { $_ -ne (Join-Path $script:ResetProfile 'config.yaml') }) {
+        Assert-TiitFixture (!(Test-Path -LiteralPath $path)) "Old data is still active after clean install: $path"
+    }
+    Assert-TiitFixture (Test-Path -LiteralPath $script:FixtureRegistry) 'Clean install lost Windows registration.'
+    $syncMarker = Join-Path $script:ResetPanelData[1] 'disabled-hooks\sync-disabled-after-clean-install.txt'
+    Assert-TiitFixture (Test-Path -LiteralPath $syncMarker -PathType Leaf) 'Clean install left automatic private synchronization enabled.'
+    $cleanMarkerBytes = [IO.File]::ReadAllBytes($syncMarker)
+    $archives = @(Get-ChildItem -LiteralPath $resetBackups -Directory)
+    Assert-TiitFixture ($archives.Count -gt 0) 'Clean install left no backup outside Git.'
+    $cleanArchive = @($archives | Where-Object { ($script:StatusMessages -join "`n").Contains($_.FullName) })
+    Assert-TiitFixture ($cleanArchive.Count -eq 1) 'Clean install did not report the path to its verified backup.'
+    $backupAcl = Get-Acl -LiteralPath $cleanArchive[0].FullName
+    $backupRules = @($backupAcl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))
+    Assert-TiitFixture ($backupAcl.AreAccessRulesProtected -and $backupRules.Count -eq 1 -and
+        $backupRules[0].IdentityReference -eq [Security.Principal.WindowsIdentity]::GetCurrent().User) 'Backup ACL does not restrict access to the current user.'
+    $backupHashes = @(Get-ChildItem -LiteralPath (Join-Path $cleanArchive[0].FullName 'copy') -Recurse -Force -File |
+        Get-FileHash | ForEach-Object Hash)
+    foreach ($hash in $resetHashes) {
+        Assert-TiitFixture ($backupHashes -contains $hash) 'Clean install omitted old data from the local backup.'
+    }
+
+    New-TiitFixtureFile $syncMarker 'foreign marker'
+    Assert-TiitFixture ((Invoke-TiitInstaller -ResumeSync) -ne 0 -and
+        [IO.File]::ReadAllText($syncMarker) -ceq 'foreign marker') 'Resuming synchronization removed a foreign marker.'
+    [IO.File]::WriteAllBytes($syncMarker, $cleanMarkerBytes)
+    $beforeResumeCalls = $script:Calls.Count
+    Assert-TiitFixture ((Invoke-TiitInstaller -ResumeSync) -eq 0 -and !(Test-Path -LiteralPath $syncMarker) -and
+        $script:Calls.Count -eq $beforeResumeCalls) 'Resuming synchronization did not remove the clean-install marker locally.'
+
+    $foreignShortcut = Join-Path $testPrograms 'Other application.lnk'
+    [HermesTiit.WindowsShortcuts]::Write($foreignShortcut, $shell, '-NoExit', $testPrograms, 'Other application')
+    $otherShortcutHash = (Get-FileHash -LiteralPath $foreignShortcut).Hash
+    New-TiitFixtureFile $script:ResetPanelData[0] 'projects registered after clean install'
+    $newProfileHash = (Get-FileHash -LiteralPath (Join-Path $script:ResetProfile 'config.yaml')).Hash
+    $newProjectListHash = (Get-FileHash -LiteralPath $script:ResetPanelData[0]).Hash
+    $script:Calls.Clear()
+    $ownedPanelShortcut = Join-Path $testPrograms 'Hermes TIIT.lnk'
+    $ownedShortcutBytes = [IO.File]::ReadAllBytes($ownedPanelShortcut)
+    [HermesTiit.WindowsShortcuts]::Write($ownedPanelShortcut, $shell, '-NoExit', $testPrograms, 'Other application')
+    try {
+        $foreignShortcutSnapshot = Get-TiitResetFixtureSnapshot
+        Assert-TiitFixture ((Invoke-TiitInstaller -RemoveTiit -ConfirmDataRemoval) -ne 0 -and
+            (Get-TiitResetFixtureSnapshot) -ceq $foreignShortcutSnapshot) 'Full removal changed a conflicting shortcut or other installation data.'
+    } finally { [IO.File]::WriteAllBytes($ownedPanelShortcut, $ownedShortcutBytes) }
+
+    $beforeRemoval = Get-TiitResetFixtureSnapshot
+    $realMoveResetItem = ${function:Move-TiitResetItem}
+    $script:RemovalFaultReached = $false
+    function Move-TiitResetItem([string]$Source, [string]$Destination, [bool]$Directory) {
+        if ($Source -ceq (Join-Path $script:InstallRoot 'install.lock')) {
+            $script:RemovalFaultReached = $true
+            throw [IO.IOException]::new('CANARY-CREDENTIAL')
+        }
+        & $realMoveResetItem $Source $Destination $Directory
+    }
+    try {
+        Assert-TiitFixture ((Invoke-TiitInstaller -RemoveTiit -ConfirmDataRemoval) -ne 0 -and
+            $script:RemovalFaultReached -and (Get-TiitResetFixtureSnapshot) -ceq $beforeRemoval) "Full removal did not roll back after an injected move failure: $script:LastMessage"
+    } finally { Set-Item Function:\Move-TiitResetItem -Value $realMoveResetItem }
+
+    $script:StatusMessages.Clear()
+    Assert-TiitFixture ((Invoke-TiitInstaller -RemoveTiit -ConfirmDataRemoval) -eq 0) "Full removal failed: $script:LastMessage"
+    foreach ($path in @($script:ResetProfile, $script:ResetPanelData[0], $syncMarker, $script:ManagedCheckout, $script:FixtureRegistry,
+        (Join-Path $script:InstallRoot 'Launch.ps1'), (Join-Path $script:InstallRoot 'install.lock'),
+        $loginLink, $desktopLink, $ownedPanelShortcut)) {
+        Assert-TiitFixture (!(Test-Path -LiteralPath $path)) "Full removal left an owned component active: $path"
+    }
+    $removalArchive = @(Get-ChildItem -LiteralPath $resetBackups -Directory |
+        Where-Object { ($script:StatusMessages -join "`n").Contains($_.FullName) })
+    Assert-TiitFixture ($removalArchive.Count -eq 1) 'Full removal did not report the path to its verified backup.'
+    $backupHashes = @(Get-ChildItem -LiteralPath (Join-Path $removalArchive[0].FullName 'copy') -Recurse -Force -File |
+        Get-FileHash | ForEach-Object Hash)
+    Assert-TiitFixture ($backupHashes -contains $newProfileHash -and $backupHashes -contains $newProjectListHash) 'Full removal did not back up the profile and project list.'
+    Assert-TiitFixture ((Get-FileHash -LiteralPath $foreignShortcut).Hash -eq $otherShortcutHash -and
+        ((Get-FileHash -LiteralPath $keptFiles).Hash -join ',') -ceq $keptHashes) 'A reset changed another profile, shortcut, project folder or shared dependency.'
+
+    Reset-TiitFixture 'remove-external-checkout'
+    New-TiitFixtureFile $script:FixtureHermes
+    $script:ProfileSource = Join-Path $env:LOCALAPPDATA 'external checkout'
+    New-TiitFixtureCheckout $script:ProfileSource
+    $script:ResetProfile = Join-Path $env:HERMES_HOME 'profiles\tiit'
+    New-TiitFixtureFile (Join-Path $script:ResetProfile 'distribution.yaml') 'name: tiit'
+    $script:UseWindowsIntegration = $true
+    Assert-TiitFixture ((Invoke-TiitInstaller) -eq 0) "External checkout fixture registration failed: $script:LastMessage"
+    $externalCanary = Join-Path $script:ProfileSource 'update.ps1'
+    $externalHash = (Get-FileHash -LiteralPath $externalCanary).Hash
+    Assert-TiitFixture ((Invoke-TiitInstaller -RemoveTiit -ConfirmDataRemoval) -eq 0) "Full removal with an external checkout failed: $script:LastMessage"
+    Assert-TiitFixture (!(Test-Path -LiteralPath $script:ResetProfile) -and !(Test-Path -LiteralPath $script:FixtureRegistry) -and
+        (Get-FileHash -LiteralPath $externalCanary).Hash -eq $externalHash) 'Full removal did not preserve the external checkout.'
+    Write-Output 'Installer checks passed: fresh install, repair, retry, removal and reinstall, destructive mode confirmation, conflicts, backup, rollback, clean install, full removal, managed dependencies, legacy upgrade, exit codes, and Windows integration.'
 } finally {
     if (Test-Path -LiteralPath $script:FixtureRegistry) { Remove-Item -LiteralPath $script:FixtureRegistry -Force }
     if (Test-Path -LiteralPath $fixtureRegistryParent) { Remove-Item -LiteralPath $fixtureRegistryParent -Force }

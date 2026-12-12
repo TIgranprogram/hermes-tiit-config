@@ -53,15 +53,48 @@ internal sealed class SetupWindow : Form
         BackColor = SystemColors.Control,
         TabStop = false
     };
+    private readonly TextBox modeDetails = new TextBox
+    {
+        Dock = DockStyle.Fill,
+        Multiline = true,
+        ReadOnly = true,
+        BackColor = SystemColors.Window,
+        TabStop = false,
+        ScrollBars = ScrollBars.Vertical
+    };
+    private readonly TextBox confirmation = new TextBox
+    {
+        Dock = DockStyle.Fill,
+        Multiline = true,
+        ReadOnly = true,
+        BackColor = SystemColors.Window,
+        TabStop = false,
+        ScrollBars = ScrollBars.Vertical,
+        Margin = new Padding(3)
+    };
+    private readonly CheckBox acknowledgeRemoval = new CheckBox
+    {
+        Text = "Я понимаю, что локальные данные будут удалены из активного профиля tiit.",
+        AutoSize = true,
+        Margin = new Padding(3, 10, 3, 3)
+    };
     private readonly LinkLabel openLog = new LinkLabel { Text = "Открыть журнал", AutoSize = true, Dock = DockStyle.Left };
     private readonly RadioButton update = new RadioButton { Text = "Проверить и установить обновления", AutoSize = true };
     private readonly RadioButton repair = new RadioButton { Text = "Переустановить с сохранением данных", AutoSize = true };
+    private readonly RadioButton clean = new RadioButton { Text = "Чистая установка", AutoSize = true };
+    private readonly RadioButton remove = new RadioButton { Text = "Удалить Hermes TIIT", AutoSize = true };
+    private readonly RadioButton resumeSync = new RadioButton { Text = "Возобновить синхронизацию", AutoSize = true };
     private readonly Panel content = new Panel { Dock = DockStyle.Fill, Margin = new Padding(0) };
     private readonly TableLayoutPanel options = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1 };
+    private readonly TableLayoutPanel confirmationPage = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 2 };
     private readonly TableLayoutPanel activity = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1 };
-    private enum Page { Welcome, Running, Failed, Complete }
+    private enum Page { Welcome, Confirm, Running, Failed, Complete }
+    private enum Mode { Install, Update, Repair, Clean, Remove, ResumeSync }
     private Page page;
+    private Page pageBeforeConfirmation;
+    private Mode currentMode;
     private bool maintenance;
+    private bool syncPaused;
     private string lastLog;
 
     public SetupWindow()
@@ -72,8 +105,8 @@ internal sealed class SetupWindow : Form
         Font = new Font("Segoe UI", 9);
         AutoScaleDimensions = new SizeF(96, 96);
         AutoScaleMode = AutoScaleMode.Dpi;
-        ClientSize = new Size(650, 465);
-        MinimumSize = new Size(560, 430);
+        ClientSize = new Size(680, 505);
+        MinimumSize = new Size(630, 510);
         var layout = new TableLayoutPanel
         {
             Dock = DockStyle.Fill,
@@ -106,13 +139,25 @@ internal sealed class SetupWindow : Form
         introduction.Controls.Add(logo, 0, 0);
         introduction.Controls.Add(heading, 1, 0);
 
-        options.RowCount = 3;
+        options.RowCount = 7;
+        options.RowStyles.Add(new RowStyle(SizeType.Absolute, 84));
+        foreach (RadioButton choice in new[] { update, repair, clean, remove, resumeSync })
+        {
+            options.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            choice.CheckedChanged += (sender, args) =>
+            {
+                if (choice.Checked && page == Page.Welcome) UpdateMode();
+            };
+        }
         options.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        options.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        options.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        modeDetails.Margin = new Padding(3, 10, 3, 3);
         options.Controls.Add(description, 0, 0);
         options.Controls.Add(update, 0, 1);
         options.Controls.Add(repair, 0, 2);
+        options.Controls.Add(clean, 0, 3);
+        options.Controls.Add(remove, 0, 4);
+        options.Controls.Add(resumeSync, 0, 5);
+        options.Controls.Add(modeDetails, 0, 6);
 
         activity.RowCount = 3;
         activity.RowStyles.Add(new RowStyle(SizeType.AutoSize));
@@ -124,8 +169,17 @@ internal sealed class SetupWindow : Form
         activity.Controls.Add(progress, 0, 0);
         activity.Controls.Add(messages, 0, 1);
         activity.Controls.Add(openLog, 0, 2);
+        confirmationPage.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        confirmationPage.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        confirmationPage.Controls.Add(confirmation, 0, 0);
+        confirmationPage.Controls.Add(acknowledgeRemoval, 0, 1);
+        acknowledgeRemoval.CheckedChanged += (sender, args) =>
+        {
+            if (page == Page.Confirm) install.Enabled = acknowledgeRemoval.Checked;
+        };
         content.Controls.Add(activity);
         content.Controls.Add(options);
+        content.Controls.Add(confirmationPage);
 
         var navigation = new FlowLayoutPanel
         {
@@ -148,10 +202,26 @@ internal sealed class SetupWindow : Form
         install.Click += async (sender, args) =>
         {
             if (page == Page.Complete) { Close(); return; }
-            if (page == Page.Welcome || page == Page.Failed) await InstallAsync(repair.Checked);
+            if (page == Page.Confirm)
+            {
+                if (acknowledgeRemoval.Checked) await InstallAsync(currentMode);
+                return;
+            }
+            if (page != Page.Welcome && page != Page.Failed) return;
+            if (currentMode == Mode.Clean || currentMode == Mode.Remove)
+            {
+                pageBeforeConfirmation = page;
+                ShowPage(Page.Confirm);
+                return;
+            }
+            await InstallAsync(currentMode);
         };
         back.Click += (sender, args) => ShowPage(Page.Welcome);
-        cancel.Click += (sender, args) => Close();
+        cancel.Click += (sender, args) =>
+        {
+            if (page == Page.Confirm) ShowPage(pageBeforeConfirmation);
+            else Close();
+        };
         openLog.LinkClicked += (sender, args) =>
         {
             if (lastLog == null) return;
@@ -179,43 +249,59 @@ internal sealed class SetupWindow : Form
         bool installed = File.Exists(Path.Combine(location, "install-owner"));
         bool hasProfile = Directory.Exists(profile);
         maintenance = installed || hasProfile;
+        syncPaused = maintenance && File.Exists(Path.Combine(local,
+            @"Hermes-TIIT-Panel\experience\disabled-hooks\sync-disabled-after-clean-install.txt"));
         string found = installed ? "Обнаружена установка Hermes TIIT." :
             hasProfile ? "Обнаружен профиль tiit." : "Будет установлена программа Hermes TIIT.";
         description.Text = found + Environment.NewLine + "Папка программы  " + location +
-            (hasProfile ? Environment.NewLine + "Папка профиля  " + profile : "") +
-            Environment.NewLine + Environment.NewLine +
-            "Настройки, аккаунты, история, проекты и личные навыки сохраняются." +
-            (maintenance ? Environment.NewLine + Environment.NewLine +
-                "Обновление проверит доступную версию." + Environment.NewLine +
-                "Переустановка заново копирует файлы профиля, даже если версия актуальна." :
-                Environment.NewLine + "Установщик добавит ярлыки в меню «Пуск» и на рабочий стол.");
+            (maintenance ? Environment.NewLine + "Папка профиля  " + profile : "");
         if (maintenance) update.Checked = true;
-        update.CheckedChanged += (sender, args) => { if (update.Checked && page == Page.Welcome) UpdateActionButton(); };
-        repair.CheckedChanged += (sender, args) => { if (repair.Checked && page == Page.Welcome) UpdateActionButton(); };
     }
 
     private void ShowPage(Page next)
     {
         page = next;
         bool welcome = page == Page.Welcome;
+        bool confirm = page == Page.Confirm;
         options.Visible = welcome;
-        activity.Visible = !welcome;
+        confirmationPage.Visible = confirm;
+        activity.Visible = !welcome && !confirm;
         progress.Visible = page == Page.Running;
         update.Visible = welcome && maintenance;
         repair.Visible = welcome && maintenance;
+        clean.Visible = welcome && maintenance;
+        remove.Visible = welcome && maintenance;
+        resumeSync.Visible = welcome && syncPaused;
         install.Visible = page != Page.Running;
+        if (confirm) acknowledgeRemoval.Checked = false;
+        install.Enabled = !confirm;
         back.Visible = page == Page.Failed;
-        cancel.Visible = page == Page.Welcome || page == Page.Failed;
+        cancel.Visible = welcome || confirm || page == Page.Failed;
+        AcceptButton = confirm ? cancel : install;
         openLog.Visible = lastLog != null && (page == Page.Failed || page == Page.Complete);
         switch (page)
         {
             case Page.Welcome:
                 heading.Text = maintenance ? "Обслуживание Hermes TIIT" : "Установка Hermes TIIT";
-                UpdateActionButton();
+                UpdateMode();
+                break;
+            case Page.Confirm:
+                heading.Text = currentMode == Mode.Clean ? "Подтвердите чистую установку" : "Подтвердите удаление Hermes TIIT";
+                confirmation.Text = ResetDetails(currentMode) + Environment.NewLine + Environment.NewLine +
+                    "Нажмите «Отмена», чтобы вернуться без запуска операции.";
+                install.Text = currentMode == Mode.Clean ? "Подтвердить чистую установку" : "Подтвердить удаление";
+                cancel.Select();
                 break;
             case Page.Running:
-                heading.Text = repair.Checked ? "Восстановление Hermes TIIT" :
-                    maintenance ? "Обновление Hermes TIIT" : "Установка Hermes TIIT";
+                switch (currentMode)
+                {
+                    case Mode.Update: heading.Text = "Обновление Hermes TIIT"; break;
+                    case Mode.Repair: heading.Text = "Восстановление Hermes TIIT"; break;
+                    case Mode.Clean: heading.Text = "Чистая установка Hermes TIIT"; break;
+                    case Mode.Remove: heading.Text = "Удаление Hermes TIIT"; break;
+                    case Mode.ResumeSync: heading.Text = "Возобновление синхронизации"; break;
+                    default: heading.Text = "Установка Hermes TIIT"; break;
+                }
                 break;
             case Page.Failed:
                 heading.Text = "Работа мастера прервана";
@@ -228,11 +314,57 @@ internal sealed class SetupWindow : Form
         }
     }
 
-    private void UpdateActionButton()
+    private void UpdateMode()
     {
-        install.Text = maintenance
-            ? repair.Checked ? "Переустановить Hermes TIIT" : "Обновить Hermes TIIT"
-            : "Установить Hermes TIIT";
+        const string personalData = "Настройки, аккаунты, история, проекты и личные навыки сохраняются.";
+        currentMode = !maintenance ? Mode.Install : repair.Checked ? Mode.Repair :
+            clean.Checked ? Mode.Clean : remove.Checked ? Mode.Remove :
+            resumeSync.Checked ? Mode.ResumeSync : Mode.Update;
+        switch (currentMode)
+        {
+            case Mode.Update:
+                install.Text = "Обновить Hermes TIIT";
+                modeDetails.Text = "Мастер проверит доступную версию и установит обновление." + Environment.NewLine + personalData;
+                break;
+            case Mode.Repair:
+                install.Text = "Переустановить Hermes TIIT";
+                modeDetails.Text = "Мастер заново применит файлы профиля, даже если версия актуальна." + Environment.NewLine + personalData;
+                break;
+            case Mode.Clean:
+                install.Text = "Продолжить к подтверждению";
+                modeDetails.Text = "Мастер сохранит локальную копию и создаст профиль tiit заново. " +
+                    "Синхронизация личного опыта с GitHub будет приостановлена.";
+                break;
+            case Mode.Remove:
+                install.Text = "Продолжить к подтверждению";
+                modeDetails.Text = "Мастер сохранит локальную копию, затем удалит Hermes TIIT и активный профиль tiit. " +
+                    "Файлы проектов сохранятся.";
+                break;
+            case Mode.ResumeSync:
+                install.Text = "Возобновить синхронизацию";
+                modeDetails.Text = "Мастер разрешит синхронизацию профиля tiit. При следующей синхронизации " +
+                    "личный опыт из приватного репозитория GitHub может вернуться.";
+                break;
+            default:
+                install.Text = "Установить Hermes TIIT";
+                modeDetails.Text = "Мастер добавит ярлыки в меню «Пуск» и на рабочий стол." + Environment.NewLine + personalData;
+                break;
+        }
+    }
+
+    private static string ResetDetails(Mode mode)
+    {
+        return "Мастер создаст и проверит локальную резервную копию и покажет её путь в журнале." +
+            Environment.NewLine +
+            "Из активных папок будут убраны профиль tiit (включая его авторизацию, историю и личные навыки), " +
+            "список проектов и локальные данные синхронизации." + Environment.NewLine +
+            (mode == Mode.Clean
+                ? "Будет создан новый профиль tiit. Для личных подключений может потребоваться повторный вход. " +
+                  "Общие входы Hermes сохранятся. " +
+                  "Синхронизация личного опыта с GitHub останется на паузе, пока вы её не возобновите."
+                : "Будут удалены ярлыки, регистрация в Windows и файлы установки Hermes TIIT.") +
+            Environment.NewLine +
+            "Файлы проектов, другие профили, общая среда Hermes и данные на GitHub сохранятся.";
     }
 
     private static Bitmap LoadLogo()
@@ -322,7 +454,7 @@ internal sealed class SetupWindow : Form
         }
     }
 
-    private async Task InstallAsync(bool repairSelected)
+    private async Task InstallAsync(Mode mode)
     {
         lastLog = null;
         messages.Clear();
@@ -355,7 +487,7 @@ internal sealed class SetupWindow : Form
             log.Write("Распаковка установщика завершена.");
             stage = "Запуск Windows PowerShell";
             log.Write(stage + ".");
-            result = await Task.Run(() => RunBootstrap(workspace, repairSelected, usingFallback, log.Write));
+            result = await Task.Run(() => RunBootstrap(workspace, mode, usingFallback, log.Write));
         }
         catch (Exception error)
         {
@@ -434,14 +566,22 @@ internal sealed class SetupWindow : Form
         }
     }
 
-    private static int RunBootstrap(string workspace, bool repairSelected, bool usingFallback, Action<string> write)
+    private static int RunBootstrap(string workspace, Mode mode, bool usingFallback, Action<string> write)
     {
         string shell = Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe");
+        string modeArguments = "";
+        switch (mode)
+        {
+            case Mode.Repair: modeArguments = " -Repair"; break;
+            case Mode.Clean: modeArguments = " -CleanInstall -ConfirmDataRemoval"; break;
+            case Mode.Remove: modeArguments = " -RemoveTiit -ConfirmDataRemoval"; break;
+            case Mode.ResumeSync: modeArguments = " -ResumeSync"; break;
+        }
         var start = new ProcessStartInfo
         {
             FileName = shell,
             Arguments = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"" +
-                Path.Combine(workspace, "install.ps1") + "\"" + (repairSelected ? " -Repair" : ""),
+                Path.Combine(workspace, "install.ps1") + "\"" + modeArguments,
             WorkingDirectory = workspace,
             UseShellExecute = false,
             CreateNoWindow = true,

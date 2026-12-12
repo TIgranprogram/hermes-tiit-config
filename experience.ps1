@@ -841,6 +841,7 @@ function Convert-ExperienceError([string]$Code) {
         '^git-config-changed$|^wrong-' { return 'Настройки приватного клона изменены; он сохранён без сетевой передачи.' }
         '^lock-busy$' { return 'Запрос сохранён; синхронизация уже выполняется и повторится после освобождения блокировки.' }
         '^lock-' { return 'Не удалось получить блокировку приватной синхронизации.' }
+        '^sync-paused$' { return 'Синхронизация после чистой установки приостановлена. Возобновите её в мастере Hermes TIIT.' }
         default { return 'Синхронизация опыта не завершена; локальные данные сохранены.' }
     }
 }
@@ -850,14 +851,21 @@ $message = 'Синхронизация опыта не завершена; ло�
 $errorCode = 'unexpected-error'
 
 try {
-    Initialize-TiitProcessEnvironment
-    $script:Git = Get-Command git -CommandType Application -ErrorAction Stop | Select-Object -First 1
     $localData = $env:LOCALAPPDATA
     if (!$localData) { throw 'local-data-unavailable' }
     $script:ExperienceRoot = Join-Path $localData 'Hermes-TIIT-Panel\experience'
     $script:StorePath = Join-Path $script:ExperienceRoot 'repo'
     $script:StatePath = Join-Path $script:ExperienceRoot 'state'
     $script:PendingPath = Join-Path $script:ExperienceRoot 'pending-sync'
+    $pausedMarker = Join-Path $script:ExperienceRoot 'disabled-hooks\sync-disabled-after-clean-install.txt'
+    Assert-NoReparseAncestors $pausedMarker $localData
+    Assert-NoReparsePoint $pausedMarker -AllowMissing
+    if ((Test-Path -LiteralPath $pausedMarker -PathType Leaf) -and
+        [IO.File]::ReadAllText($pausedMarker) -ceq 'Hermes TIIT: automatic experience sync paused after clean installation (v1).') {
+        throw 'sync-paused'
+    }
+    Initialize-TiitProcessEnvironment
+    $script:Git = Get-Command git -CommandType Application -ErrorAction Stop | Select-Object -First 1
     if (!(Test-Path -LiteralPath $script:ExperienceRoot -PathType Container)) {
         New-Item -ItemType Directory -Path $script:ExperienceRoot -Force | Out-Null
     }
@@ -930,7 +938,7 @@ try {
         'store-dirty','unexpected-store-file','unprepared-changed-file','unprepared-staged-file','store-ahead-or-diverged',
         'store-wrong-branch','store-ff-failed','network-fetch-failed','git-push-failed','push-raced-repeatedly','backend-failed',
         'backend-output-invalid','backend-path-invalid','manifest-invalid','manifest-missing','reparse-point','unsafe-tree',
-        'binary-file-blocked','git-config-changed','git-config-unsafe','git-hooks-unsafe','lock-busy','lock-pending',
+        'binary-file-blocked','git-config-changed','git-config-unsafe','git-hooks-unsafe','sync-paused','lock-busy','lock-pending',
         'state-promote-failed','sync-failed','wrong-origin','unsafe-store-location','local-data-unavailable','git-config-failed','git-status-failed','git-commit-failed','git-stage-failed','clone-failed','checkout-failed','transaction-clone-failed','transaction-checkout-failed','unexpected-error'
     )
     $diagnosticCode = if ($errorCode -in $safeCodes) { $errorCode } else { 'unexpected-error' }
