@@ -19,8 +19,12 @@ function Import-TiitShortcutApi {
 function Test-TiitShortcutPath([string]$Left, [string]$Right) {
     if (!$Left -or !$Right -or ![IO.Path]::IsPathRooted($Left) -or ![IO.Path]::IsPathRooted($Right)) { return $false }
     try {
-        return [string]::Equals([IO.Path]::GetFullPath($Left).TrimEnd('\', '/'),
-            [IO.Path]::GetFullPath($Right).TrimEnd('\', '/'), [StringComparison]::OrdinalIgnoreCase)
+        $leftPath = [IO.Path]::GetFullPath($Left).TrimEnd('\', '/')
+        $rightPath = [IO.Path]::GetFullPath($Right).TrimEnd('\', '/')
+        if ([string]::Equals($leftPath, $rightPath, [StringComparison]::OrdinalIgnoreCase)) { return $true }
+        Import-TiitShortcutApi
+        return [string]::Equals([HermesTiit.WindowsShortcuts]::ExpandShortPath($leftPath),
+            [HermesTiit.WindowsShortcuts]::ExpandShortPath($rightPath), [StringComparison]::OrdinalIgnoreCase)
     } catch { return $false }
 }
 

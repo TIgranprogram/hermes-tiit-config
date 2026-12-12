@@ -3,8 +3,12 @@
 param()
 
 $ErrorActionPreference = 'Stop'
-$testRoot = Join-Path $env:TEMP ('hermes-tiit-update-test-' + [guid]::NewGuid().ToString('N'))
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+. (Join-Path $repoRoot 'packaging/DesktopShortcut.ps1')
+Import-TiitShortcutApi
+# Shell Link COM expands 8.3 paths on hosted Windows runners.
+$tempRoot = [HermesTiit.WindowsShortcuts]::ExpandShortPath([IO.Path]::GetFullPath($env:TEMP)).TrimEnd('\')
+$testRoot = Join-Path $tempRoot ('hermes-tiit-update-test-' + [guid]::NewGuid().ToString('N'))
 $originalPath = $env:PATH
 $originalHermesHome = $env:HERMES_HOME
 $originalHermesLog = $env:HERMES_TEST_LOG
@@ -236,7 +240,7 @@ function Get-TiitDesktopDirectory([string]$DesktopDirectory) { return $env:TIIT_
     Import-TiitShortcutApi
     $shortcut = [HermesTiit.WindowsShortcuts]::Read($desktopShortcut)
     Assert-True ($shortcut.Arguments -ceq ('"{0}"' -f (Join-Path $cloneB 'Hermes-TIIT.vbs')) -and
-        $shortcut.IconPath -eq (Join-Path $cloneB 'assets/Hermes-TIIT.ico')) 'The desktop shortcut points at the wrong checkout or icon.'
+        (Test-TiitShortcutPath $shortcut.IconPath (Join-Path $cloneB 'assets/Hermes-TIIT.ico'))) 'The desktop shortcut points at the wrong checkout or icon.'
     $shortcutHash = (Get-FileHash -LiteralPath $desktopShortcut).Hash
     Assert-True ((Get-Content -LiteralPath (Join-Path $profileB 'SOUL.md') -Raw) -match 'update revision two') 'Profile payload was not refreshed.'
     Assert-True ((Get-FileHash -LiteralPath $localConfig -Algorithm SHA256).Hash -eq $beforeConfig) 'Local config was not preserved.'
@@ -282,7 +286,7 @@ function Get-TiitDesktopDirectory([string]$DesktopDirectory) { return $env:TIIT_
     $env:TIIT_UPDATE_TEST_DESKTOP = $originalTestDesktop
     Remove-Item Env:HERMES_FAIL_NEXT_UPDATE -ErrorAction SilentlyContinue
     $testFull = [IO.Path]::GetFullPath($testRoot)
-    $tempFull = [IO.Path]::GetFullPath($env:TEMP).TrimEnd('\') + '\'
+    $tempFull = $tempRoot + '\'
     if ($testFull.StartsWith($tempFull, [StringComparison]::OrdinalIgnoreCase) -and (Split-Path -Leaf $testFull) -like 'hermes-tiit-update-test-*') {
         Remove-Item -LiteralPath $testFull -Recurse -Force -ErrorAction SilentlyContinue
     }

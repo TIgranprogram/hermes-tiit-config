@@ -2,7 +2,8 @@
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
 . (Join-Path $repo 'packaging/DesktopShortcut.ps1')
-$tempRoot = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\')
+Import-TiitShortcutApi
+$tempRoot = [HermesTiit.WindowsShortcuts]::ExpandShortPath([IO.Path]::GetFullPath([IO.Path]::GetTempPath())).TrimEnd('\')
 $root = Join-Path $tempRoot ('TIIT desktop test ' + [guid]::NewGuid().ToString('N'))
 $oldLocalData = $env:LOCALAPPDATA
 $oldPath = $env:Path
@@ -27,7 +28,7 @@ try {
     Assert-TiitDesktop ((Set-TiitDesktopShortcut -Checkout $checkout -DesktopDirectory $desktop) -eq 'created') 'Portable shortcut was not created.'
     $data = [HermesTiit.WindowsShortcuts]::Read($shortcut)
     Assert-TiitDesktop ($data.Arguments -ceq ('"{0}"' -f (Join-Path $checkout 'Hermes-TIIT.vbs')) -and
-        $data.IconPath -eq $icon -and $data.IconIndex -eq 0) 'Portable link lost its Unicode launcher or icon.'
+        (Test-TiitShortcutPath $data.IconPath $icon) -and $data.IconIndex -eq 0) 'Portable link lost its Unicode launcher or icon.'
     $firstHash = (Get-FileHash -LiteralPath $shortcut).Hash
     Assert-TiitDesktop ((Set-TiitDesktopShortcut -Checkout $checkout -DesktopDirectory $desktop) -eq 'unchanged' -and
         (Get-FileHash -LiteralPath $shortcut).Hash -eq $firstHash) 'Idempotent setup rewrote its own shortcut.'
@@ -37,10 +38,10 @@ try {
     Assert-TiitDesktop ((Set-TiitDesktopShortcut -Checkout $checkout -DesktopDirectory $desktop) -eq 'updated') 'Installed launcher was not selected.'
     $data = [HermesTiit.WindowsShortcuts]::Read($shortcut)
     Assert-TiitDesktop ($data.Arguments.EndsWith(('"{0}"' -f (Join-Path $installRoot 'Launch.ps1'))) -and
-        $data.IconPath -eq $icon) 'Installed launcher upgrade did not retain the available checkout icon.'
+        (Test-TiitShortcutPath $data.IconPath $icon)) 'Installed launcher upgrade did not retain the available checkout icon.'
     Copy-Item -LiteralPath $icon -Destination (Join-Path $installRoot 'Hermes-TIIT.ico')
     Assert-TiitDesktop ((Set-TiitDesktopShortcut -Checkout $checkout -InstallRoot $installRoot -DesktopDirectory $desktop) -eq 'updated' -and
-        [HermesTiit.WindowsShortcuts]::Read($shortcut).IconPath -eq (Join-Path $installRoot 'Hermes-TIIT.ico')) 'Managed shortcut ignored the installed icon.'
+        (Test-TiitShortcutPath ([HermesTiit.WindowsShortcuts]::Read($shortcut).IconPath) (Join-Path $installRoot 'Hermes-TIIT.ico'))) 'Managed shortcut ignored the installed icon.'
     Assert-TiitDesktop ((Remove-TiitDesktopShortcut -InstallRoot $installRoot -DesktopDirectory $desktop) -and
         !(Test-Path -LiteralPath $shortcut)) 'Managed uninstall left its shortcut.'
 
@@ -80,7 +81,7 @@ function Get-TiitDesktopDirectory([string]$DesktopDirectory) { return $env:TIIT_
     & $shell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $fixture 'setup.ps1') -Update
     $fixtureLink = Join-Path $fixtureDesktop 'Hermes TIIT.lnk'
     Assert-TiitDesktop ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $fixtureLink -PathType Leaf) -and
-        [HermesTiit.WindowsShortcuts]::Read($fixtureLink).IconPath -eq (Join-Path $fixture 'assets/Hermes-TIIT.ico')) 'setup.ps1 -Update did not create its shortcut.'
+        (Test-TiitShortcutPath ([HermesTiit.WindowsShortcuts]::Read($fixtureLink).IconPath) (Join-Path $fixture 'assets/Hermes-TIIT.ico'))) 'setup.ps1 -Update did not create its shortcut.'
     Write-Output 'Desktop shortcut creation, migration, ownership and direct update passed.'
 } finally {
     $env:LOCALAPPDATA = $oldLocalData

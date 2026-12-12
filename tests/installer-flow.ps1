@@ -6,6 +6,14 @@ function Assert-TiitFixture([bool]$Condition, [string]$Message) {
     if (!$Condition) { throw $Message }
 }
 
+function Test-TiitSameWindowsPath([string]$Left, [string]$Right) {
+    $normalizedLeft = [HermesTiit.WindowsShortcuts]::ExpandShortPath(
+        [IO.Path]::GetFullPath($Left).Replace('/', '\')).TrimEnd('\')
+    $normalizedRight = [HermesTiit.WindowsShortcuts]::ExpandShortPath(
+        [IO.Path]::GetFullPath($Right).Replace('/', '\')).TrimEnd('\')
+    $normalizedLeft.Equals($normalizedRight, [StringComparison]::OrdinalIgnoreCase)
+}
+
 function New-TiitFixtureFile([string]$File, [string]$Content = '') {
     [void][IO.Directory]::CreateDirectory((Split-Path -Parent $File))
     [IO.File]::WriteAllText($File, $Content, $script:Utf8)
@@ -125,16 +133,17 @@ if (Get-TiitLaunchDirectory $state.hermesHome 'hermesHome' -Optional) { throw 'L
     $links = @(Get-ChildItem -LiteralPath $testPrograms -Filter '*.lnk')
     Assert-TiitFixture ($links.Count -eq 2) 'The real COM registration did not create both shortcuts.'
     $shortcuts = @($links | ForEach-Object { [HermesTiit.WindowsShortcuts]::Read($_.FullName) })
-    Assert-TiitFixture (@($shortcuts | Where-Object TargetPath -ne $shell).Count -eq 0) 'A shortcut has the wrong target.'
+    Assert-TiitFixture (@($shortcuts | Where-Object { !(Test-TiitSameWindowsPath $_.TargetPath $shell) }).Count -eq 0) 'A shortcut has the wrong target.'
     $installedIcon = Join-Path $integrationRoot 'Hermes-TIIT.ico'
     $sourceIcon = Join-Path (Split-Path -Parent $PSScriptRoot) 'assets\Hermes-TIIT.ico'
     Assert-TiitFixture ((Test-Path -LiteralPath $installedIcon -PathType Leaf) -and
         (Get-FileHash -LiteralPath $installedIcon).Hash -eq (Get-FileHash -LiteralPath $sourceIcon).Hash) 'The installer did not embed and install the source icon.'
-    Assert-TiitFixture (@($shortcuts | Where-Object IconPath -cne $installedIcon).Count -eq 0) 'Start Menu shortcuts do not use the installed brand icon.'
+    Assert-TiitFixture (@($shortcuts | Where-Object { !(Test-TiitSameWindowsPath $_.IconPath $installedIcon) }).Count -eq 0) 'Start Menu shortcuts do not use the installed brand icon.'
     Assert-TiitFixture (@($shortcuts | Where-Object WorkingDirectory -cne $integrationRoot).Count -eq 0) 'A shortcut lost its Unicode working directory.'
     $desktopLink = Join-Path $testDesktop 'Hermes TIIT.lnk'
     $desktopShortcut = [HermesTiit.WindowsShortcuts]::Read($desktopLink)
-    Assert-TiitFixture ($desktopShortcut.TargetPath -eq $shell -and $desktopShortcut.IconPath -eq $installedIcon) 'The installer did not create its branded desktop shortcut.'
+    Assert-TiitFixture ((Test-TiitSameWindowsPath $desktopShortcut.TargetPath $shell) -and
+        (Test-TiitSameWindowsPath $desktopShortcut.IconPath $installedIcon)) 'The installer did not create its branded desktop shortcut.'
     $loginLink = Join-Path $testPrograms 'Вход в GitHub — Hermes TIIT.lnk'
     $loginShortcut = [HermesTiit.WindowsShortcuts]::Read($loginLink)
     $launchPath = Join-Path $integrationRoot 'Launch.ps1'

@@ -10,6 +10,16 @@ namespace HermesTiit
     {
         private static readonly Guid ShellLinkClass = new Guid("00021401-0000-0000-C000-000000000046");
 
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+        private static extern uint GetLongPathNameW(string path, StringBuilder longPath, uint capacity);
+
+        public static string ExpandShortPath(string path)
+        {
+            var buffer = new StringBuilder(32768);
+            uint length = GetLongPathNameW(path, buffer, (uint)buffer.Capacity);
+            return length != 0 && length < buffer.Capacity ? buffer.ToString() : path;
+        }
+
         public sealed class Shortcut
         {
             public string TargetPath { get; internal set; }
