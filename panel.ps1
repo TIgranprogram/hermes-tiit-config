@@ -1686,8 +1686,9 @@ $projectFolderCard.SetColumnSpan($projectNote, 3)
 
 # Список подсказок обновлять вручную; актуальный каталог доступен в мастере Hermes.
 $suggestedModels = @{
-    # Офлайн-список DEFAULT_CODEX_MODELS из Hermes 0.23.4; доступность зависит от подписки.
+    # Подсказки из каталога Hermes и каталога активного входа. Доступность зависит от аккаунта.
     'openai-codex' = @(
+        'gpt-6.3-astra', 'gpt-6.2-astra', 'gpt-6-astra', 'gpt-6-astra-900k',
         'gpt-6-sol', 'gpt-6-luna',
         'gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5.6-luna',
         'gpt-5.5', 'gpt-5.4-mini', 'gpt-5.4', 'gpt-5.3-codex-spark'
@@ -1761,7 +1762,7 @@ $modelWizard.AccessibleDescription = @(
     'Для обычного чата после настройки нажмите «Открыть чат».'
 ) -join [Environment]::NewLine
 $modelHint.SetToolTip($modelWizard, $modelWizard.AccessibleDescription)
-$modelHint.SetToolTip($modelId, 'Выберите модель или введите её идентификатор. Чтобы посмотреть список для своего аккаунта, нажмите «Настроить модель…».')
+$modelHint.SetToolTip($modelId, 'Выберите модель или введите её идентификатор. Доступность зависит от аккаунта. Чтобы посмотреть свой список, нажмите «Настроить модель…».')
 $providerPicker.Add_SelectionChangeCommitted({ $providerPicker.Tag = $true; $panelInteraction.UserInteracted = $true })
 $modelId.Add_SelectionChangeCommitted({ $providerPicker.Tag = $true; $panelInteraction.UserInteracted = $true })
 $modelId.Add_TextUpdate({ $providerPicker.Tag = $true; $panelInteraction.UserInteracted = $true })

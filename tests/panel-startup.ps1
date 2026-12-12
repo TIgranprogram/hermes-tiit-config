@@ -637,7 +637,14 @@ function Test-PanelStudySmoke {
             [void][IO.Directory]::CreateDirectory($projectFolder)
             [IO.File]::WriteAllText((Join-Path $projectFolder 'study-fixture.marker'), [guid]::NewGuid().ToString())
             $providerPicker.SelectedIndex = 1
-            $modelId.Text = 'gpt-6-sol'
+            foreach ($astra in 'gpt-6.3-astra', 'gpt-6.2-astra', 'gpt-6-astra', 'gpt-6-astra-900k') {
+                if (!$modelId.Items.Contains($astra)) { throw "Codex model suggestions are missing $astra." }
+            }
+            $modelId.SelectedItem = 'gpt-6.3-astra'
+            if ($modelId.Text -cne 'gpt-6.3-astra' -or $modelId.DropDownStyle -ne 'DropDown' -or
+                $modelHint.GetToolTip($modelId) -notmatch 'зависит от аккаунта') {
+                throw 'The Astra selection, editable model field or account availability guidance is missing.'
+            }
             $smokeState.Study = 1
         }
         1 {
@@ -856,7 +863,7 @@ if ($Action -eq 'StudyProject') {
             argumentIsAbsolute = $argumentIsAbsolute; argumentMatches = $argumentMatches; cwdMatches = $cwdMatches
             provider = $Provider; modelId = $ModelId; yolo = [bool]$Yolo; pause = [bool]$Pause
         }))
-    if (!$cwdMatches -or !$argumentMatches -or $Provider -cne 'openai-codex' -or $ModelId -cne 'gpt-6-sol' -or $Yolo -or !$Pause) { exit 14 }
+    if (!$cwdMatches -or !$argumentMatches -or $Provider -cne 'openai-codex' -or $ModelId -cne 'gpt-6.3-astra' -or $Yolo -or !$Pause) { exit 14 }
     Start-Sleep -Milliseconds 500
     [IO.File]::WriteAllText((Join-Path $env:HERMES_TIIT_PANEL_TEST_ROOT 'study.request'), $ProjectDirectory)
     exit 0
