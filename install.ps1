@@ -1,6 +1,6 @@
 ﻿#requires -Version 5.1
 [CmdletBinding()]
-param()
+param([switch]$Repair)
 
 $script:TiitOrigin = 'https://github.com/TIgranprogram/hermes-tiit-config.git'
 $script:HermesBootstrap = 'https://hermes-agent.nousresearch.com/install.ps1'
@@ -388,7 +388,7 @@ function Register-TiitLaunch([string]$Root, [string]$Checkout) {
     }
 }
 
-function Invoke-TiitInstaller {
+function Invoke-TiitInstaller([switch]$Repair) {
     $ErrorActionPreference = 'Stop'
     $ProgressPreference = 'SilentlyContinue'
     if ([Console]::IsOutputRedirected) { [Console]::OutputEncoding = $script:Utf8 }
@@ -486,6 +486,21 @@ function Invoke-TiitInstaller {
         if (!(Test-TiitPublishedSupport $checkout)) { Stop-TiitInstall $unsupported }
         if ($updateResult.ok -ne $true) { Stop-TiitInstall $fallback }
 
+        if ($Repair) {
+            Write-TiitInstallStatus 'Восстанавливаю файлы профиля tiit из проверенной версии с резервированием.'
+            $fallback = 'Не удалось восстановить профиль tiit. Проверьте состояние клона и повторите восстановление.'
+            Assert-TiitCheckout $checkout
+            $revision = Get-TiitGitText @('-C', $checkout, 'rev-parse', 'HEAD')
+            if ($revision -notmatch '^[0-9a-f]{40,64}$' -or $updateResult.revision -ne $revision -or
+                (Get-TiitGitText @('-C', $checkout, 'ls-files', '--error-unmatch', '--', 'setup.ps1')) -cne 'setup.ps1') {
+                Stop-TiitInstall $fallback
+            }
+            $repaired = Invoke-TiitProcess $script:PowerShell @(
+                '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $checkout 'setup.ps1'), '-Update'
+            ) 90 $script:PublicGitEnvironment
+            if ($repaired.Code -ne 0) { Stop-TiitInstall $fallback $repaired.Code }
+        }
+
         Write-TiitInstallStatus 'Добавляю Hermes TIIT в меню «Пуск» и список приложений Windows.'
         $fallback = 'Профиль подготовлен, но Windows не удалось зарегистрировать ярлык или запись удаления. Повторите установку.'
         Register-TiitLaunch $root $checkout
@@ -520,4 +535,4 @@ $script:PayloadDirectory = if (Test-Path -LiteralPath (Join-Path $PSScriptRoot '
     else { Join-Path $PSScriptRoot 'packaging' }
 . (Join-Path $script:PayloadDirectory 'Launch.ps1')
 . (Join-Path $script:PayloadDirectory 'DesktopShortcut.ps1')
-if ($MyInvocation.InvocationName -ne '.') { exit (Invoke-TiitInstaller) }
+if ($MyInvocation.InvocationName -ne '.') { exit (Invoke-TiitInstaller -Repair:$Repair) }

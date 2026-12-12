@@ -199,6 +199,8 @@ Remove-TiitIntegration $Root $Key $Programs $Desktop
     Assert-TiitFixture (!(Test-Path -LiteralPath (Join-Path $integrationRoot 'Shortcuts.cs'))) 'Windows removal left the installed shortcut helper.'
     Assert-TiitFixture (!(Test-Path -LiteralPath (Join-Path $integrationRoot 'Hermes-TIIT.ico'))) 'Windows removal left the installed brand icon.'
     Assert-TiitFixture ((Test-Path -LiteralPath $integrationCheckout) -and !(Test-Path -LiteralPath (Join-Path $integrationRoot 'Launch.ps1'))) 'Windows removal did not preserve the checkout and remove its integration.'
+    Remove-Item -LiteralPath $foreignPanel
+    $registerWindowsIntegration = ${function:Register-TiitLaunch}
 
     function Reset-TiitFixture([string]$Name) {
         $env:LOCALAPPDATA = Join-Path $fixtureRoot $Name
@@ -221,6 +223,11 @@ Remove-TiitIntegration $Root $Key $Programs $Desktop
         $script:LegacyRemoteSupports = $false
         $script:BootstrapCode = 0
         $script:UpdateCode = 0
+        $script:RepairCode = 0
+        $script:PostUpdateDirty = $false
+        $script:FixtureRevision = 'a' * 40
+        $script:ReportedRevision = $script:FixtureRevision
+        $script:UseWindowsIntegration = $false
         $script:Calls = New-Object 'Collections.Generic.List[string]'
         New-TiitFixtureFile $script:FixtureGit
     }
@@ -252,6 +259,7 @@ Remove-TiitIntegration $Root $Key $Programs $Desktop
         return $file
     }
 
+    $realProcess = ${function:Invoke-TiitProcess}
     function Invoke-TiitProcess([string]$File, [string[]]$Arguments, [int]$Seconds = 35, [hashtable]$Environment = @{},
         [switch]$PortableGitExtractor) {
         Assert-TiitFixture ($Seconds -gt 0) 'A child process has no deadline.'
@@ -285,7 +293,15 @@ Remove-TiitIntegration $Root $Key $Programs $Desktop
                 $script:Calls.Add('updater')
                 Assert-TiitFixture ($Environment['GIT_ALLOW_PROTOCOL'] -eq 'https') 'Updater is missing the restricted public Git environment.'
                 if ($script:LegacyRemoteSupports) { New-TiitFixtureCheckout (Split-Path -Parent $Arguments[5]) }
-                return @{ Code = $script:UpdateCode; Text = '{"ok":true}' }
+                if ($script:PostUpdateDirty) { $script:Dirty = $true }
+                return @{ Code = $script:UpdateCode; Text = ('{"ok":true,"revision":"' + $script:ReportedRevision + '"}') }
+            }
+            if ($Arguments[5] -like '*setup.ps1') {
+                $script:Calls.Add('repair')
+                Assert-TiitFixture ($Arguments.Count -eq 7 -and $Arguments[6] -ceq '-Update' -and
+                    $Arguments[5] -ceq (Join-Path $script:ProfileSource 'setup.ps1')) 'Repair did not call the active checkout setup with -Update.'
+                Assert-TiitFixture ($Environment['GIT_ALLOW_PROTOCOL'] -eq 'https') 'Repair lost the restricted public Git environment.'
+                return @{ Code = $script:RepairCode; Text = 'CANARY-CREDENTIAL' }
             }
         }
         if ((Split-Path -Leaf $File) -eq 'git.exe') {
@@ -307,7 +323,10 @@ Remove-TiitIntegration $Root $Key $Programs $Desktop
             if ($Arguments[0] -eq '-C') {
                 $directory = $Arguments[1]
                 switch ($Arguments[2]) {
-                    'rev-parse' { return @{ Code = 0; Text = $directory } }
+                    'rev-parse' {
+                        if ($Arguments[-1] -eq 'HEAD') { return @{ Code = 0; Text = $script:FixtureRevision } }
+                        return @{ Code = 0; Text = $directory }
+                    }
                     { $_ -in 'config', 'remote' } {
                         if ($script:ForeignOrigin) { return @{ Code = 0; Text = 'https://github.com/example/not-tiit.git' } }
                         return @{ Code = 0; Text = $script:TiitOrigin }
@@ -331,6 +350,7 @@ Remove-TiitIntegration $Root $Key $Programs $Desktop
         Assert-TiitFixture ($Root -eq $script:InstallRoot) 'Launcher target escaped fixture.'
         $script:Calls.Add('shortcut')
         $script:LaunchCheckout = $Checkout
+        if ($script:UseWindowsIntegration) { & $registerWindowsIntegration $Root $Checkout }
     }
 
     function Write-TiitInstallStatus([string]$Message) {
@@ -472,7 +492,52 @@ Remove-TiitIntegration $Root $Key $Programs $Desktop
     Assert-TiitFixture ((Invoke-TiitInstaller) -eq 31 -and $script:Calls -notcontains 'shortcut') 'Updater failure did not propagate.'
     Assert-TiitFixture (Test-Path -LiteralPath $script:ManagedCheckout -PathType Container) 'Installer lost a staged app required for retry.'
 
-    Write-Output 'Installer checks passed: fresh install, retry, lock, managed dependencies, conflicts, legacy upgrade, exit codes, and Windows integration.'
+    Reset-TiitFixture 'repair-and-reinstall'
+    New-TiitFixtureFile $script:FixtureHermes
+    $script:UseWindowsIntegration = $true
+    Assert-TiitFixture ((Invoke-TiitInstaller) -eq 0) "Registration fixture installation failed: $script:LastMessage"
+    $script:ProfileSource = $script:ManagedCheckout
+    $preservedFiles = @('config.yaml', '.env', 'state.db', 'skills\personal\SKILL.md', 'projects\sample.txt') |
+        ForEach-Object { Join-Path $env:HERMES_HOME "profiles\tiit\$_" }
+    foreach ($path in $preservedFiles) { New-TiitFixtureFile $path ('keep-' + [guid]::NewGuid().ToString('N')) }
+    $originalHashes = (Get-FileHash -LiteralPath $preservedFiles).Hash -join ','
+
+    $script:Calls.Clear()
+    $script:UpdateCode = 31
+    Assert-TiitFixture ((Invoke-TiitInstaller -Repair) -eq 31 -and ($script:Calls -join ',') -eq 'updater') 'Repair proceeded after updater failure.'
+    $script:UpdateCode = 0
+    $script:Calls.Clear()
+    $script:PostUpdateDirty = $true
+    Assert-TiitFixture ((Invoke-TiitInstaller -Repair) -eq 1 -and ($script:Calls -join ',') -eq 'updater') 'Repair proceeded after a local change during update.'
+    $script:PostUpdateDirty = $false
+    $script:Dirty = $false
+    $script:Calls.Clear()
+    $script:ReportedRevision = 'b' * 40
+    Assert-TiitFixture ((Invoke-TiitInstaller -Repair) -eq 1 -and ($script:Calls -join ',') -eq 'updater') 'Repair proceeded on a revision different from the one verified by updater.'
+    $script:ReportedRevision = $script:FixtureRevision
+
+    Remove-Item -LiteralPath (Join-Path $testPrograms 'Hermes TIIT.lnk')
+    $script:Calls.Clear()
+    $script:RepairCode = 37
+    Assert-TiitFixture ((Invoke-TiitInstaller -Repair) -eq 37 -and ($script:Calls -join ',') -eq 'updater,repair' -and
+        !(Test-Path -LiteralPath (Join-Path $testPrograms 'Hermes TIIT.lnk'))) 'A failed repair lost the child exit code or rewrote registration.'
+    $script:Calls.Clear()
+    $script:RepairCode = 0
+    Assert-TiitFixture ((Invoke-TiitInstaller -Repair) -eq 0 -and ($script:Calls -join ',') -eq 'updater,repair,shortcut' -and
+        (Test-Path -LiteralPath (Join-Path $testPrograms 'Hermes TIIT.lnk'))) 'Retry did not reapply the current setup and restore registration.'
+
+    $script:Scratch = $fixtureRoot
+    $removed = & $realProcess $shell @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File',
+        $removalFixture, $script:InstallRoot, $script:FixtureRegistry, $testPrograms, $testDesktop)
+    Assert-TiitFixture ($removed.Code -eq 0 -and !(Test-Path -LiteralPath $script:FixtureRegistry) -and
+        !(Test-Path -LiteralPath (Join-Path $testPrograms 'Hermes TIIT.lnk')) -and
+        (Test-Path -LiteralPath $script:ManagedCheckout)) 'Removing the repaired application did not preserve its checkout and remove registration.'
+    $script:Calls.Clear()
+    Assert-TiitFixture ((Invoke-TiitInstaller) -eq 0 -and ($script:Calls -join ',') -eq 'updater,shortcut' -and
+        (Test-Path -LiteralPath $script:FixtureRegistry) -and
+        (Test-Path -LiteralPath (Join-Path $testPrograms 'Hermes TIIT.lnk'))) 'Reinstall after removal did not reuse the existing checkout and restore registration.'
+    Assert-TiitFixture (((Get-FileHash -LiteralPath $preservedFiles).Hash -join ',') -ceq $originalHashes) 'Maintenance or removal changed personal fixture files.'
+    Write-Output 'Installer checks passed: fresh install, repair, retry, removal and reinstall, lock, managed dependencies, conflicts, legacy upgrade, exit codes, and Windows integration.'
 } finally {
     if (Test-Path -LiteralPath $script:FixtureRegistry) { Remove-Item -LiteralPath $script:FixtureRegistry -Force }
     if (Test-Path -LiteralPath $fixtureRegistryParent) { Remove-Item -LiteralPath $fixtureRegistryParent -Force }
