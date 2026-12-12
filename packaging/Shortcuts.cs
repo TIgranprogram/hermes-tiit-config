@@ -16,6 +16,8 @@ namespace HermesTiit
             public string Arguments { get; internal set; }
             public string WorkingDirectory { get; internal set; }
             public string Description { get; internal set; }
+            public string IconPath { get; internal set; }
+            public int IconIndex { get; internal set; }
         }
 
         public static Shortcut Read(string path)
@@ -29,22 +31,33 @@ namespace HermesTiit
                 var arguments = new StringBuilder(32768);
                 var directory = new StringBuilder(32768);
                 var description = new StringBuilder(32768);
+                var iconPath = new StringBuilder(32768);
+                int iconIndex;
                 link.GetPath(target, target.Capacity, IntPtr.Zero, 0);
                 link.GetArguments(arguments, arguments.Capacity);
                 link.GetWorkingDirectory(directory, directory.Capacity);
                 link.GetDescription(description, description.Capacity);
+                link.GetIconLocation(iconPath, iconPath.Capacity, out iconIndex);
                 return new Shortcut
                 {
                     TargetPath = target.ToString(),
                     Arguments = arguments.ToString(),
                     WorkingDirectory = directory.ToString(),
-                    Description = description.ToString()
+                    Description = description.ToString(),
+                    IconPath = iconPath.ToString(),
+                    IconIndex = iconIndex
                 };
             }
             finally { Marshal.FinalReleaseComObject(instance); }
         }
 
         public static void Write(string path, string target, string arguments, string directory, string description)
+        {
+            Write(path, target, arguments, directory, description, null, 0);
+        }
+
+        public static void Write(string path, string target, string arguments, string directory, string description,
+            string iconPath, int iconIndex)
         {
             object instance = Activator.CreateInstance(Type.GetTypeFromCLSID(ShellLinkClass, true));
             try
@@ -54,6 +67,7 @@ namespace HermesTiit
                 link.SetArguments(arguments);
                 link.SetWorkingDirectory(directory);
                 link.SetDescription(description);
+                if (!String.IsNullOrEmpty(iconPath)) link.SetIconLocation(iconPath, iconIndex);
                 ((IPersistFile)instance).Save(path, true);
             }
             finally { Marshal.FinalReleaseComObject(instance); }

@@ -311,6 +311,11 @@ try {
         Write-Output (Get-TiitProfileState)
     } elseif ($Update) {
         Ensure-TiitProfile -ApplyUpdate
+        . (Join-Path $PSScriptRoot 'packaging\DesktopShortcut.ps1')
+        $shortcutState = Set-TiitDesktopShortcut -Checkout $PSScriptRoot
+        if ($shortcutState -eq 'conflict') {
+            Write-Warning 'На рабочем столе уже есть другой ярлык Hermes TIIT. Этот ярлык сохранён.'
+        }
     } elseif ($Action -eq 'Sync') {
         $result = Invoke-UpdateScript
     } elseif ($Action -eq 'Skills') {

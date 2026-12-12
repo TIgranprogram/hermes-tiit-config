@@ -50,6 +50,10 @@ jobs:
         shell: pwsh
         run: ./tests/accounts-flow.ps1
 
+      - name: Run desktop shortcut regression (PowerShell 7)
+        shell: pwsh
+        run: ./tests/desktop-shortcut.ps1
+
       - name: Run learning and first-chat sync regression (PowerShell 7)
         shell: pwsh
         run: ./tests/learning-flow.ps1
@@ -96,6 +100,10 @@ jobs:
       - name: Run account configuration regression (Windows PowerShell 5.1)
         shell: powershell
         run: .\tests\accounts-flow.ps1
+
+      - name: Run desktop shortcut regression (Windows PowerShell 5.1)
+        shell: powershell
+        run: .\tests\desktop-shortcut.ps1
 
       - name: Run learning and first-chat sync regression (Windows PowerShell 5.1)
         shell: powershell
@@ -158,7 +166,7 @@ jobs:
               print(f"Validated {name}")
 
           manifest = yaml.safe_load(Path("distribution.yaml").read_text(encoding="utf-8-sig"))
-          if manifest.get("version") != "0.6.4":
+          if manifest.get("version") != "0.6.5":
               raise SystemExit(f"unexpected distribution version: {manifest.get('version')!r}")
           expected_owned = ["SOUL.md", "config.yaml", "skills/project-start", "plugins/tiit-learning/__init__.py", "plugins/tiit-learning/plugin.yaml", "distribution.yaml"]
           owned = manifest.get("distribution_owned")

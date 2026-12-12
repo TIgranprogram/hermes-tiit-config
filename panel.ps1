@@ -107,6 +107,21 @@ function New-PanelLabel([string]$Text, [switch]$Heading) {
 
 $form = New-Object System.Windows.Forms.Form
 $form.Text = 'Hermes TIIT — пульт'
+$brandIconPath = Join-Path $panelDirectory 'assets\Hermes-TIIT.ico'
+$brandIcon = $null
+$brandBitmap = $null
+if (Test-Path -LiteralPath $brandIconPath -PathType Leaf) {
+    try {
+        $iconStream = [IO.MemoryStream]::new([IO.File]::ReadAllBytes($brandIconPath))
+        try {
+            $brandIcon = [Drawing.Icon]::new($iconStream)
+            $logoIcon = [Drawing.Icon]::new($brandIcon, 48, 48)
+            try { $brandBitmap = $logoIcon.ToBitmap() }
+            finally { $logoIcon.Dispose() }
+            $form.Icon = $brandIcon
+        } finally { $iconStream.Dispose() }
+    } catch { Write-Verbose 'Не удалось прочитать значок Hermes TIIT.' }
+}
 $manifestPath = Join-Path $panelDirectory 'distribution.yaml'
 if (Test-Path -LiteralPath $manifestPath -PathType Leaf) {
     $versionLine = Select-String -LiteralPath $manifestPath -Pattern '^version:\s*[''"]?([0-9][0-9A-Za-z.+-]*)[''"]?\s*(?:#.*)?$' -ErrorAction SilentlyContinue | Select-Object -First 1
@@ -157,10 +172,14 @@ $shellGrid.Controls.Add($navigationPanel, 0, 0)
 $shellGrid.Controls.Add($contentHost, 1, 0)
 $form.Controls.Add($shellGrid)
 $logo = New-Object System.Windows.Forms.PictureBox
-$logo.Size = [System.Drawing.Size]::new(34, 34)
+$logo.Name = 'brandLogo'
+$logo.Size = [System.Drawing.Size]::new(40, 40)
 $logo.Anchor = 'None'
+$logo.SizeMode = 'Zoom'
+$logo.Image = $brandBitmap
 $logo.Add_Paint({
     param($control, $eventArgs)
+    if ($control.Image) { return }
     $g = $eventArgs.Graphics
     $g.SmoothingMode = 'AntiAlias'
     $size = [Math]::Min($control.Width, $control.Height) - 2
@@ -183,7 +202,6 @@ $logo.Add_Paint({
 })
 $brand.Controls.Add($logo, 0, 0)
 $heading = New-PanelLabel 'Hermes TIIT' -Heading
-$heading.Font = [System.Drawing.Font]::new('Segoe UI Semibold', 13)
 $heading.ForeColor = [System.Drawing.Color]::White
 $brand.Controls.Add($heading, 1, 0)
 
@@ -2233,4 +2251,6 @@ try {
     $modelHint.Dispose()
     $panelHints.Dispose()
     $form.Dispose()
+    if ($brandBitmap) { $brandBitmap.Dispose() }
+    if ($brandIcon) { $brandIcon.Dispose() }
 }

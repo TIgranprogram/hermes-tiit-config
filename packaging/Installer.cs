@@ -23,7 +23,9 @@ internal static class Installer
 
 internal sealed class SetupWindow : Form
 {
-    private static readonly string[] Payload = { "install.ps1", "runtime.ps1", "Launch.ps1", "Uninstall.ps1", "Shortcuts.cs" };
+    private static readonly string[] Payload = { "install.ps1", "runtime.ps1", "Launch.ps1", "Uninstall.ps1", "Shortcuts.cs", "DesktopShortcut.ps1", "Hermes-TIIT.ico" };
+    private static readonly Stream IconStream = Assembly.GetExecutingAssembly().GetManifestResourceStream("Hermes-TIIT.ico");
+    private static readonly Icon ApplicationIcon = IconStream == null ? null : new Icon(IconStream);
     private readonly ProgressBar progress = new ProgressBar { Dock = DockStyle.Fill };
     private readonly TextBox messages = new TextBox
     {
@@ -38,6 +40,7 @@ internal sealed class SetupWindow : Form
     public SetupWindow()
     {
         Text = "Установка Hermes TIIT";
+        if (ApplicationIcon != null) Icon = ApplicationIcon;
         StartPosition = FormStartPosition.CenterScreen;
         ClientSize = new Size(620, 365);
         MinimumSize = new Size(510, 300);
@@ -54,12 +57,32 @@ internal sealed class SetupWindow : Form
         layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         var description = new Label
         {
-            Text = "Установщик загружает опубликованную ветку main из GitHub, проверяет Hermes и добавляет ярлык в меню «Пуск».",
+            Text = "Установщик загружает опубликованную ветку main из GitHub, проверяет Hermes и добавляет ярлыки в меню «Пуск» и на рабочий стол.",
             AutoSize = true,
-            MaximumSize = new Size(465, 0),
+            MaximumSize = new Size(410, 0),
             Padding = new Padding(0, 0, 0, 10)
         };
-        layout.Controls.Add(description, 0, 0);
+        var introduction = new TableLayoutPanel
+        {
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            ColumnCount = 2,
+            RowCount = 1,
+            Dock = DockStyle.Fill,
+            Padding = new Padding(0, 0, 0, 6)
+        };
+        introduction.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 56));
+        introduction.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        var logo = new PictureBox
+        {
+            Size = new Size(48, 48),
+            SizeMode = PictureBoxSizeMode.Zoom,
+            Image = ApplicationIcon == null ? null : ApplicationIcon.ToBitmap(),
+            Margin = new Padding(0, 0, 8, 0)
+        };
+        introduction.Controls.Add(logo, 0, 0);
+        introduction.Controls.Add(description, 1, 0);
+        layout.Controls.Add(introduction, 0, 0);
         layout.Controls.Add(progress, 0, 1);
         layout.Controls.Add(messages, 0, 2);
         layout.Controls.Add(install, 0, 3);

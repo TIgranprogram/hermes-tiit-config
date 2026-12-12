@@ -359,6 +359,15 @@ function Test-PanelPreparationSmoke {
     switch ($smokeState.Preparation) {
         0 {
             $form.Size = $form.MinimumSize
+            if (!$brandIcon -or $form.Icon -ne $brandIcon -or !$brandBitmap -or $logo.Image -ne $brandBitmap) {
+                throw "Packaged branding is missing. Icon loaded: $([bool]$brandIcon), form uses it: $($form.Icon -eq $brandIcon), bitmap loaded: $([bool]$brandBitmap)."
+            }
+            $headingWidth = [Windows.Forms.TextRenderer]::MeasureText($heading.Text, $heading.Font).Width
+            if ($logo.Width -lt 36 -or $logo.Bounds.IntersectsWith($heading.Bounds) -or $headingWidth -gt $heading.Width) {
+                throw "Brand does not fit at minimum size. Logo $($logo.Bounds), heading $($heading.Bounds) needs ${headingWidth}px."
+            }
+            $unlockedIcon = [IO.File]::Open($brandIconPath, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+            $unlockedIcon.Dispose()
             if ($prepareButton.Text -ne 'Подготовить Hermes TIIT' -or
                 $prepareButton.GetPreferredSize([Drawing.Size]::Empty).Width -gt $prepareButton.Width -or
                 $modelHint.GetToolTip($unattended) -notmatch 'следующем чате' -or $unattended.Checked) {
@@ -670,6 +679,8 @@ $form.Add_Shown({
     [IO.File]::WriteAllText($scriptPath, $source, [Text.UTF8Encoding]::new($true))
     Copy-Item -LiteralPath (Join-Path $repoRoot 'panel-skills.ps1') -Destination $testRoot
     Copy-Item -LiteralPath (Join-Path $repoRoot 'runtime.ps1') -Destination $testRoot
+    [void][IO.Directory]::CreateDirectory((Join-Path $testRoot 'assets'))
+    Copy-Item -LiteralPath (Join-Path $repoRoot 'assets\Hermes-TIIT.ico') -Destination (Join-Path $testRoot 'assets')
 
     @'
 param([string]$Section = 'All')

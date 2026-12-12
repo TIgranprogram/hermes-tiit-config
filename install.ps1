@@ -289,10 +289,12 @@ function Register-TiitLaunch([string]$Root, [string]$Checkout) {
         'Hermes TIIT.lnk' = @{
             Arguments = "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File $launch"
             Description = 'Пульт профиля Hermes TIIT'
+            IconPath = Join-Path $Root 'Hermes-TIIT.ico'
         }
         'Вход в GitHub — Hermes TIIT.lnk' = @{
             Arguments = "-NoProfile -NoExit -ExecutionPolicy Bypass -File $launch -GitHubLogin"
             Description = 'Вход в GitHub для синхронизации личного опыта'
+            IconPath = Join-Path $Root 'Hermes-TIIT.ico'
         }
     }
     if (!('HermesTiit.WindowsShortcuts' -as [type])) {
@@ -312,9 +314,15 @@ function Register-TiitLaunch([string]$Root, [string]$Checkout) {
         Stop-TiitInstall 'В Windows уже зарегистрирована другая установка Hermes TIIT.'
     }
 
-    foreach ($name in @('Launch.ps1', 'Uninstall.ps1', 'Shortcuts.cs')) {
+    foreach ($name in @('Launch.ps1', 'Uninstall.ps1', 'Shortcuts.cs', 'DesktopShortcut.ps1')) {
         Save-TiitFile (Join-Path $Root $name) ([IO.File]::ReadAllBytes((Join-Path $script:PayloadDirectory $name)))
     }
+    $iconSource = Join-Path $script:PayloadDirectory 'Hermes-TIIT.ico'
+    if (!(Test-Path -LiteralPath $iconSource -PathType Leaf)) {
+        $iconSource = Join-Path (Split-Path -Parent $script:PayloadDirectory) 'assets\Hermes-TIIT.ico'
+    }
+    if (!(Test-Path -LiteralPath $iconSource -PathType Leaf)) { Stop-TiitInstall 'Не найден фирменный значок Hermes TIIT.' }
+    Save-TiitFile (Join-Path $Root 'Hermes-TIIT.ico') ([IO.File]::ReadAllBytes($iconSource))
     $gcmPath = Join-Path $Root 'gcm'
     $state = @{
         checkout = Get-TiitLaunchDirectory $Checkout 'checkout'
@@ -333,7 +341,13 @@ function Register-TiitLaunch([string]$Root, [string]$Checkout) {
 
     foreach ($item in $links.GetEnumerator()) {
         $shortcutPath = Join-Path $programs $item.Key
-        [HermesTiit.WindowsShortcuts]::Write($shortcutPath, $script:PowerShell, $item.Value.Arguments, $Root, $item.Value.Description)
+        [HermesTiit.WindowsShortcuts]::Write($shortcutPath, $script:PowerShell, $item.Value.Arguments, $Root,
+            $item.Value.Description, $item.Value.IconPath, 0)
+    }
+
+    $desktopState = Set-TiitDesktopShortcut -Checkout $Checkout -InstallRoot $Root -PowerShell $script:PowerShell
+    if ($desktopState -eq 'conflict') {
+        Write-TiitInstallStatus 'На рабочем столе уже есть посторонний Hermes TIIT.lnk; он оставлен без изменений.'
     }
 
     if (!(Test-Path -LiteralPath $key)) {
@@ -342,6 +356,7 @@ function Register-TiitLaunch([string]$Root, [string]$Checkout) {
     }
     $properties = @{
         DisplayName = 'Hermes TIIT'
+        DisplayIcon = Join-Path $Root 'Hermes-TIIT.ico'
         Publisher = 'Hermes TIIT'
         InstallLocation = $Root
         UninstallString = (Quote-TiitArgument $script:PowerShell) + ' -NoProfile -ExecutionPolicy Bypass -File ' + (Quote-TiitArgument (Join-Path $Root 'Uninstall.ps1'))
@@ -485,4 +500,5 @@ function Invoke-TiitInstaller {
 $script:PayloadDirectory = if (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'Launch.ps1') -PathType Leaf) { $PSScriptRoot }
     else { Join-Path $PSScriptRoot 'packaging' }
 . (Join-Path $script:PayloadDirectory 'Launch.ps1')
+. (Join-Path $script:PayloadDirectory 'DesktopShortcut.ps1')
 if ($MyInvocation.InvocationName -ne '.') { exit (Invoke-TiitInstaller) }

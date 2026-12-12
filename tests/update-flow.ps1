@@ -8,6 +8,7 @@ $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $originalPath = $env:PATH
 $originalHermesHome = $env:HERMES_HOME
 $originalHermesLog = $env:HERMES_TEST_LOG
+$originalTestDesktop = $env:TIIT_UPDATE_TEST_DESKTOP
 
 function Invoke-TestGit([string]$Directory, [string[]]$Arguments) {
     $previousPreference = $ErrorActionPreference
@@ -54,13 +55,19 @@ try {
     $origin = Join-Path $testRoot 'origin.git'
     $cloneA = Join-Path $testRoot 'clone-a'
     $cloneB = Join-Path $testRoot 'clone with spaces'
+    $cleanClone = Join-Path $testRoot 'clean update clone'
     $fakeBin = Join-Path $testRoot 'fake-bin'
     $homeA = Join-Path $testRoot 'hermes-home-a'
     $homeB = Join-Path $testRoot 'hermes-home-b'
     $logA = Join-Path $testRoot 'hermes-a.log'
     $logB = Join-Path $testRoot 'hermes-b.log'
+    $cleanHome = Join-Path $testRoot 'hermes-home-clean'
+    $cleanLog = Join-Path $testRoot 'hermes-clean.log'
     $failOnce = Join-Path $testRoot 'fail-next-profile-update'
-    foreach ($path in @($seed, $fakeBin)) { New-Item -ItemType Directory -Path $path | Out-Null }
+    $desktop = Join-Path $testRoot 'redirected desktop'
+    $cleanDesktop = Join-Path $testRoot 'redirected clean desktop'
+    $env:TIIT_UPDATE_TEST_DESKTOP = $desktop
+    foreach ($path in @($seed, $fakeBin, $desktop, $cleanDesktop)) { New-Item -ItemType Directory -Path $path | Out-Null }
 
     $stub = @'
 $ErrorActionPreference = 'Stop'
@@ -135,6 +142,13 @@ switch ($argv[1]) {
     foreach ($relative in @('setup.ps1', 'runtime.ps1', 'update.ps1', 'distribution.yaml', 'config.yaml', 'SOUL.md', 'AGENTS.md')) {
         Copy-Item -LiteralPath (Join-Path $repoRoot $relative) -Destination (Join-Path $seed $relative)
     }
+    # Recreate the prior setup entry point without the desktop integration.
+    # The original update.ps1 will still be executing when Git adds the new files.
+    $initialSetup = Join-Path $seed 'setup.ps1'
+    $setupText = [IO.File]::ReadAllText($initialSetup)
+    $preShortcutSetup = $setupText -replace '(?ms)^        \. \(Join-Path \$PSScriptRoot ''packaging\\DesktopShortcut\.ps1''\).*?(?=^    } elseif \(\$Action -eq ''Sync''\))', ''
+    Assert-True ($preShortcutSetup -cne $setupText) 'Could not recreate the setup entry point before desktop integration.'
+    [IO.File]::WriteAllText($initialSetup, $preShortcutSetup, [Text.UTF8Encoding]::new($true))
     $seedSkill = Join-Path $seed 'skills/project-start'
     New-Item -ItemType Directory -Path $seedSkill -Force | Out-Null
     Copy-Item -LiteralPath (Join-Path $repoRoot 'skills/project-start/SKILL.md') -Destination $seedSkill
@@ -153,6 +167,7 @@ switch ($argv[1]) {
     $null = Invoke-TestGit $seed @('push', '-u', 'origin', 'main')
     $null = Invoke-TestGit $testRoot @('clone', '--branch', 'main', $origin, $cloneA)
     $null = Invoke-TestGit $testRoot @('clone', '--branch', 'main', $origin, $cloneB)
+    $null = Invoke-TestGit $testRoot @('clone', '--branch', 'main', $origin, $cleanClone)
     $null = Invoke-TestGit $cloneA @('config', 'user.name', 'Hermes Update Test')
     $null = Invoke-TestGit $cloneA @('config', 'user.email', 'update-test@example.invalid')
 
@@ -160,6 +175,8 @@ switch ($argv[1]) {
     Assert-True ($firstA.ExitCode -eq 0 -and $firstA.Result.ok) 'Clone A did not install its first profile.'
     $firstB = Run-Update $cloneB $homeB $logB
     Assert-True ($firstB.ExitCode -eq 0 -and $firstB.Result.ok) 'Clone B did not install its first profile.'
+    $firstClean = Run-Update $cleanClone $cleanHome $cleanLog
+    Assert-True ($firstClean.ExitCode -eq 0 -and $firstClean.Result.ok) 'Clean clone did not install its first profile.'
     $profileB = Join-Path (Join-Path $homeB 'profiles') 'tiit'
     Assert-True (!(Test-Path -LiteralPath (Join-Path $profileB '.git'))) 'The source .git directory leaked into the profile.'
     Assert-True (!(Test-Path -LiteralPath (Join-Path $profileB 'AGENTS.md'))) 'AGENTS.md leaked into the profile.'
@@ -177,17 +194,36 @@ switch ($argv[1]) {
     $beforeMemory = (Get-FileHash -LiteralPath $localMemory -Algorithm SHA256).Hash
     $beforeSkill = (Get-FileHash -LiteralPath $userSkill -Algorithm SHA256).Hash
 
+    $desktopShortcut = Join-Path $desktop 'Hermes TIIT.lnk'
+    Assert-True (!(Test-Path -LiteralPath $desktopShortcut)) 'The previous setup unexpectedly created a desktop shortcut.'
+    foreach ($directory in @('packaging', 'assets')) {
+        New-Item -ItemType Directory -Path (Join-Path $cloneA $directory) | Out-Null
+    }
+    foreach ($relative in @('setup.ps1', 'Hermes-TIIT.vbs', 'packaging/DesktopShortcut.ps1',
+        'packaging/Shortcuts.cs', 'assets/Hermes-TIIT.ico')) {
+        Copy-Item -LiteralPath (Join-Path $repoRoot $relative) -Destination (Join-Path $cloneA $relative) -Force
+    }
+    Add-Content -LiteralPath (Join-Path $cloneA 'packaging/DesktopShortcut.ps1') -Value @'
+function Get-TiitDesktopDirectory([string]$DesktopDirectory) { return $env:TIIT_UPDATE_TEST_DESKTOP }
+'@ -Encoding UTF8
     [IO.File]::AppendAllText((Join-Path $cloneA 'SOUL.md'), "`nupdate revision two`n")
-    $null = Invoke-TestGit $cloneA @('add', 'SOUL.md')
+    $null = Invoke-TestGit $cloneA @('add', '--all')
     $null = Invoke-TestGit $cloneA @('commit', '-m', 'publish revision two')
     $null = Invoke-TestGit $cloneA @('push', 'origin', 'main')
     $revisionTwo = Invoke-TestGit $cloneA @('rev-parse', 'HEAD')
 
+    $env:TIIT_UPDATE_TEST_DESKTOP = $cleanDesktop
+    $cleanUpdate = Run-Update $cleanClone $cleanHome $cleanLog
+    Assert-True ($cleanUpdate.ExitCode -eq 0 -and $cleanUpdate.Result.ok -and [bool]$cleanUpdate.Result.restartRequired -and
+        $cleanUpdate.Result.revision -eq $revisionTwo) 'The previous updater could not apply the shortcut-bearing fast-forward.'
+    Assert-True (Test-Path -LiteralPath (Join-Path $cleanDesktop 'Hermes TIIT.lnk') -PathType Leaf) 'The first successful fast-forward did not create its shortcut.'
+    $env:TIIT_UPDATE_TEST_DESKTOP = $desktop
     [IO.File]::WriteAllText($failOnce, 'fail one profile update')
     $env:HERMES_FAIL_NEXT_UPDATE = $failOnce
     $failedApply = Run-Update $cloneB $homeB $logB
     Assert-True ($failedApply.ExitCode -ne 0 -and !$failedApply.Result.ok) 'Injected profile failure did not fail the update.'
     Assert-True ([bool]$failedApply.Result.restartRequired) 'Failed profile apply lost the restart requirement after fast-forward.'
+    Assert-True (!(Test-Path -LiteralPath $desktopShortcut)) 'A shortcut was written when profile apply failed.'
     $marker = Join-Path (Join-Path $cloneB '.git') 'hermes-tiit-applied-revision'
     Assert-True ((Get-Content -LiteralPath $marker -Raw).Trim() -ne $revisionTwo) 'Failed apply was incorrectly recorded as complete.'
 
@@ -195,6 +231,13 @@ switch ($argv[1]) {
     Assert-True ($updateB.ExitCode -eq 0 -and $updateB.Result.ok) 'Clone B failed to apply the fast-forward update.'
     Assert-True (!( [bool]$updateB.Result.restartRequired)) 'A retry without a new checkout update incorrectly requested a restart.'
     Assert-True ($updateB.Result.revision -eq $revisionTwo) 'Updater reported the wrong applied revision.'
+    Assert-True (Test-Path -LiteralPath $desktopShortcut -PathType Leaf) 'The previous updater did not create the desktop shortcut via the new setup.'
+    . (Join-Path $cloneB 'packaging/DesktopShortcut.ps1')
+    Import-TiitShortcutApi
+    $shortcut = [HermesTiit.WindowsShortcuts]::Read($desktopShortcut)
+    Assert-True ($shortcut.Arguments -ceq ('"{0}"' -f (Join-Path $cloneB 'Hermes-TIIT.vbs')) -and
+        $shortcut.IconPath -eq (Join-Path $cloneB 'assets/Hermes-TIIT.ico')) 'The desktop shortcut points at the wrong checkout or icon.'
+    $shortcutHash = (Get-FileHash -LiteralPath $desktopShortcut).Hash
     Assert-True ((Get-Content -LiteralPath (Join-Path $profileB 'SOUL.md') -Raw) -match 'update revision two') 'Profile payload was not refreshed.'
     Assert-True ((Get-FileHash -LiteralPath $localConfig -Algorithm SHA256).Hash -eq $beforeConfig) 'Local config was not preserved.'
     Assert-True ((Get-FileHash -LiteralPath $localMemory -Algorithm SHA256).Hash -eq $beforeMemory) 'Local memory was not preserved.'
@@ -203,6 +246,7 @@ switch ($argv[1]) {
 
     $repeatB = Run-Update $cloneB $homeB $logB
     Assert-True ($repeatB.ExitCode -eq 0 -and $repeatB.Result.ok) 'Repeated update did not succeed cleanly.'
+    Assert-True ((Get-FileHash -LiteralPath $desktopShortcut).Hash -eq $shortcutHash) 'Repeated updates changed the shortcut.'
     Assert-True (!(Test-Path -LiteralPath $logB) -or @((Get-Content -LiteralPath $logB | Where-Object { $_ -eq 'update' })).Count -eq $updateCount) 'Repeated update reapplied the profile unnecessarily.'
 
     $foreignHome = Join-Path $testRoot 'hermes-home-foreign'
@@ -230,11 +274,12 @@ switch ($argv[1]) {
     Assert-True ((Get-Content -LiteralPath $logB | Where-Object { $_ -in 'install', 'update' }).Count -eq 2) 'The foreign-profile check invoked a profile write.'
     Remove-Item Env:HERMES_FAIL_NEXT_UPDATE -ErrorAction SilentlyContinue
 
-    Write-Output 'PASS: two clones, first install, fast-forward apply, failed-apply retry, repeat idempotence, allowlist isolation, foreign-profile refusal, and local data preservation.'
+    Write-Output 'PASS: first install, direct fast-forward shortcut, failed-apply retry, repeat idempotence, allowlist isolation, foreign-profile refusal, and local data preservation.'
 } finally {
     $env:PATH = $originalPath
     if ($null -eq $originalHermesHome) { Remove-Item Env:HERMES_HOME -ErrorAction SilentlyContinue } else { $env:HERMES_HOME = $originalHermesHome }
     if ($null -eq $originalHermesLog) { Remove-Item Env:HERMES_TEST_LOG -ErrorAction SilentlyContinue } else { $env:HERMES_TEST_LOG = $originalHermesLog }
+    $env:TIIT_UPDATE_TEST_DESKTOP = $originalTestDesktop
     Remove-Item Env:HERMES_FAIL_NEXT_UPDATE -ErrorAction SilentlyContinue
     $testFull = [IO.Path]::GetFullPath($testRoot)
     $tempFull = [IO.Path]::GetFullPath($env:TEMP).TrimEnd('\') + '\'

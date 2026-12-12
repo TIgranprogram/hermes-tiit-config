@@ -37,9 +37,12 @@ try {
     Assert-TiitFixture ($child.Code -eq 37 -and $child.Text -ceq $expectedPath) 'Native exit code or Windows argument quoting was lost.'
 
     function Get-TiitProgramsDirectory { Join-Path $fixtureRoot 'Меню 日本' }
+    function Get-TiitDesktopDirectory { Join-Path $fixtureRoot 'Рабочий стол 日本' }
     function Get-TiitUninstallKey { $script:FixtureRegistry }
     $testPrograms = Get-TiitProgramsDirectory
+    $testDesktop = Get-TiitDesktopDirectory
     [void][IO.Directory]::CreateDirectory($testPrograms)
+    [void][IO.Directory]::CreateDirectory($testDesktop)
     $integrationRoot = Join-Path $fixtureRoot 'Подготовка 한글'
     $integrationCheckout = Join-Path $integrationRoot 'app'
     New-TiitFixtureCheckout $integrationCheckout
@@ -123,7 +126,15 @@ if (Get-TiitLaunchDirectory $state.hermesHome 'hermesHome' -Optional) { throw 'L
     Assert-TiitFixture ($links.Count -eq 2) 'The real COM registration did not create both shortcuts.'
     $shortcuts = @($links | ForEach-Object { [HermesTiit.WindowsShortcuts]::Read($_.FullName) })
     Assert-TiitFixture (@($shortcuts | Where-Object TargetPath -ne $shell).Count -eq 0) 'A shortcut has the wrong target.'
+    $installedIcon = Join-Path $integrationRoot 'Hermes-TIIT.ico'
+    $sourceIcon = Join-Path (Split-Path -Parent $PSScriptRoot) 'assets\Hermes-TIIT.ico'
+    Assert-TiitFixture ((Test-Path -LiteralPath $installedIcon -PathType Leaf) -and
+        (Get-FileHash -LiteralPath $installedIcon).Hash -eq (Get-FileHash -LiteralPath $sourceIcon).Hash) 'The installer did not embed and install the source icon.'
+    Assert-TiitFixture (@($shortcuts | Where-Object IconPath -cne $installedIcon).Count -eq 0) 'Start Menu shortcuts do not use the installed brand icon.'
     Assert-TiitFixture (@($shortcuts | Where-Object WorkingDirectory -cne $integrationRoot).Count -eq 0) 'A shortcut lost its Unicode working directory.'
+    $desktopLink = Join-Path $testDesktop 'Hermes TIIT.lnk'
+    $desktopShortcut = [HermesTiit.WindowsShortcuts]::Read($desktopLink)
+    Assert-TiitFixture ($desktopShortcut.TargetPath -eq $shell -and $desktopShortcut.IconPath -eq $installedIcon) 'The installer did not create its branded desktop shortcut.'
     $loginLink = Join-Path $testPrograms 'Вход в GitHub — Hermes TIIT.lnk'
     $loginShortcut = [HermesTiit.WindowsShortcuts]::Read($loginLink)
     $launchPath = Join-Path $integrationRoot 'Launch.ps1'
@@ -153,16 +164,18 @@ param([string]$InstallRoot, [switch]$GitHubLogin)
     $foreignPanelHash = (Get-FileHash -LiteralPath $foreignPanel).Hash
     $removalFixture = Join-Path $fixtureRoot 'uninstall fixture.ps1'
     New-TiitFixtureFile $removalFixture @'
-param([string]$Root, [string]$Key, [string]$Programs)
+param([string]$Root, [string]$Key, [string]$Programs, [string]$Desktop)
 $ErrorActionPreference = 'Stop'
 . (Join-Path $Root 'Uninstall.ps1')
-Remove-TiitIntegration $Root $Key $Programs
+Remove-TiitIntegration $Root $Key $Programs $Desktop
 '@
     $removal = Invoke-TiitProcess $shell @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File',
-        $removalFixture, $integrationRoot, $script:FixtureRegistry, $testPrograms)
+        $removalFixture, $integrationRoot, $script:FixtureRegistry, $testPrograms, $testDesktop)
     Assert-TiitFixture ($removal.Code -eq 0 -and !(Test-Path -LiteralPath $script:FixtureRegistry) -and !(Test-Path -LiteralPath $loginLink)) 'Windows removal left the owned registration or Unicode shortcut.'
+    Assert-TiitFixture (!(Test-Path -LiteralPath $desktopLink)) 'Windows removal left the managed desktop shortcut.'
     Assert-TiitFixture ((Get-FileHash -LiteralPath $foreignPanel).Hash -eq $foreignPanelHash) 'Windows removal changed the foreign shortcut.'
     Assert-TiitFixture (!(Test-Path -LiteralPath (Join-Path $integrationRoot 'Shortcuts.cs'))) 'Windows removal left the installed shortcut helper.'
+    Assert-TiitFixture (!(Test-Path -LiteralPath (Join-Path $integrationRoot 'Hermes-TIIT.ico'))) 'Windows removal left the installed brand icon.'
     Assert-TiitFixture ((Test-Path -LiteralPath $integrationCheckout) -and !(Test-Path -LiteralPath (Join-Path $integrationRoot 'Launch.ps1'))) 'Windows removal did not preserve the checkout and remove its integration.'
 
     function Reset-TiitFixture([string]$Name) {
