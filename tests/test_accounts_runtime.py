@@ -29,7 +29,13 @@ def grant(account_id, priority, **extra):
 
 class AccountsTest(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory(prefix="TIIT accounts ")
+        fixture_parent = None
+        fixture_root = os.environ.get("TIIT_ACCOUNTS_TEST_ROOT")
+        if os.environ.get("TIIT_TEST_INSTALLED_ACCOUNTS") == "1" and fixture_root:
+            fixture_parent = Path(fixture_root).resolve(strict=True)
+            if fixture_parent.name != ".hermes" or not fixture_parent.parent.name.startswith("TIIT account flow "):
+                raise ValueError("Native account tests need an isolated fixture root")
+        self.temp = tempfile.TemporaryDirectory(prefix="TIIT accounts ", dir=fixture_parent)
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name) / ".hermes"
         self.profile = self.root / "profiles" / "tiit"
@@ -79,6 +85,9 @@ class AccountsTest(unittest.TestCase):
         )
         with patch.dict(sys.modules, {"hermes_cli": SimpleNamespace(auth=fake_auth)}):
             return accounts.remove_account(profile, self.root, account_id, scope, True)
+
+    def test_write_versions_are_explicit(self):
+        self.assertEqual(accounts.SUPPORTED_VERSIONS, {"0.23.4", "0.23.6", "1.0.2"})
 
     def test_raw_list_redacts_and_preserves_source(self):
         rows = [grant("alpha", 0, extra={"debug": "private-debug"}),
@@ -381,12 +390,11 @@ class AccountsTest(unittest.TestCase):
         self.assertEqual(self.inspect("Status", "qwen-oauth")["state"], "unknown")
         self.assertFalse(self.inspect("List", "nous")["canAdd"])
 
-    @unittest.skipUnless(os.environ.get("TIIT_TEST_INSTALLED_ACCOUNTS") == "1", "requires installed Hermes 0.23.4 or 0.23.6")
+    @unittest.skipUnless(os.environ.get("TIIT_TEST_INSTALLED_ACCOUNTS") == "1", "requires the installed Hermes runtime")
     def test_native_preference_gateway_resolution_and_cooldown(self):
         from hermes_cli import __version__, auth
         from gateway.session_policy import CREATE_FIELDS
         from gateway.session_worker_construct import route_runtime
-        self.assertIn(__version__, ("0.23.4", "0.23.6"))
         self.assertEqual(auth._auth_file_path().resolve(), self.profile / "auth.json")
         self.assertEqual(auth._global_auth_file_path().resolve(), self.root / "auth.json")
         self.assertNotIn("account_id", CREATE_FIELDS)
@@ -459,6 +467,7 @@ class AccountsTest(unittest.TestCase):
         self.assertEqual(runtime["api_key"], rows[0]["access_token"])
         self.assertEqual(self.inspect()["accounts"][0]["id"], "alpha")
         self.connect.assert_not_called()
+        print(f"TIIT_NATIVE_ACCOUNTS version={__version__} writable={int(__version__ in accounts.SUPPORTED_VERSIONS)}")
 
 
 if __name__ == "__main__":

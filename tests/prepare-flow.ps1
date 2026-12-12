@@ -94,7 +94,7 @@ exit 2
     $configHash = (Get-FileHash -LiteralPath (Join-Path $profile 'config.yaml')).Hash
 
     foreach ($checkout in $ownCheckout, $managedCheckout) {
-        Write-Fixture (Join-Path $checkout 'Hermes-TIIT.vbs')
+        Write-Fixture (Join-Path $checkout 'Hermes-TIIT.cmd')
         Write-Fixture (Join-Path $checkout 'accounts.ps1') @'
 param([string]$Action, [string]$Provider)
 $ErrorActionPreference = 'Stop'
@@ -219,7 +219,7 @@ exit 0
     $payload = Invoke-PreparationFixture 'github-auth' 'sync_pending' 'Sync'
     Assert-Preparation ($payload.checks[-1].id -eq 'github_auth' -and $payload.message -match 'Вход в GitHub') 'Missing GitHub auth did not identify the registered shortcut.'
     $payload = Invoke-PreparationFixture 'canonical-restart' 'restart_required' 'Restart'
-    Assert-Preparation ($payload.launchPath -eq (Join-Path $managedCheckout 'Hermes-TIIT.vbs') -and
+    Assert-Preparation ($payload.launchPath -eq (Join-Path $managedCheckout 'Hermes-TIIT.cmd') -and
         (Get-Content -LiteralPath (Join-Path $fixture 'tools-calls') | Select-Object -Last 1) -eq $managedCheckout -and
         (Get-Content -LiteralPath (Join-Path $fixture 'sync-calls') | Select-Object -Last 1) -eq $managedCheckout) 'A fresh install did not use the canonical application.'
     Assert-Preparation (!(Test-Path -LiteralPath (Join-Path $fixture 'unexpected-hermes'))) 'Preparation started an unexpected Hermes command.'

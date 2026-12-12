@@ -20,7 +20,7 @@ function New-TiitFixtureFile([string]$File, [string]$Content = '') {
 }
 
 function New-TiitFixtureCheckout([string]$Directory, [bool]$Supported = $true) {
-    foreach ($name in 'update.ps1', 'setup.ps1', 'distribution.yaml', 'Hermes-TIIT.vbs') {
+    foreach ($name in 'update.ps1', 'setup.ps1', 'distribution.yaml', 'panel.ps1') {
         New-TiitFixtureFile (Join-Path $Directory $name)
     }
     if ($Supported) {
@@ -35,7 +35,9 @@ $fixtureRoot = Join-Path $temp ('Hermes TIIT test ' + [guid]::NewGuid().ToString
 $oldLocalData = $env:LOCALAPPDATA
 $oldHermesHome = $env:HERMES_HOME
 $script:Scratch = $fixtureRoot
-$script:FixtureRegistry = 'HKCU:\Software\Hermes-TIIT-Fixture-' + [guid]::NewGuid().ToString('N')
+$fixtureRegistryRoot = 'HKCU:\Software\Hermes-TIIT-Fixture-' + [guid]::NewGuid().ToString('N')
+$fixtureRegistryParent = Join-Path $fixtureRegistryRoot 'Uninstall'
+$script:FixtureRegistry = Join-Path $fixtureRegistryParent 'Hermes-TIIT'
 try {
     $nativeFixture = Join-Path $fixtureRoot 'native child.ps1'
     New-TiitFixtureFile $nativeFixture 'param([string]$PathValue) [Console]::Out.WriteLine($PathValue); exit 37'
@@ -60,8 +62,11 @@ try {
     $script:Git = (Get-Command git -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
     $script:UsesManagedHermesGit = $false
     $env:HERMES_HOME = $null
+    Assert-TiitFixture (!(Test-Path -LiteralPath $fixtureRegistryParent)) 'The uninstall registry fixture is not clean.'
     Register-TiitLaunch $integrationRoot $integrationCheckout
+    [void](New-ItemProperty -LiteralPath $fixtureRegistryParent -Name 'FixtureCanary' -Value 'keep' -PropertyType String)
     Register-TiitLaunch $integrationRoot $integrationCheckout
+    Assert-TiitFixture ((Get-ItemPropertyValue -LiteralPath $fixtureRegistryParent -Name 'FixtureCanary') -ceq 'keep') 'Repeat registration changed the uninstall parent.'
     $statePath = Join-Path $integrationRoot 'launch.json'
     $launcher = Join-Path $integrationRoot 'Launch.ps1'
     $hermesDirectory = Split-Path -Parent $script:Hermes
@@ -130,6 +135,14 @@ if (Get-TiitLaunchDirectory $state.hermesHome 'hermesHome' -Optional) { throw 'L
             $readerFixture, $launcher, $statePath, $hermesDirectory, $managedGitDirectory)
         Assert-TiitFixture ($probe.Code -eq 0 -and $probe.Text -eq 'paths-ok') 'Native launcher did not read the separately registered managed Git path.'
     }
+    Copy-Item -LiteralPath (Join-Path $script:PayloadDirectory 'Launch.ps1') -Destination (Join-Path $integrationCheckout 'packaging\Launch.ps1') -Force
+    New-TiitFixtureFile (Join-Path $integrationCheckout 'panel.ps1') @'
+[IO.File]::WriteAllText((Join-Path (Get-Location).Path 'panel-launch.txt'), [Threading.Thread]::CurrentThread.GetApartmentState())
+'@
+    $panelLaunch = Invoke-TiitProcess $shell @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $launcher)
+    $panelReceipt = Join-Path $integrationCheckout 'panel-launch.txt'
+    Assert-TiitFixture ($panelLaunch.Code -eq 0 -and (Test-Path -LiteralPath $panelReceipt -PathType Leaf) -and
+        [IO.File]::ReadAllText($panelReceipt) -ceq 'STA') 'The registered launcher did not open the panel in its checkout without VBScript.'
     $links = @(Get-ChildItem -LiteralPath $testPrograms -Filter '*.lnk')
     Assert-TiitFixture ($links.Count -eq 2) 'The real COM registration did not create both shortcuts.'
     $shortcuts = @($links | ForEach-Object { [HermesTiit.WindowsShortcuts]::Read($_.FullName) })
@@ -195,8 +208,10 @@ Remove-TiitIntegration $Root $Key $Programs $Desktop
         $script:InstallRoot = Join-Path $env:LOCALAPPDATA 'Programs\Hermes-TIIT'
         $script:ManagedCheckout = Join-Path $script:InstallRoot 'app'
         $script:Version = '0.23.6'
+        $script:VersionDetails = ' (fixture)'
         $script:PythonExists = $true
         $script:ProfileSource = ''
+        $script:InterruptedProfile = $null
         $script:ForeignOrigin = $false
         $script:Dirty = $false
         $script:Branch = 'main'
@@ -246,9 +261,13 @@ Remove-TiitIntegration $Root $Key $Programs $Desktop
         }
         if ($File -eq $script:FixtureHermes) {
             if ($Arguments[0] -eq '--version') {
-                return @{ Code = 0; Text = "Hermes Agent v$script:Version (fixture)`nInstall directory: $env:HERMES_HOME\hermes-agent" }
+                return @{ Code = 0; Text = "Hermes Agent v$($script:Version)$($script:VersionDetails)`nInstall directory: $env:HERMES_HOME\hermes-agent" }
             }
             if ($Arguments[2] -eq '--help') { return @{ Code = 0; Text = "usage: hermes profile $($Arguments[1]) --yes" } }
+            if ($script:InterruptedProfile) {
+                if ($Arguments[1] -eq 'show') { return @{ Code = 0; Text = "Path: $script:InterruptedProfile" } }
+                if ($Arguments[1] -eq 'info') { return @{ Code = 1; Text = 'Profile manifest unavailable.' } }
+            }
             if ($Arguments[1] -eq 'show' -and !$script:ProfileSource) {
                 return @{ Code = 1; Text = "Error: Profile 'tiit' does not exist." }
             }
@@ -345,6 +364,15 @@ Remove-TiitIntegration $Root $Key $Programs $Desktop
     $script:ForeignOrigin = $true
     Assert-TiitFixture ((Invoke-TiitInstaller) -eq 1 -and $script:Calls.Count -eq 0) 'Foreign origin reached updater.'
 
+    Reset-TiitFixture 'recover-interrupted-profile'
+    New-TiitFixtureFile $script:FixtureHermes
+    Assert-TiitFixture ((Invoke-TiitInstaller) -eq 0) 'Managed fixture install failed.'
+    $script:Calls.Clear()
+    $script:InterruptedProfile = Join-Path $env:HERMES_HOME 'profiles\tiit'
+    Assert-TiitFixture ((Invoke-TiitInstaller) -eq 1 -and $script:Calls.Count -eq 0) 'Unknown damaged profile reached updater.'
+    New-TiitFixtureFile (Join-Path $env:HERMES_HOME 'profiles\.tiit-update-pending\receipt.json')
+    Assert-TiitFixture ((Invoke-TiitInstaller) -eq 0 -and ($script:Calls -join ',') -eq 'updater,shortcut') 'Recovery did not reach managed updater.'
+
     Reset-TiitFixture 'local-data-fallback'
     $script:FixtureLocalData = $env:LOCALAPPDATA
     function Get-TiitWindowsLocalDataDirectory { $script:FixtureLocalData }
@@ -373,6 +401,20 @@ Remove-TiitIntegration $Root $Key $Programs $Desktop
     New-TiitFixtureFile $script:FixtureHermes
     $script:Version = '0.23.3'
     Assert-TiitFixture ((Invoke-TiitInstaller) -eq 1 -and $script:Calls.Count -eq 0) 'Existing incompatible Hermes was overwritten.'
+
+    Reset-TiitFixture 'stable-hermes-build'
+    New-TiitFixtureFile $script:FixtureHermes
+    $script:Version = '0.23.4+1075.g45e9584'
+    $script:VersionDetails = ' (2026.9.24) · stable'
+    Assert-TiitFixture ((Invoke-TiitInstaller) -eq 0 -and ($script:Calls -join ',') -eq 'clone,updater,shortcut') 'Stable managed Hermes with build metadata was rejected or overwritten.'
+
+    foreach ($badVersion in @('0.23.3+1075.g45e9584', '0.23.4-rc.1+1075.g45e9584', '0.23.4+1075..g45e9584',
+        '0.23.4garbage', '0.23.4.1', '0.23.4+')) {
+        Reset-TiitFixture ('bad-version-' + [guid]::NewGuid().ToString('N'))
+        New-TiitFixtureFile $script:FixtureHermes
+        $script:Version = $badVersion
+        Assert-TiitFixture ((Invoke-TiitInstaller) -eq 1 -and $script:Calls.Count -eq 0) "Invalid Hermes version reached dependency setup: $badVersion."
+    }
 
     Reset-TiitFixture 'missing-python'
     New-TiitFixtureFile $script:FixtureHermes
@@ -433,6 +475,8 @@ Remove-TiitIntegration $Root $Key $Programs $Desktop
     Write-Output 'Installer checks passed: fresh install, retry, lock, managed dependencies, conflicts, legacy upgrade, exit codes, and Windows integration.'
 } finally {
     if (Test-Path -LiteralPath $script:FixtureRegistry) { Remove-Item -LiteralPath $script:FixtureRegistry -Force }
+    if (Test-Path -LiteralPath $fixtureRegistryParent) { Remove-Item -LiteralPath $fixtureRegistryParent -Force }
+    if (Test-Path -LiteralPath $fixtureRegistryRoot) { Remove-Item -LiteralPath $fixtureRegistryRoot -Force }
     $env:LOCALAPPDATA = $oldLocalData
     $env:HERMES_HOME = $oldHermesHome
     $target = Get-Item -LiteralPath $fixtureRoot -Force -ErrorAction SilentlyContinue

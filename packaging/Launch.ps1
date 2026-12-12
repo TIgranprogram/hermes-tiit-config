@@ -65,9 +65,15 @@ if ($MyInvocation.InvocationName -ne '.') {
             if ($LASTEXITCODE -ne 0) { Write-Host 'Вход в GitHub не завершён. Исправьте причину и снова откройте ярлык.' }
             return
         }
-        $vbs = Join-Path $checkout 'Hermes-TIIT.vbs'
-        if (!(Test-Path -LiteralPath $vbs -PathType Leaf)) { throw 'Launcher is missing.' }
-        & (Join-Path $env:SystemRoot 'System32\wscript.exe') $vbs
+        $panel = Join-Path $checkout 'panel.ps1'
+        if (!(Test-Path -LiteralPath $panel -PathType Leaf)) { throw 'Panel is missing.' }
+        $shell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+        $arguments = '-NoProfile -STA -ExecutionPolicy Bypass -File "{0}"' -f $panel
+        $process = Start-Process -FilePath $shell -ArgumentList $arguments -WorkingDirectory $checkout -WindowStyle Hidden -PassThru
+        try {
+            $process.WaitForExit()
+            if ($process.ExitCode -ne 0) { throw 'Panel failed.' }
+        } finally { $process.Dispose() }
     } catch {
         Add-Type -AssemblyName System.Windows.Forms
         [void][Windows.Forms.MessageBox]::Show(

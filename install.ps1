@@ -140,7 +140,8 @@ function Initialize-TiitHermes([string]$HermesHome) {
         Write-TiitInstallStatus 'Проверяю установленный Hermes Agent.'
     }
     $version = Invoke-TiitProcess $hermes @('--version')
-    $versionMatch = [regex]::Match($version.Text, '(?m)^Hermes Agent v?(?<version>\d+\.\d+\.\d+)(?:\s|$)')
+    # Stable managed Windows builds append SemVer build metadata to the release version.
+    $versionMatch = [regex]::Match($version.Text, '(?m)^Hermes Agent v?(?<version>[0-9]+\.[0-9]+\.[0-9]+)(?:\+[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*)?(?:[ \t]|\r?$)')
     $locationMatch = [regex]::Match($version.Text, '(?m)^Install directory:\s*(?<path>.+?)\s*$')
     if ($version.Code -ne 0 -or !$versionMatch.Success -or !$locationMatch.Success -or
         [version]$versionMatch.Groups['version'].Value -lt [version]'0.23.4') {
@@ -160,7 +161,7 @@ function Initialize-TiitHermes([string]$HermesHome) {
     Add-TiitPath (Split-Path -Parent $hermes)
 }
 
-function Get-TiitProfileSource {
+function Get-TiitProfileSource([string]$ManagedCheckout) {
     $profile = Invoke-TiitProcess $script:Hermes @('profile', 'show', 'tiit')
     if ($profile.Code -ne 0) {
         if ($profile.Text -match "(?i)Profile\s+'tiit'\s+does not exist") { return }
@@ -170,6 +171,18 @@ function Get-TiitProfileSource {
     $source = [regex]::Match($info.Text, '(?m)^Source:\s*(?<path>.+?)\s*$').Groups['path'].Value.Trim().Trim('"')
     if ($info.Code -ne 0 -or $source -notmatch '^(?:[a-zA-Z]:[\\/]|\\\\[^\\])' -or
         !(Test-Path -LiteralPath $source -PathType Container)) {
+        # A stopped distribution write can temporarily leave no readable
+        # manifest. The managed updater can validate the journal's ownership.
+        $profilePath = [regex]::Match($profile.Text, '(?m)^Path:\s*(?<path>.+?)\s*$').Groups['path'].Value.Trim().Trim('"')
+        if ($profilePath -match '^(?:[a-zA-Z]:[\\/]|\\\\[^\\])' -and
+            (Split-Path -Leaf $profilePath) -eq 'tiit' -and (Test-Path -LiteralPath $ManagedCheckout -PathType Container)) {
+            $parent = Split-Path -Parent $profilePath
+            if ((Split-Path -Leaf $parent) -eq 'profiles') {
+                $journal = Join-Path $parent '.tiit-update-pending'
+                Assert-TiitPlainEntry $journal $true
+                if (Test-Path -LiteralPath $journal -PathType Container) { return $ManagedCheckout }
+            }
+        }
         Stop-TiitInstall 'Профиль tiit уже существует и принадлежит другому источнику. Откройте пульт из исходного клона профиля.'
     }
     return [IO.Path]::GetFullPath($source).TrimEnd('\', '/')
@@ -248,7 +261,7 @@ function Assert-TiitCheckout([string]$Directory) {
     if ($null -eq $changes -or $changes) {
         Stop-TiitInstall 'В существующем клоне Hermes TIIT есть локальные изменения. Сохраните их и повторите установку.'
     }
-    foreach ($name in @('update.ps1', 'setup.ps1', 'distribution.yaml', 'Hermes-TIIT.vbs')) {
+    foreach ($name in @('update.ps1', 'setup.ps1', 'distribution.yaml', 'panel.ps1')) {
         $path = Join-Path $Directory $name
         Assert-TiitPlainEntry $path $false
         if (!(Test-Path -LiteralPath $path -PathType Leaf)) { Stop-TiitInstall 'В клоне отсутствуют обязательные файлы Hermes TIIT.' }
@@ -351,6 +364,12 @@ function Register-TiitLaunch([string]$Root, [string]$Checkout) {
     }
 
     if (!(Test-Path -LiteralPath $key)) {
+        $parentKey = Split-Path -Parent $key
+        if (!(Test-Path -LiteralPath $parentKey)) {
+            # A clean Windows profile can lack the per-user Uninstall key.
+            $parent = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($parentKey.Substring('HKCU:\'.Length))
+            $parent.Dispose()
+        }
         [void](New-Item -Path $key)
         [void](New-ItemProperty -LiteralPath $key -Name 'InstallLocation' -Value $Root -PropertyType String)
     }
@@ -419,8 +438,8 @@ function Invoke-TiitInstaller {
         $hermesHome = if ($env:HERMES_HOME) { $env:HERMES_HOME } else { Join-Path $env:LOCALAPPDATA 'hermes' }
         $fallback = 'Не удалось подготовить Hermes Agent. Проверьте доступ к официальному сайту Hermes и повторите запуск.'
         Initialize-TiitHermes $hermesHome
-        $source = Get-TiitProfileSource
         $checkout = Join-Path $root 'app'
+        $source = Get-TiitProfileSource $checkout
         if ($source) { $checkout = $source }
 
         $fallback = 'Не удалось подготовить Git. Проверьте доступ к GitHub и повторите запуск.'

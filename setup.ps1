@@ -118,7 +118,218 @@ function Enable-TiitBuiltinTools {
     Write-Output ('Встроенные группы CLI включены для новых сеансов ({0}). Сервисы без нужного подключения останутся недоступны.' -f $toolsets.Count)
 }
 
-function Get-TiitProfileState([ref]$Path) {
+# The native distribution writer and learning installer replace several independent
+# paths. Save just those paths, leaving live sessions and unrelated personal files alone.
+function Get-TiitUpdatePaths {
+    @('SOUL.md', 'config.yaml', 'distribution.yaml', '.env.EXAMPLE', 'skills\project-start',
+        'plugins\tiit-learning\__init__.py', 'plugins\tiit-learning\plugin.yaml',
+        '.tiit-experience-launch.json', '.tiit-learning-active')
+}
+
+function Get-TiitUpdateEntry([string]$Path) {
+    $entry = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+    if ($entry -and ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw 'Для безопасного обновления служебные папки и файлы профиля должны быть без ссылок.'
+    }
+    return $entry
+}
+
+function Assert-TiitUpdateAncestors([string]$Path) {
+    $directory = Split-Path -Parent $Path
+    while ($directory) {
+        $entry = Get-TiitUpdateEntry $directory
+        if ($entry -and !$entry.PSIsContainer) { throw 'Путь обновления профиля перекрыт файлом.' }
+        $directory = Split-Path -Parent $directory
+    }
+}
+
+function Get-TiitUpdateFingerprint([string]$Path) {
+    $entry = Get-TiitUpdateEntry $Path
+    if (!$entry) { return '-' }
+    if (!$entry.PSIsContainer) { return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash }
+    $children = @(Get-ChildItem -LiteralPath $Path -Force | Sort-Object Name | ForEach-Object {
+        @($_.Name, (Get-TiitUpdateFingerprint $_.FullName))
+    })
+    return ConvertTo-Json -InputObject $children -Compress
+}
+
+function Get-TiitProfileUpdateKey([string]$Path) {
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        $value = [IO.Path]::GetFullPath($Path).TrimEnd('\', '/').ToUpperInvariant()
+        return [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($value))).Replace('-', '').ToLowerInvariant()
+    } finally { $sha.Dispose() }
+}
+
+function Get-TiitSetupGitRevision {
+    # Older updaters call this setup after fast-forwarding but record their
+    # receipt only in an unscoped marker. Record the verified checkout here too.
+    $git = Get-Command git -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (!$git) { return }
+    $status = Invoke-TiitRuntimeProcess $git.Source @('-C', $PSScriptRoot, 'status', '--porcelain=v1', '--untracked-files=all') 8
+    if (!$status.Started -or $status.TimedOut -or $status.ExitCode -ne 0 -or $status.Stdout.Trim()) { return }
+    $fields = Invoke-TiitRuntimeProcess $git.Source @('-C', $PSScriptRoot, 'rev-parse', '--show-toplevel', '--git-common-dir', 'HEAD') 8
+    if (!$fields.Started -or $fields.TimedOut -or $fields.ExitCode -ne 0) { return }
+    $values = @($fields.Stdout.Trim() -split '\r?\n')
+    if ($values.Count -ne 3 -or [IO.Path]::GetFullPath($values[0]) -ine $PSScriptRoot -or $values[2] -cnotmatch '^[a-f0-9]{40,64}$') { return }
+    $gitDirectory = $values[1]
+    if (![IO.Path]::IsPathRooted($gitDirectory)) { $gitDirectory = Join-Path $PSScriptRoot $gitDirectory }
+    return [pscustomobject]@{ Directory = [IO.Path]::GetFullPath($gitDirectory); Revision = $values[2] }
+}
+
+function Save-TiitSetupRevision($Checkout, [string]$Profile) {
+    if (!$Checkout) { return }
+    $current = Get-TiitSetupGitRevision
+    if (!$current -or $current.Directory -ine $Checkout.Directory -or $current.Revision -cne $Checkout.Revision) { return }
+    $marker = Join-Path $Checkout.Directory ('hermes-tiit-applied-revision-' + (Get-TiitProfileUpdateKey $Profile))
+    $temporary = $marker + '.' + [guid]::NewGuid().ToString('N') + '.tmp'
+    try {
+        [IO.File]::WriteAllText($temporary, $Checkout.Revision)
+        if ([IO.File]::Exists($marker)) { [IO.File]::Replace($temporary, $marker, [NullString]::Value) }
+        else { [IO.File]::Move($temporary, $marker) }
+    } finally { if ([IO.File]::Exists($temporary)) { [IO.File]::Delete($temporary) } }
+}
+
+function Get-TiitUpdateJournal([string]$Profile, [switch]$AllowNonstandardProfile) {
+    $full = [IO.Path]::GetFullPath($Profile).TrimEnd('\', '/')
+    $parent = Split-Path -Parent $full
+    if ((Split-Path -Leaf $full) -ne 'tiit' -or (Split-Path -Leaf $parent) -ne 'profiles') {
+        if ($AllowNonstandardProfile) { return }
+        throw 'Hermes сообщил неожиданный путь профиля tiit.'
+    }
+    Assert-TiitUpdateAncestors (Join-Path $full 'distribution.yaml')
+    $journal = Join-Path $parent '.tiit-update-pending'
+    $entry = Get-TiitUpdateEntry $journal
+    if ($entry -and !$entry.PSIsContainer) { throw 'Журнал восстановления профиля недоступен.' }
+    return $journal
+}
+
+function Read-TiitUpdateJournal([string]$Journal, [string]$Profile) {
+    $receipt = Join-Path $Journal 'receipt.json'
+    $entry = Get-TiitUpdateEntry $receipt
+    if (!$entry -or $entry.PSIsContainer) { throw 'Журнал восстановления профиля неполон.' }
+    $data = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($receipt))
+    if ($data.owner -cne (Get-TiitProfileUpdateKey $PSScriptRoot)) {
+        throw 'Резервная копия профиля создана другим источником.'
+    }
+    if ($data.token -cnotmatch '^[a-f0-9]{32}$' -or
+        $data.files -isnot [array] -or $data.files.Count -ne @(Get-TiitUpdatePaths).Count -or
+        @($data.files | Where-Object { $_ -isnot [string] -or !$_ }).Count) {
+        throw 'Журнал восстановления профиля неполон.'
+    }
+    $anchor = Get-TiitUpdateEntry (Join-Path $Profile ('.tiit-update-' + $data.token))
+    if (!$anchor -or $anchor.PSIsContainer -or $anchor.Length -ne 0) {
+        throw 'Исходная папка профиля tiit была заменена. Резервная копия сохранена.'
+    }
+    return $data
+}
+
+function Remove-TiitUpdateSnapshot([string]$Path) {
+    # Never traverse links, including when removing a recovery snapshot.
+    $null = Get-TiitUpdateFingerprint $Path
+    if (Get-TiitUpdateEntry $Path) { Remove-Item -LiteralPath $Path -Recurse -Force }
+}
+
+function Complete-TiitUpdateSnapshot([string]$Profile, [string]$Journal) {
+    # Rename is the commit point. An interrupted cleanup cannot turn a committed
+    # update into a rollback on the next launch.
+    $receipt = Read-TiitUpdateJournal $Journal $Profile
+    $complete = $Journal + '.complete-' + $receipt.token
+    [IO.Directory]::Move($Journal, $complete)
+    Remove-Item -LiteralPath (Join-Path $Profile ('.tiit-update-' + $receipt.token)) -ErrorAction SilentlyContinue
+    try { Remove-TiitUpdateSnapshot $complete } catch { }
+}
+
+function Restore-TiitUpdateSnapshot([string]$Profile, [string]$Journal) {
+    $receipt = Read-TiitUpdateJournal $Journal $Profile
+    $paths = @(Get-TiitUpdatePaths)
+    for ($index = 0; $index -lt $paths.Count; $index++) {
+        $target = Join-Path $Profile $paths[$index]
+        Assert-TiitUpdateAncestors $target
+        $null = Get-TiitUpdateFingerprint $target
+        $copy = Join-Path $Journal ([string]$index)
+        if ((Get-TiitUpdateFingerprint $copy) -cne $receipt.files[$index]) {
+            throw 'Проверка резервной копии не пройдена. Повторите после проверки журнала восстановления.'
+        }
+    }
+    for ($index = 0; $index -lt $paths.Count; $index++) {
+        $copy = Join-Path $Journal ([string]$index)
+        $target = Join-Path $Profile $paths[$index]
+        if ((Get-TiitUpdateFingerprint $target) -ceq $receipt.files[$index]) { continue }
+        Remove-TiitUpdateSnapshot $target
+        if ($receipt.files[$index] -ne '-') {
+            [void][IO.Directory]::CreateDirectory((Split-Path -Parent $target))
+            Copy-Item -LiteralPath $copy -Destination $target -Recurse -Force
+        }
+        if ((Get-TiitUpdateFingerprint $target) -cne $receipt.files[$index]) {
+            throw 'Восстановление файлов профиля не подтверждено. Резервная копия сохранена.'
+        }
+    }
+    Complete-TiitUpdateSnapshot $Profile $Journal
+}
+
+function New-TiitUpdateSnapshot([string]$Profile, [string]$Journal) {
+    $token = [guid]::NewGuid().ToString('N')
+    $anchor = Join-Path $Profile ('.tiit-update-' + $token)
+    $staging = $Journal + '.staging-' + $token
+    [void][IO.Directory]::CreateDirectory($staging)
+    $published = $false
+    try {
+        $access = New-Object Security.AccessControl.DirectorySecurity
+        $access.SetAccessRuleProtection($true, $false)
+        $account = [Security.Principal.WindowsIdentity]::GetCurrent()
+        try {
+            $rule = New-Object Security.AccessControl.FileSystemAccessRule(
+                $account.User, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')
+            $access.AddAccessRule($rule)
+        } finally { $account.Dispose() }
+        Set-Acl -LiteralPath $staging -AclObject $access
+        $paths = @(Get-TiitUpdatePaths)
+        $files = @(for ($index = 0; $index -lt $paths.Count; $index++) {
+            $source = Join-Path $Profile $paths[$index]
+            Assert-TiitUpdateAncestors $source
+            $fingerprint = Get-TiitUpdateFingerprint $source
+            $copy = Join-Path $staging ([string]$index)
+            if ($fingerprint -ne '-') { Copy-Item -LiteralPath $source -Destination $copy -Recurse -Force }
+            if ((Get-TiitUpdateFingerprint $copy) -cne $fingerprint) {
+                throw 'Не удалось проверить резервную копию файлов профиля tiit.'
+            }
+            $fingerprint
+        })
+        $receipt = @{ owner = Get-TiitProfileUpdateKey $PSScriptRoot; token = $token; files = $files }
+        [IO.File]::WriteAllText((Join-Path $staging 'receipt.json'), ($receipt | ConvertTo-Json -Compress))
+        [IO.File]::Open($anchor, 'CreateNew', 'Write', 'None').Dispose()
+        [IO.Directory]::Move($staging, $Journal)
+        $published = $true
+    } finally {
+        if (!$published -and (Get-TiitUpdateEntry $anchor)) { Remove-Item -LiteralPath $anchor }
+        Remove-TiitUpdateSnapshot $staging
+    }
+}
+
+function Update-TiitOwnedProfile([string]$Profile) {
+    $journal = Get-TiitUpdateJournal $Profile
+    $lockPath = $journal + '.lock'
+    $null = Get-TiitUpdateEntry $lockPath
+    try { $lock = [IO.File]::Open($lockPath, 'OpenOrCreate', 'ReadWrite', 'None') }
+    catch [IO.IOException] { throw 'Обновление профиля уже выполняется. Повторите позже.' }
+    try {
+        if (Get-TiitUpdateEntry $journal) { Restore-TiitUpdateSnapshot $Profile $journal }
+        if ((Get-TiitProfileState) -ne 'Owned') { throw 'Владелец профиля tiit изменился перед обновлением.' }
+        New-TiitUpdateSnapshot $Profile $journal
+        try {
+            Invoke-HermesChecked @('profile', 'update', 'tiit', '--yes') 'Не удалось обновить профиль tiit'
+            Install-TiitLearning $Profile
+            Complete-TiitUpdateSnapshot $Profile $journal
+        } catch {
+            Restore-TiitUpdateSnapshot $Profile $journal
+            throw
+        }
+    } finally { $lock.Dispose() }
+}
+
+
+function Get-TiitProfileState([ref]$Path, [switch]$AllowPendingUpdate) {
     # `profile show` is read-only and distinguishes a live profile from an absent one.
     # Do not use `-p tiit config path` here: resolving a missing profile can create its home.
     $ErrorActionPreference = 'Continue'
@@ -133,6 +344,13 @@ function Get-TiitProfileState([ref]$Path) {
     $pathMatch = [regex]::Match($showText, '(?m)^Path:\s*(?<path>.+?)\s*$')
     if (!$pathMatch.Success) { throw 'Hermes не сообщил путь профиля tiit.' }
     $profileDirectory = $pathMatch.Groups['path'].Value.Trim().Trim('"')
+    $journal = Get-TiitUpdateJournal $profileDirectory -AllowNonstandardProfile
+    if ($journal -and (Get-TiitUpdateEntry $journal)) {
+        $null = Read-TiitUpdateJournal $journal $profileDirectory
+        if (!$AllowPendingUpdate) { throw 'Сначала завершите восстановление профиля кнопкой проверки обновлений.' }
+        if ($Path) { $Path.Value = $profileDirectory }
+        return 'Owned'
+    }
     if (!(Test-Path -LiteralPath (Join-Path $profileDirectory 'distribution.yaml') -PathType Leaf)) {
         return 'Foreign'
     }
@@ -154,13 +372,7 @@ function Get-TiitProfileState([ref]$Path) {
     return 'Foreign'
 }
 
-function Install-TiitLearning([string]$ProfileDirectory) {
-    $installer = Join-Path $PSScriptRoot 'learning-profile.py'
-    if (!(Test-Path -LiteralPath $installer -PathType Leaf)) {
-        if (!(Test-Path -LiteralPath (Join-Path $PSScriptRoot 'plugins\tiit-learning') -PathType Container)) { return }
-        throw 'Не найден установщик обучения learning-profile.py.'
-    }
-
+function Get-TiitProfilePython {
     $hermesPath = (Get-Command hermes -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
     $binDirectory = Split-Path -Parent $hermesPath
     $installDirectory = Join-Path (Split-Path -Parent $binDirectory) 'hermes-agent'
@@ -172,14 +384,92 @@ function Install-TiitLearning([string]$ProfileDirectory) {
             $pythonPath = Get-TiitHermesPython $installDirectory
         }
     }
-    if (!$pythonPath) { throw 'Не найден Python установленного Hermes для настройки обучения TIIT.' }
+    if (!$pythonPath) { throw 'Не найден Python установленного Hermes для подготовки профиля TIIT.' }
     # Match Hermes' launcher contract: boot from its checkout, then let hermes_bootstrap
     # select the managed dependency generation before importing hermes_cli.
     $pythonLayout = Get-TiitHermesPythonLayout $installDirectory $pythonPath
     if ($pythonLayout -eq 'Managed' -and !(Test-Path -LiteralPath (Join-Path $installDirectory 'hermes_bootstrap.py') -PathType Leaf)) {
         throw 'Не найден bootstrap Hermes для управляемого Python.'
     }
-    $bootstrapMode = if ($pythonLayout -eq 'Managed') { 'required' } else { 'legacy' }
+    return [pscustomobject]@{
+        Python = $pythonPath
+        Directory = $installDirectory
+        Mode = if ($pythonLayout -eq 'Managed') { 'required' } else { 'legacy' }
+    }
+}
+
+function Install-TiitDistribution {
+    $runtime = Get-TiitProfilePython
+    # Import the installed runtime before changing HERMES_HOME in this child.
+    # Launching a separate Hermes CLI with a new home would provision dependencies.
+    $code = @'
+import os
+import stat
+import sys
+import tempfile
+from pathlib import Path
+
+from hermes_cli.profile_distribution import install_distribution, plan_install
+
+
+def refuse_links(path):
+    for entry in (path, *path.parents):
+        try:
+            attributes = entry.lstat()
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(attributes.st_mode) or getattr(attributes, "st_file_attributes", 0) & 0x400:
+            raise OSError("Profile installation paths cannot be links.")
+
+
+source = sys.argv[1]
+with tempfile.TemporaryDirectory(prefix="tiit-profile-plan-") as work:
+    target = plan_install(source, Path(work)).target_dir
+if not target.is_absolute() or target.name != "tiit" or target.parent.name != "profiles":
+    raise OSError("Hermes reported an unexpected profile destination.")
+refuse_links(target)
+if target.exists():
+    raise FileExistsError("An existing profile directory was left unchanged.")
+tombstone = target.parent / ".deleted" / target.name
+refuse_links(tombstone)
+if tombstone.exists():
+    # The stock CLI owns restoration of deliberately deleted profiles.
+    sys.exit(32)
+stage_parent = target.parent.parent.parent
+with tempfile.TemporaryDirectory(prefix=".tiit-first-install-", dir=stage_parent) as stage:
+    expected = Path(stage) / "profiles" / "tiit"
+    os.environ["HERMES_HOME"] = stage
+    with tempfile.TemporaryDirectory(prefix="plan-", dir=stage) as work:
+        if plan_install(source, Path(work)).target_dir != expected:
+            raise OSError("Hermes did not accept the isolated profile root.")
+    installed = install_distribution(source)
+    if installed.target_dir != expected or not (expected / "distribution.yaml").is_file():
+        raise OSError("Hermes did not confirm the staged profile.")
+    refuse_links(target)
+    refuse_links(tombstone)
+    if tombstone.exists():
+        raise FileExistsError("The profile was deleted during installation.")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    # Windows rename fails if the destination appeared after the initial probe.
+    expected.rename(target)
+'@
+    $targetScript = Join-Path ([IO.Path]::GetTempPath()) ('tiit-profile-install-' + [guid]::NewGuid().ToString('N') + '.py')
+    try {
+        [IO.File]::WriteAllText($targetScript, $code)
+        & $runtime.Python -I -B -c (Get-TiitHermesBootstrapCode) $runtime.Mode $runtime.Directory $targetScript $PSScriptRoot
+        if ($LASTEXITCODE -eq 32) {
+            Invoke-HermesChecked @('profile', 'install', $PSScriptRoot, '--yes') 'Не удалось восстановить удалённый профиль tiit'
+        } elseif ($LASTEXITCODE -ne 0) { throw 'Не удалось установить профиль tiit. Проверьте папку профиля и повторите запуск.' }
+    } finally { Remove-Item -LiteralPath $targetScript -Force -ErrorAction SilentlyContinue }
+}
+
+function Install-TiitLearning([string]$ProfileDirectory) {
+    $installer = Join-Path $PSScriptRoot 'learning-profile.py'
+    if (!(Test-Path -LiteralPath $installer -PathType Leaf)) {
+        if (!(Test-Path -LiteralPath (Join-Path $PSScriptRoot 'plugins\tiit-learning') -PathType Container)) { return }
+        throw 'Не найден установщик обучения learning-profile.py.'
+    }
+    $runtime = Get-TiitProfilePython
     $invokeInstaller = Get-TiitHermesBootstrapCode
     $experienceScript = Join-Path $PSScriptRoot 'experience.ps1'
     $stableShell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
@@ -187,7 +477,7 @@ function Install-TiitLearning([string]$ProfileDirectory) {
     if ((Test-Path -LiteralPath $experienceScript -PathType Leaf) -and (Test-Path -LiteralPath $stableShell -PathType Leaf)) {
         $installerArgs += @('--experience-script', $experienceScript, '--powershell-path', $stableShell)
     }
-    & $pythonPath -I -B -c $invokeInstaller $bootstrapMode $installDirectory $installer @installerArgs
+    & $runtime.Python -I -B -c $invokeInstaller $runtime.Mode $runtime.Directory $installer @installerArgs
     if ($LASTEXITCODE -ne 0) { throw 'Не удалось обновить настройки обучения TIIT.' }
 }
 
@@ -217,18 +507,17 @@ function Read-TiitSkillCatalog([int]$Days) {
 
 function Ensure-TiitProfile([switch]$ApplyUpdate, [ref]$Path) {
     $profileDirectory = ''
-    $state = Get-TiitProfileState ([ref]$profileDirectory)
+    $state = Get-TiitProfileState ([ref]$profileDirectory) -AllowPendingUpdate:$ApplyUpdate
     switch ($state) {
         'Missing' {
-            Invoke-HermesChecked @('profile', 'install', $PSScriptRoot, '--yes') 'Не удалось установить профиль tiit'
+            Install-TiitDistribution
             if ((Get-TiitProfileState ([ref]$profileDirectory)) -ne 'Owned') { throw 'Не удалось подтвердить установленный профиль tiit.' }
             Install-TiitLearning $profileDirectory
         }
         'Owned' {
             if ($ApplyUpdate) {
-                Invoke-HermesChecked @('profile', 'update', 'tiit', '--yes') 'Не удалось обновить профиль tiit'
-            }
-            if ($ApplyUpdate -or $Action -eq 'Install') { Install-TiitLearning $profileDirectory }
+                Update-TiitOwnedProfile $profileDirectory
+            } elseif ($Action -eq 'Install') { Install-TiitLearning $profileDirectory }
         }
         default { throw 'Профиль tiit уже существует, но принадлежит другому источнику или не является дистрибутивом. Он не изменён.' }
     }
@@ -308,14 +597,26 @@ try {
     Initialize-TiitProcessEnvironment
     if (!(Get-Command hermes -CommandType Application -ErrorAction SilentlyContinue)) { throw 'Hermes CLI не найден.' }
     if ($CheckProfile) {
-        Write-Output (Get-TiitProfileState)
+        $profileDirectory = ''
+        $profileState = Get-TiitProfileState ([ref]$profileDirectory) -AllowPendingUpdate
+        if ($env:TIIT_UPDATE_PROFILE_ID -eq '1' -and $profileState -eq 'Owned') {
+            $key = Get-TiitProfileUpdateKey $profileDirectory
+            $journal = Get-TiitUpdateJournal $profileDirectory -AllowNonstandardProfile
+            $pending = $journal -and (Get-TiitUpdateEntry $journal)
+            Write-Output "$profileState $key $([int]$pending)"
+        } else { Write-Output $profileState }
     } elseif ($Update) {
-        Ensure-TiitProfile -ApplyUpdate
+        $checkout = $null
+        if ($env:TIIT_UPDATE_WRITES_MARKER -ne '1') { $checkout = Get-TiitSetupGitRevision }
+        $profileDirectory = ''
+        Ensure-TiitProfile -ApplyUpdate -Path ([ref]$profileDirectory)
         . (Join-Path $PSScriptRoot 'packaging\DesktopShortcut.ps1')
         $shortcutState = Set-TiitDesktopShortcut -Checkout $PSScriptRoot
         if ($shortcutState -eq 'conflict') {
             Write-Warning 'На рабочем столе уже есть другой ярлык Hermes TIIT. Этот ярлык сохранён.'
         }
+        try { Save-TiitSetupRevision $checkout $profileDirectory }
+        catch { Write-Verbose 'Не удалось сохранить отметку применённой ревизии для прежнего обновляющего скрипта.' }
     } elseif ($Action -eq 'Sync') {
         $result = Invoke-UpdateScript
     } elseif ($Action -eq 'Skills') {

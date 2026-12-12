@@ -53,11 +53,17 @@ function Set-TiitDesktopShortcut {
     param([Parameter(Mandatory)][string]$Checkout, [string]$InstallRoot, [string]$PowerShell, [string]$DesktopDirectory)
 
     $checkoutPath = [IO.Path]::GetFullPath($Checkout)
-    $portableLauncher = Join-Path $checkoutPath 'Hermes-TIIT.vbs'
-    if (!(Test-TiitRegularFile $portableLauncher)) { throw 'Не найден запускатель Hermes TIIT.' }
+    $panel = Join-Path $checkoutPath 'panel.ps1'
+    if (!(Test-TiitRegularFile $panel)) { throw 'Не найден пульт Hermes TIIT.' }
+    if (!$PowerShell) { $PowerShell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe' }
     $portable = [pscustomobject]@{
+        Target = [IO.Path]::GetFullPath($PowerShell)
+        Arguments = '-NoProfile -STA -WindowStyle Hidden -ExecutionPolicy Bypass -File "{0}"' -f $panel
+        WorkingDirectory = $checkoutPath
+    }
+    $legacyPortable = [pscustomobject]@{
         Target = Join-Path $env:SystemRoot 'System32\wscript.exe'
-        Arguments = '"{0}"' -f $portableLauncher
+        Arguments = '"{0}"' -f (Join-Path $checkoutPath 'Hermes-TIIT.vbs')
         WorkingDirectory = $checkoutPath
     }
     $target = $portable
@@ -89,13 +95,14 @@ function Set-TiitDesktopShortcut {
 
     $desktop = Get-TiitDesktopDirectory $DesktopDirectory
     $shortcutPath = Join-Path $desktop 'Hermes TIIT.lnk'
+    $ownedTargets = @($target, $portable, $legacyPortable)
     Import-TiitShortcutApi
     $entry = Get-Item -LiteralPath $shortcutPath -Force -ErrorAction SilentlyContinue
     if ($entry) {
         if ($entry.PSIsContainer -or ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return 'conflict' }
         try { $shortcut = [HermesTiit.WindowsShortcuts]::Read($shortcutPath) } catch { return 'conflict' }
         $matchesTarget = Test-TiitShortcutTarget $shortcut $target
-        if (!$matchesTarget -and !(Test-TiitShortcutTarget $shortcut $portable)) { return 'conflict' }
+        if (!($ownedTargets | Where-Object { Test-TiitShortcutTarget $shortcut $_ })) { return 'conflict' }
         if ($matchesTarget -and (Test-TiitShortcutPath $shortcut.WorkingDirectory $target.WorkingDirectory) -and
             (Test-TiitShortcutPath $shortcut.IconPath $icon) -and $shortcut.IconIndex -eq 0) { return 'unchanged' }
     }
@@ -108,7 +115,7 @@ function Set-TiitDesktopShortcut {
             # Do not replace a shortcut that changed hands while we staged ours.
             if (!(Test-TiitRegularFile $shortcutPath)) { return 'conflict' }
             try { $current = [HermesTiit.WindowsShortcuts]::Read($shortcutPath) } catch { return 'conflict' }
-            if (!(Test-TiitShortcutTarget $current $target) -and !(Test-TiitShortcutTarget $current $portable)) {
+            if (!($ownedTargets | Where-Object { Test-TiitShortcutTarget $current $_ })) {
                 return 'conflict'
             }
             [IO.File]::Replace($pending, $shortcutPath, [NullString]::Value)

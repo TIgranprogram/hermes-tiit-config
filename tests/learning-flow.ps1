@@ -87,7 +87,7 @@ function Invoke-ChatFixture([string]$Mode, [string]$ProviderId = 'openai-codex',
     }
 }
 
-function Invoke-StudyInputFailure([string]$Name, [string]$ProjectDirectory) {
+function Invoke-StudyInputFailure([string]$Name, [string]$ProjectDirectory, [string]$ExpectedError) {
     $state = Join-Path $testRoot $Name
     [void][IO.Directory]::CreateDirectory($state)
     $startInfo = New-Object Diagnostics.ProcessStartInfo
@@ -103,6 +103,9 @@ function Invoke-StudyInputFailure([string]$Name, [string]$ProjectDirectory) {
     $startInfo.EnvironmentVariables['TIIT_LEARNING_TEST_DISTRIBUTION'] = $distribution
     $startInfo.EnvironmentVariables['TIIT_LEARNING_TEST_STATE'] = $state
     $startInfo.EnvironmentVariables['TIIT_LEARNING_TEST_MODE'] = $Name
+    # setup.ps1 writes both redirected streams in UTF-8 regardless of the parent console code page.
+    $startInfo.StandardOutputEncoding = $utf8
+    $startInfo.StandardErrorEncoding = $utf8
     $process = [Diagnostics.Process]::Start($startInfo)
     try {
         $stdout = $process.StandardOutput.ReadToEndAsync()
@@ -111,11 +114,14 @@ function Invoke-StudyInputFailure([string]$Name, [string]$ProjectDirectory) {
             $process.Kill()
             throw "$Name invalid project fixture exceeded 15 seconds."
         }
-        Assert-True ($process.ExitCode -ne 0) "$Name unexpectedly accepted the project folder."
-        Assert-True (($stdout.Result + $stderr.Result) -match 'папк|проект') "$Name did not explain the invalid project folder."
+        Assert-True ($process.ExitCode -eq 1) "$Name returned exit $($process.ExitCode) instead of 1."
+        $actualError = $stderr.Result.TrimEnd("`r", "`n")
+        Assert-True ($actualError -ceq $ExpectedError) "${Name}: expected '$ExpectedError', got '$actualError'. stdout: $($stdout.Result)"
     } finally { $process.Dispose() }
     Assert-True (!(Test-Path -LiteralPath (Join-Path $state 'unexpected-hermes'))) "$Name invoked Hermes despite an invalid project folder."
+    Assert-True (!(Test-Path -LiteralPath (Join-Path $state 'sync-called'))) "$Name invoked sync for an invalid project folder."
     Assert-True (!(Test-Path -LiteralPath (Join-Path $state 'before-chat.started'))) "$Name started sync for an invalid project folder."
+    Assert-True (!(Test-Path -LiteralPath (Join-Path $state 'after-chat.queued'))) "$Name queued sync for an invalid project folder."
     Assert-True (!(Test-Path -LiteralPath (Join-Path $state 'chat-start.json'))) "$Name started project analysis for an invalid project folder."
     Assert-True (!(Test-Path -LiteralPath (Join-Path $state 'profile'))) "$Name prepared the profile before rejecting the project folder."
 }
@@ -168,6 +174,10 @@ $login = switch ($mode) {
 $state = $env:TIIT_LEARNING_TEST_STATE
 $profile = Join-Path $state 'profile'
 $arguments = @($args)
+if ($env:TIIT_LEARNING_TEST_MODE -in 'study-missing-folder', 'study-empty-folder') {
+    [IO.File]::WriteAllText((Join-Path $state 'unexpected-hermes'), 'called')
+    exit 2
+}
 if ($arguments[0] -eq 'profile' -and $arguments[1] -eq 'show') {
     "Path: $profile"
     exit 0
@@ -238,6 +248,7 @@ exit /b %errorlevel%
 param([switch]$BeforeChat, [long]$ReadyAfterTicks)
 $ErrorActionPreference = 'Stop'
 $state = $env:TIIT_LEARNING_TEST_STATE
+[IO.File]::WriteAllText((Join-Path $state 'sync-called'), 'called')
 if (!$BeforeChat) {
     $order = if (Test-Path -LiteralPath (Join-Path $state 'chat-completed') -PathType Leaf) { 'after Hermes' } else { 'too early' }
     $marker = Join-Path $state 'after-chat.queued'
@@ -266,8 +277,8 @@ exit 0
     $missingStudyFolder = Join-Path $testRoot 'missing selected project'
     $emptyStudyFolder = Join-Path $testRoot 'empty selected project'
     [void][IO.Directory]::CreateDirectory($emptyStudyFolder)
-    Invoke-StudyInputFailure 'study-missing-folder' $missingStudyFolder
-    Invoke-StudyInputFailure 'study-empty-folder' $emptyStudyFolder
+    Invoke-StudyInputFailure 'study-missing-folder' $missingStudyFolder 'Выбранная папка проекта недоступна.'
+    Invoke-StudyInputFailure 'study-empty-folder' $emptyStudyFolder 'Выбранная папка проекта пуста.'
 
     $saveOptions = @('-Action', 'SaveModel', '-Provider', 'openai-codex', '-ModelId', 'fixture-model')
     $account = Invoke-AccountFixture 'save-saved' 'setup.ps1' $saveOptions 0

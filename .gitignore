@@ -6,6 +6,7 @@
 !/README.md
 !/LICENSE
 !/CHANGELOG.md
+!/TZ-Production-012.md
 !/distribution.yaml
 !/AGENTS.md
 !/config.yaml
@@ -14,6 +15,7 @@
 !/panel.ps1
 !/status.ps1
 !/Hermes-TIIT.cmd
+!/Check-TIIT.cmd
 !/Hermes-TIIT.vbs
 !/skills/
 /skills/*
@@ -41,6 +43,7 @@
 !/tests/
 /tests/*
 !/tests/update-flow.ps1
+!/tests/check-local.ps1
 !/tests/experience-flow.ps1
 !/tests/panel-startup.ps1
 !/tests/test_experience_data.py
@@ -58,6 +61,7 @@
 !/docs/accounts-008.md
 !/docs/project-study-009.md
 !/docs/branding-010.md
+!/docs/automation-011.md
 !/accounts-runtime.py
 !/accounts.ps1
 !/tests/test_accounts_runtime.py

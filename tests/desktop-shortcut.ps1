@@ -7,6 +7,7 @@ $tempRoot = [HermesTiit.WindowsShortcuts]::ExpandShortPath([IO.Path]::GetFullPat
 $root = Join-Path $tempRoot ('TIIT desktop test ' + [guid]::NewGuid().ToString('N'))
 $oldLocalData = $env:LOCALAPPDATA
 $oldPath = $env:Path
+$oldHermesHome = $env:HERMES_HOME
 
 function Assert-TiitDesktop($Condition, [string]$Message) {
     if (!$Condition) { throw $Message }
@@ -20,18 +21,39 @@ try {
     foreach ($directory in @($desktop, (Join-Path $checkout 'assets'), $installRoot)) {
         [void][IO.Directory]::CreateDirectory($directory)
     }
-    Copy-Item -LiteralPath (Join-Path $repo 'Hermes-TIIT.vbs') -Destination $checkout
+    Copy-Item -LiteralPath (Join-Path $repo 'Hermes-TIIT.cmd') -Destination $checkout
+    $panel = Join-Path $checkout 'panel.ps1'
+    [IO.File]::WriteAllText($panel, @'
+[IO.File]::WriteAllText((Join-Path (Get-Location).Path 'panel-launch.txt'), [Threading.Thread]::CurrentThread.GetApartmentState())
+'@)
     Copy-Item -LiteralPath (Join-Path $repo 'packaging/Launch.ps1') -Destination $installRoot
     $icon = Join-Path $checkout 'assets/Hermes-TIIT.ico'
     Copy-Item -LiteralPath (Join-Path $repo 'assets/Hermes-TIIT.ico') -Destination $icon
     $shortcut = Join-Path $desktop 'Hermes TIIT.lnk'
     Assert-TiitDesktop ((Set-TiitDesktopShortcut -Checkout $checkout -DesktopDirectory $desktop) -eq 'created') 'Portable shortcut was not created.'
     $data = [HermesTiit.WindowsShortcuts]::Read($shortcut)
-    Assert-TiitDesktop ($data.Arguments -ceq ('"{0}"' -f (Join-Path $checkout 'Hermes-TIIT.vbs')) -and
+    $shellPath = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $portableArguments = '-NoProfile -STA -WindowStyle Hidden -ExecutionPolicy Bypass -File "{0}"' -f $panel
+    Assert-TiitDesktop ((Test-TiitShortcutPath $data.TargetPath $shellPath) -and $data.Arguments -ceq $portableArguments -and
         (Test-TiitShortcutPath $data.IconPath $icon) -and $data.IconIndex -eq 0) 'Portable link lost its Unicode launcher or icon.'
     $firstHash = (Get-FileHash -LiteralPath $shortcut).Hash
     Assert-TiitDesktop ((Set-TiitDesktopShortcut -Checkout $checkout -DesktopDirectory $desktop) -eq 'unchanged' -and
         (Get-FileHash -LiteralPath $shortcut).Hash -eq $firstHash) 'Idempotent setup rewrote its own shortcut.'
+
+    $legacyTarget = Join-Path $env:SystemRoot 'System32\wscript.exe'
+    [HermesTiit.WindowsShortcuts]::Write($shortcut, $legacyTarget, ('"{0}"' -f (Join-Path $checkout 'Hermes-TIIT.vbs')),
+        $checkout, 'Previous portable shortcut')
+    Assert-TiitDesktop ((Set-TiitDesktopShortcut -Checkout $checkout -DesktopDirectory $desktop) -eq 'updated' -and
+        [HermesTiit.WindowsShortcuts]::Read($shortcut).Arguments -ceq $portableArguments) 'Existing VBScript shortcut was not migrated.'
+
+    $command = Join-Path $checkout 'Hermes-TIIT.cmd'
+    $receipt = Join-Path $checkout 'panel-launch.txt'
+    foreach ($options in @(@(), @('--console'))) {
+        & $command @options
+        Assert-TiitDesktop ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $receipt -PathType Leaf) -and
+            [IO.File]::ReadAllText($receipt) -ceq 'STA') 'CMD did not open the panel in its checkout.'
+        Remove-Item -LiteralPath $receipt
+    }
 
     $launchState = @{ checkout = $checkout; managedHermesInstallDirectory = $root } | ConvertTo-Json -Compress
     [IO.File]::WriteAllText((Join-Path $installRoot 'launch.json'), $launchState, [Text.UTF8Encoding]::new($false))
@@ -51,16 +73,22 @@ try {
     Assert-TiitDesktop ((Set-TiitDesktopShortcut -Checkout $checkout -DesktopDirectory $desktop) -eq 'conflict' -and
         !(Remove-TiitDesktopShortcut -InstallRoot $installRoot -DesktopDirectory $desktop) -and
         (Get-FileHash -LiteralPath $shortcut).Hash -eq $foreignHash) 'An unrelated same-name shortcut changed.'
+    [HermesTiit.WindowsShortcuts]::Write($shortcut, $legacyTarget, ('"{0}"' -f (Join-Path $root 'Other checkout\Hermes-TIIT.vbs')),
+        $root, 'Foreign VBScript shortcut')
+    $foreignHash = (Get-FileHash -LiteralPath $shortcut).Hash
+    Assert-TiitDesktop ((Set-TiitDesktopShortcut -Checkout $checkout -DesktopDirectory $desktop) -eq 'conflict' -and
+        (Get-FileHash -LiteralPath $shortcut).Hash -eq $foreignHash) 'A VBScript shortcut for another checkout was migrated.'
 
     $fixture = Join-Path $root 'update-checkout'
     $fixtureDesktop = Join-Path $root 'update-desktop'
-    $fixtureProfile = Join-Path $root 'update-profile'
+    $env:HERMES_HOME = Join-Path $root 'update-hermes'
+    $fixtureProfile = Join-Path $env:HERMES_HOME 'profiles\tiit'
     $fixtureBin = Join-Path $root 'update-bin'
     foreach ($directory in @($fixtureDesktop, $fixtureProfile, $fixtureBin,
         (Join-Path $fixture 'packaging'), (Join-Path $fixture 'assets'))) {
         [void][IO.Directory]::CreateDirectory($directory)
     }
-    foreach ($file in @('setup.ps1', 'runtime.ps1', 'Hermes-TIIT.vbs', 'packaging/DesktopShortcut.ps1',
+    foreach ($file in @('setup.ps1', 'runtime.ps1', 'panel.ps1', 'packaging/DesktopShortcut.ps1',
         'packaging/Shortcuts.cs', 'assets/Hermes-TIIT.ico')) {
         Copy-Item -LiteralPath (Join-Path $repo $file) -Destination (Join-Path $fixture $file)
     }
@@ -86,6 +114,7 @@ function Get-TiitDesktopDirectory([string]$DesktopDirectory) { return $env:TIIT_
 } finally {
     $env:LOCALAPPDATA = $oldLocalData
     $env:Path = $oldPath
+    $env:HERMES_HOME = $oldHermesHome
     $env:TIIT_TEST_DESKTOP = $null
     $env:TIIT_TEST_CHECKOUT = $null
     $env:TIIT_TEST_PROFILE = $null

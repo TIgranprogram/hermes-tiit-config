@@ -235,6 +235,7 @@ $navSkillsButton.Add_Click({ Set-PanelPage 'Skills' })
 $navStateButton.Add_Click({ Set-PanelPage 'State' })
 
 function Set-PanelPage([string]$Page) {
+    if ($Page -ne 'Project') { Stop-PanelWork }
     foreach ($key in $pages.Keys) { $pages[$key].Visible = $key -eq $Page }
     $selected = switch ($Page) {
         'Project' { $navProjectButton }
@@ -411,7 +412,62 @@ function Get-PanelPowerShellPath {
     return $candidate
 }
 
-function Start-PanelAction([string]$Action, [string[]]$Options = @()) {
+function Stop-PanelWork([string]$Message = 'Запуск отменён. Нажмите «Начать работу», чтобы повторить.') {
+    if (!$workState.Clock) { return }
+    $workState.Clock = $null
+    $workWatch.Stop()
+    $workButton.Text = 'Начать работу'
+    $workMessage.Text = $Message
+}
+
+function Resume-PanelWork {
+    if (!$workState.Clock) { return }
+    if ($updateState.RestartRequired) {
+        Stop-PanelWork 'Нажмите «Перезапустить пульт» в разделе «Состояние и архив».'
+        return
+    }
+    if ($workState.Clock.Elapsed.TotalSeconds -ge $workState.TimeoutSeconds) {
+        Stop-PanelWork 'Время ожидания истекло. Повторите запуск или нажмите «Открыть чат».'
+        return
+    }
+    if ($prepareState.Process -or $accountState.Flow -or $studyState.Process -or $pendingChange.Running -or
+        ($accountList.Process -and $accountList.Action -ne 'List')) {
+        Stop-PanelWork 'Завершите текущую операцию и повторите запуск.'
+        return
+    }
+    if (!$updateState.InitialCompleted -or $updateState.Running -or $experienceState.Running -or
+        $accountState.Reading -or $accountList.Process) { return }
+
+    $provider = $providerPicker.SelectedItem.Value
+    $snapshot = $accountList.Result
+    $status = if ($snapshot.provider -ceq $provider) { $snapshot.state }
+    if (!$panelEnvironment.HermesAvailable -or $status -eq 'missing_profile') {
+        Stop-PanelWork 'Сначала нажмите «Подготовить Hermes TIIT». Затем повторите запуск.'
+        return
+    }
+    if (!$modelId.Text.Trim()) {
+        Stop-PanelWork 'Выберите модель или нажмите «Настроить модель…».'
+        return
+    }
+    if ($status -eq 'missing' -or $snapshot.guest -or $accountState.Auth[$provider] -in 'SignedOut', 'Guest') {
+        if ($provider -in 'nous', 'openai-codex') { Stop-PanelWork 'Нажмите «Войти в браузере», затем повторите запуск.' }
+        else { Stop-PanelWork 'Настройте подключение через «Настроить модель…».' }
+        return
+    }
+    if ($status -ne 'saved' -or ($accountState.Auth.ContainsKey($provider) -and $accountState.Auth[$provider] -ne 'Saved') -or
+        ($snapshot.accounts.Count -and !($snapshot.accounts | Where-Object state -eq 'saved'))) {
+        Stop-PanelWork 'Вход не подтверждён. Проверьте подключение или нажмите «Открыть чат».'
+        return
+    }
+
+    # Consume before Remember-Project changes the picker and raises events synchronously.
+    Stop-PanelWork 'Запускаю чат…'
+    $unattended.Checked = $false
+    Start-PanelAction 'Chat' -Work
+}
+
+function Start-PanelAction([string]$Action, [string[]]$Options = @(), [switch]$Work) {
+    Stop-PanelWork
     try {
         if ($prepareState.Process) { throw 'Дождитесь завершения подготовки Hermes TIIT.' }
         if ($updateState.Running) { throw 'Дождитесь завершения обновления пульта и профиля Hermes.' }
@@ -458,7 +514,7 @@ function Start-PanelAction([string]$Action, [string[]]$Options = @()) {
                 throw 'Сначала выберите модель в пульте или в мастере Hermes.'
             }
 
-            if ($Action -eq 'Chat' -and $unattended.Checked) {
+            if ($Action -eq 'Chat' -and !$Work -and $unattended.Checked) {
                 $confirmation = [System.Windows.Forms.MessageBox]::Show(
                     $form,
                     'В этом чате Hermes сможет выполнять опасные команды без вопросов в пределах прав вашей учётной записи Windows. Продолжить?',
@@ -476,7 +532,24 @@ function Start-PanelAction([string]$Action, [string[]]$Options = @()) {
 
         $executable = Get-PanelPowerShellPath
         $commandLine = ConvertTo-PanelCommandLine $launchArguments
-        if ($Action -in 'Connect', 'Model') {
+        if ($Work) {
+            $workInfo = New-Object Diagnostics.ProcessStartInfo
+            $workInfo.FileName = $executable
+            $workInfo.Arguments = $commandLine
+            $workInfo.WorkingDirectory = $workingDirectory
+            # A console inherited from the VBS launcher is hidden. ShellExecute opens
+            # a separate terminal and inherits the process environment at launch.
+            $workInfo.UseShellExecute = $true
+            $previousMode = $env:HERMES_YOLO_MODE
+            try {
+                $env:HERMES_YOLO_MODE = '0'
+                [Diagnostics.Process]::Start($workInfo).Dispose()
+            } finally { $env:HERMES_YOLO_MODE = $previousMode }
+            $workMessage.Text = 'Чат запущен с подтверждениями. Перейдите в терминал.'
+            $workButton.Enabled = $false
+            $workWatch.Interval = 1000
+            $workWatch.Start()
+        } elseif ($Action -in 'Connect', 'Model') {
             if ($accountState.Flow) { return }
             $accountState.Flow = Start-Process -FilePath $executable -ArgumentList $commandLine -WorkingDirectory $workingDirectory -PassThru
             Update-AccountControls
@@ -497,6 +570,7 @@ function Start-PanelAction([string]$Action, [string[]]$Options = @()) {
             Start-Process -FilePath $executable -ArgumentList $commandLine -WorkingDirectory $workingDirectory
         }
     } catch {
+        if ($Work) { $workMessage.Text = $_.Exception.Message; return }
         [void][System.Windows.Forms.MessageBox]::Show($form, $_.Exception.Message, 'Hermes TIIT')
     }
 }
@@ -895,9 +969,11 @@ function Request-PanelAccounts([ValidateSet('List', 'Prefer', 'Rename', 'Remove'
     try {
         $startInfo = New-Object Diagnostics.ProcessStartInfo
         $startInfo.FileName = Get-PanelPowerShellPath
+        # Only Codex implements List. Other providers expose readiness through Status.
+        $probeAction = if ($Action -eq 'List' -and $provider -ne 'openai-codex') { 'Status' } else { $Action }
         $arguments = @(
             '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File',
-            $accountsScriptPath, '-Action', $Action, '-Provider', $provider
+            $accountsScriptPath, '-Action', $probeAction, '-Provider', $provider
         ) + $AccountOptions
         $startInfo.Arguments = ConvertTo-PanelCommandLine $arguments
         $startInfo.WorkingDirectory = $panelDirectory
@@ -1077,6 +1153,7 @@ function Set-PanelPreparationMessage([string]$Message, [string]$Detail = '') {
 }
 
 function Start-PanelPreparation {
+    Stop-PanelWork
     if ($prepareState.Process) { return }
     if ($updateState.Running -or $experienceState.Running -or $pendingChange.Running -or $accountState.Reading -or $studyState.Process -or
         ($accountList.Process -and $accountList.Action -in 'Prefer', 'Rename', 'Remove') -or
@@ -1485,6 +1562,8 @@ function Add-PanelStatus {
                             Value = $currentProvider; Label = "Текущий · $currentProvider"; NativeOnly = $true
                         })
                     }
+                    # Initial hydration is not a user change of the requested target.
+                    $accountState.FillingDefaults = $firstLoad -and !$providerPicker.Tag -and !$modelId.Text
                     if ($firstLoad -and !$providerPicker.Tag -and $accountState.Selection.Provider) {
                         for ($i = 0; $i -lt $providerPicker.Items.Count; $i++) {
                             if ($providerPicker.Items[$i].Value -eq $accountState.Selection.Provider) {
@@ -1496,6 +1575,7 @@ function Add-PanelStatus {
                     if ($accountState.Selection.Model -and $accountState.Selection.Provider -eq $providerPicker.SelectedItem.Value -and !$modelId.Text) {
                         $modelId.Text = $accountState.Selection.Model
                     }
+                    $accountState.FillingDefaults = $false
                     & $updateAccount
                 } else {
                     $state.Rows[$section] = @(& $convertStatus $lines '')
@@ -1604,18 +1684,44 @@ function ConvertTo-StatusRows([string[]]$Lines, [string]$Project) {
     }
 }
 
-$projectLayout = New-PanelGrid @(-100) @(65, 12, 164, 12, 284)
+$projectLayout = New-PanelGrid @(-100) @(107, 12, 164, 12, 284)
 $projectLayout.Dock = 'Top'
-$projectLayout.Height = 537
-$prepareCard = New-PanelCard 'prepareCard' @(204, 12, -100) @(-100)
+$projectLayout.Height = 579
+$prepareCard = New-PanelCard 'prepareCard' @(204, 12, -100) @(42, -100)
+$workState = @{ Clock = $null; TimeoutSeconds = 60 }
+$workWatch = New-Object Windows.Forms.Timer
+$workWatch.Add_Tick({
+    if ($workState.Clock) { Resume-PanelWork; return }
+    $workWatch.Stop()
+    $workButton.Enabled = $true
+})
+$form.Add_FormClosed({ $workWatch.Dispose() })
+$workButton = New-PanelButton 'Начать работу' {
+    if ($workState.Clock) { Stop-PanelWork; return }
+    if (!$projectPicker.Text.Trim()) {
+        $pickProjectButton.PerformClick()
+        if (!$projectPicker.Text.Trim()) { $workMessage.Text = 'Выберите папку проекта и повторите запуск.'; return }
+    }
+    $workState.Clock = [Diagnostics.Stopwatch]::StartNew()
+    $workButton.Text = 'Отменить запуск'
+    $workMessage.Text = 'Жду завершения фоновых задач (до 60 с). Затем откроется чат.'
+    $workWatch.Interval = 200
+    $workWatch.Start()
+    Resume-PanelWork
+} -Primary
+$workButton.Name = 'workButton'
+$prepareCard.Controls.Add($workButton, 0, 0)
+$workMessage = New-PanelLabel 'Выберите папку ниже. Откроется обычный чат с подтверждениями.'
+$workMessage.Name = 'workMessage'
+$prepareCard.Controls.Add($workMessage, 2, 0)
 $prepareButton = New-PanelButton 'Подготовить Hermes TIIT' { Start-PanelPreparation }
 $prepareButton.Name = 'prepareButton'
 $prepareButton.AccessibleDescription = 'Проверяет установку и профиль Hermes, вход, модель и синхронизацию опыта. Сохраняет память, ключи и выбранную модель.'
-$prepareCard.Controls.Add($prepareButton, 0, 0)
+$prepareCard.Controls.Add($prepareButton, 0, 1)
 $prepareMessage = New-PanelLabel 'Проверьте профиль, подключение и синхронизацию опыта.'
 $prepareMessage.Name = 'prepareMessage'
 $prepareMessage.AutoEllipsis = $true
-$prepareCard.Controls.Add($prepareMessage, 2, 0)
+$prepareCard.Controls.Add($prepareMessage, 2, 1)
 $projectFolderCard = New-PanelCard 'projectFolderCard' @(-100, 12, 132) @(30, 38, 42, 34)
 $modelConnectCard = New-PanelCard 'modelConnectCard' @(-100, 10, 156, 10, 192) @(30, 22, 38, 22, 38, 22, 38, 52)
 $projectHeading = New-PanelLabel 'Папка проекта' -Heading
@@ -1642,6 +1748,7 @@ $projectPathHint.SetToolTip($projectPicker, $projectPicker.Text)
 $form.Add_FormClosed({ $projectPathHint.Dispose() }.GetNewClosure())
 
 $pickProjectButton = New-PanelButton 'Выбрать папку…' {
+    Stop-PanelWork
     $picker = New-Object System.Windows.Forms.FolderBrowserDialog
     try {
         $selectedPath = $projectPicker.Text.Trim()
@@ -1660,7 +1767,7 @@ $pickProjectButton = New-PanelButton 'Выбрать папку…' {
 $pickProjectButton.Name = 'pickProjectButton'
 $projectFolderCard.Controls.Add($pickProjectButton, 2, 1)
 $chatRow = New-PanelGrid @(144, 8, 144, 14, -100) @(-100)
-$chatButton = New-PanelButton 'Открыть чат' { Start-PanelAction 'Chat' } -Primary
+$chatButton = New-PanelButton 'Открыть чат' { Start-PanelAction 'Chat' }
 $chatButton.Name = 'chatButton'
 $chatButton.Enabled = $panelEnvironment.HermesAvailable
 $chatRow.Controls.Add($chatButton, 0, 0)
@@ -1713,6 +1820,7 @@ $providerPicker.AccessibleName = 'Провайдер'
 $providerPicker.DropDownWidth = 340
 $modelConnectCard.Controls.Add($providerPicker, 0, 2)
 $connect = New-PanelButton 'Войти в браузере' {
+    Stop-PanelWork
     $providerId = $providerPicker.SelectedItem.Value
     if ($providerId -ceq 'openai-codex') {
         if ($accountList.Process -or $accountList.Result.provider -cne $providerId -or !$accountList.Result.canAdd) { return }
@@ -1743,7 +1851,7 @@ $accountSummary.Name = 'accountSummary'
 $accountSummary.AutoEllipsis = $true
 $modelConnectCard.Controls.Add($accountSummary, 0, 4)
 $modelConnectCard.SetColumnSpan($accountSummary, 3)
-$showAccounts = New-PanelButton 'Подключённые аккаунты' { Show-PanelAccountList }
+$showAccounts = New-PanelButton 'Подключённые аккаунты' { Stop-PanelWork; Show-PanelAccountList }
 $showAccounts.Name = 'showAccounts'
 $modelConnectCard.Controls.Add($showAccounts, 4, 4)
 $modelConnectCard.Controls.Add((New-PanelLabel 'Модель'), 0, 5)
@@ -1872,7 +1980,7 @@ $accountListWatch.Add_Tick({
                 $confirmed = $confirmed[0]
             }
             $accountList.Result = @{
-                provider = $provider; state = [string]$result.state; accounts = $entries
+                provider = $provider; state = [string]$result.state; accounts = $entries; guest = [bool]$result.guest
                 notice = if ($isRemove) { '' } else { $notice }
                 canAdd = $process.ExitCode -eq 0 -and $result.canAdd
                 canPrefer = $process.ExitCode -eq 0 -and $result.canPrefer -and $result.selectionMode -ceq 'preferred'
@@ -1923,6 +2031,7 @@ $pageProject.Controls.Add($projectLayout)
 
 $form.Add_FormClosing({
     param($sender, $eventArgs)
+    Stop-PanelWork
     if ($prepareState.Process -and $eventArgs.CloseReason -eq 'UserClosing') {
         $eventArgs.Cancel = $true
         $sender.Activate()
@@ -2198,7 +2307,9 @@ if ($lastChoice) {
         }
     }
 }
-$modelId.Add_TextChanged({ Update-AccountControls })
+$projectPicker.Add_TextChanged({ Stop-PanelWork })
+$providerPicker.Add_SelectedIndexChanged({ if (!$accountState.FillingDefaults) { Stop-PanelWork } })
+$modelId.Add_TextChanged({ if (!$accountState.FillingDefaults) { Stop-PanelWork }; Update-AccountControls })
 Update-AccountControls
 Add-PanelStatus
 Set-PanelPage 'Project'

@@ -13,7 +13,7 @@ from argparse import Namespace
 from datetime import datetime, timedelta, timezone
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -50,6 +50,71 @@ def answer(evidence, *, previous="", improvement=""):
 
 
 class LearningEvidenceTests(unittest.TestCase):
+    def local_hooks(self):
+        temp = tempfile.TemporaryDirectory(prefix="tiit-hooks-")
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        hooks = {}
+        ctx = Mock()
+        ctx.session_cwd.return_value = str(root)
+        ctx.register_hook.side_effect = hooks.__setitem__
+        ctx.side_question.return_value = "null"
+        with patch.object(learning, "__file__", str(root / "plugins/tiit-learning/__init__.py")):
+            learning.register(ctx)
+        return root, hooks, ctx.side_question
+
+    def test_hint_identifies_current_revision_after_in_place_improvement(self):
+        root, hooks, _ = self.local_hooks()
+        name, _, body, _ = learning._build_skill(answer(0), learning.project_prefix(root), {0: "ok"})
+        path = root / "skills" / name / "SKILL.md"
+        path.parent.mkdir(parents=True)
+        select = hooks["pre_llm_call"]
+        for text in (body, body.replace("целевой набор", "расширенный набор")):
+            path.write_bytes(text.encode())
+            hint = select(user_message="Проверка парсера")["context"]
+            self.assertIn(name, hint)
+            self.assertIn(learning._digest(text.encode())[:12], hint)
+        path.unlink()
+        self.assertIsNone(select(user_message="Проверка парсера"))
+
+    def test_review_tracks_actual_attempt_not_callback_id(self):
+        root, hooks, reviewer = self.local_hooks()
+        review = hooks["post_llm_call"]
+        history = successful_history()
+        args = dict(side_question_token="fixture", conversation_history=history,
+                    assistant_response="done", session_id="session-a")
+        review(turn_id="first", **args)
+        review(turn_id="replay", **args)
+        self.assertEqual(reviewer.call_count, 1)
+        history[1]["tool_calls"][0]["id"] = history[2]["tool_call_id"] = "new-attempt"
+        review(turn_id="replay", **args)
+        self.assertEqual(reviewer.call_count, 2)
+        args["assistant_response"] = "Added boundary coverage"
+        review(turn_id="replay", **args)
+        self.assertEqual(reviewer.call_count, 3)
+        args["session_id"] = "session-b"
+        review(turn_id="replay", **args)
+        self.assertEqual(reviewer.call_count, 4)
+        claims = (root / learning.TURN_CLAIMS).read_bytes()
+        for field in (b"session-a", b"new-attempt", b"boundary", b"pytest", b"Implement parser"):
+            self.assertNotIn(field, claims)
+
+    def test_review_can_retry_after_no_reply_but_not_after_null(self):
+        _, hooks, reviewer = self.local_hooks()
+        reviewer.side_effect = [None, "null"]
+        for _ in range(3):
+            hooks["post_llm_call"](side_question_token="fixture", conversation_history=successful_history(),
+                                   assistant_response="done", session_id="session", turn_id="turn")
+        self.assertEqual(reviewer.call_count, 2)
+
+    def test_missing_session_only_deduplicates_locally(self):
+        root, hooks, reviewer = self.local_hooks()
+        for token in ("lease", "lease", "next-lease"):
+            hooks["post_llm_call"](side_question_token=token, conversation_history=successful_history(),
+                                   assistant_response="done")
+        self.assertEqual(reviewer.call_count, 2)
+        self.assertFalse((root / learning.TURN_CLAIMS).exists())
+
     def test_successful_attempt_builds_skill_from_paired_test(self):
         history = successful_history()
         evidence = learning.current_evidence(history)

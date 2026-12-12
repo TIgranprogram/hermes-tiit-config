@@ -15,7 +15,7 @@ CODEX = "openai-codex"
 PREFERENCE = "Основной аккаунт используется первым. Если он недоступен, Hermes может использовать другой."
 ROOT_POOL = "Аккаунты унаследованы из общего пула. Первый вход в tiit создаст собственный пул профиля."
 STRATEGY = "Основной аккаунт можно задать при стратегии fill_first. Текущая стратегия Hermes сохранена."
-SUPPORTED_VERSIONS = {"0.23.4", "0.23.6"}
+SUPPORTED_VERSIONS = {"0.23.4", "0.23.6", "1.0.2"}
 API_VARS = {
     "anthropic": ("ANTHROPIC_API_KEY", "ANTHROPIC_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"),
     "openrouter": ("OPENROUTER_API_KEY",),
@@ -569,7 +569,7 @@ def main():
                                       env_value=get_env_value_prefer_dotenv, guest_active=free_inference_active)
             if action == "List" and provider == CODEX and not writable:
                 result["message"] = ("Изменения доступны из пульта, которому принадлежит профиль tiit." if not owned
-                                     else "Изменение приоритета доступно в Hermes 0.23.4 и 0.23.6. Сейчас доступен просмотр.")
+                                     else "В этой версии Hermes доступен просмотр. Изменения требуют проверенной версии Hermes.")
             if mutation:
                 if args.action == "Remove" and ok and any(row["id"] == args.account_id
                                                           and row["scope"] == args.scope for row in result["accounts"]):

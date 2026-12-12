@@ -77,7 +77,8 @@ function Stop-ProcessTree([Diagnostics.Process]$Target, [string]$WorkingDirector
     try { [void]$Target.WaitForExit(3000) } catch { }
 }
 
-function Invoke-CapturedProcess([string]$FileName, [string[]]$Arguments, [string]$WorkingDirectory, [int]$TimeoutSeconds = 0) {
+function Invoke-CapturedProcess([string]$FileName, [string[]]$Arguments, [string]$WorkingDirectory, [int]$TimeoutSeconds = 0,
+    [switch]$ReportProfileIdentity, [switch]$WriteProfileMarker) {
     $startInfo = New-Object Diagnostics.ProcessStartInfo
     $startInfo.FileName = $FileName
     $startInfo.Arguments = (($Arguments | ForEach-Object { Quote-ProcessArgument $_ }) -join ' ')
@@ -91,6 +92,8 @@ function Invoke-CapturedProcess([string]$FileName, [string[]]$Arguments, [string
     $startInfo.StandardErrorEncoding = $script:Utf8NoBom
     $startInfo.EnvironmentVariables['GIT_TERMINAL_PROMPT'] = '0'
     $startInfo.EnvironmentVariables['GCM_INTERACTIVE'] = 'Never'
+    if ($ReportProfileIdentity) { $startInfo.EnvironmentVariables['TIIT_UPDATE_PROFILE_ID'] = '1' }
+    if ($WriteProfileMarker) { $startInfo.EnvironmentVariables['TIIT_UPDATE_WRITES_MARKER'] = '1' }
 
     $process = $null
     try {
@@ -124,6 +127,29 @@ function Invoke-CapturedProcess([string]$FileName, [string[]]$Arguments, [string
 function Invoke-Git([string[]]$Arguments, [int]$TimeoutSeconds = 20) {
     $git = Get-Command git -CommandType Application -ErrorAction Stop | Select-Object -First 1
     return Invoke-CapturedProcess $git.Source $Arguments $script:RepoRoot $TimeoutSeconds
+}
+
+function Assert-UpdateCheckout([string]$ExpectedHead, [string]$ExpectedOrigin) {
+    if ((Get-GitText @('rev-parse', 'HEAD')) -ne $ExpectedHead -or
+        (Get-GitText @('branch', '--show-current')) -cne 'main' -or
+        (Get-GitText @('remote', 'get-url', 'origin')) -cne $ExpectedOrigin -or
+        !(Test-WorkingTreeClean)) { throw 'checkout-changed-during-fetch' }
+}
+
+function Invoke-UpdateFetch([string]$ExpectedHead, [string]$ExpectedOrigin) {
+    $fetchArgs = @('fetch', '--no-tags', '--no-recurse-submodules', 'origin', '+refs/heads/main:refs/remotes/origin/main')
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $result = Invoke-Git $fetchArgs 30
+    if (!$result.Started -or $result.TimedOut -or $result.ExitCode -eq 0) { return $result }
+    $failure = $result.Stderr
+    if ($failure -match 'denied|authentication|authorization|unauthorized|forbidden|credentials|could not read username|repository not found|certificate|host key|\b40[137]\b') { return $result }
+    if ($failure -notmatch 'connection reset|(?:connection|operation) timed out|could not resolve host|failed to connect|returned error: 50[234]\b') { return $result }
+
+    Assert-UpdateCheckout $ExpectedHead $ExpectedOrigin
+    # Never pass zero: the process helper treats it as an unlimited wait.
+    $remaining = [Math]::Floor(30 - $clock.Elapsed.TotalSeconds)
+    if ($remaining -lt 1) { return $result }
+    return Invoke-Git $fetchArgs $remaining
 }
 
 function Get-GitText([string[]]$Arguments) {
@@ -166,20 +192,30 @@ function Save-AppliedRevision([string]$MarkerPath, [string]$Revision) {
     }
 }
 
-function Get-SetupResult([string[]]$SetupArguments, [int]$TimeoutSeconds = 0) {
+function Get-SetupResult([string[]]$SetupArguments, [int]$TimeoutSeconds = 0, [switch]$ReportProfileIdentity) {
     $executable = Join-Path $PSHOME 'powershell.exe'
     if (!(Test-Path -LiteralPath $executable -PathType Leaf)) { $executable = (Get-Process -Id $PID).Path }
     $scriptPath = Join-Path $script:RepoRoot 'setup.ps1'
     $arguments = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $scriptPath) + $SetupArguments
-    return Invoke-CapturedProcess $executable $arguments $script:RepoRoot $TimeoutSeconds
+    return Invoke-CapturedProcess $executable $arguments $script:RepoRoot $TimeoutSeconds -ReportProfileIdentity:$ReportProfileIdentity -WriteProfileMarker
 }
 
 function Get-ProfileCheck {
-    $check = Get-SetupResult @('-CheckProfile') 25
-    if (!$check.Started -or $check.ExitCode -ne 0 -or $check.TimedOut) { return 'Error' }
-    $tokens = @(([string]$check.Stdout).Trim() -split '\s+')
-    if ($tokens.Count -ne 1 -or $tokens[0] -notin 'Owned', 'Missing', 'Foreign') { return 'Error' }
-    return $tokens[0]
+    $check = Get-SetupResult @('-CheckProfile') 25 -ReportProfileIdentity
+    if (!$check.Started -or $check.ExitCode -ne 0 -or $check.TimedOut) { throw 'profile-check-failed' }
+    $response = [regex]::Match(([string]$check.Stdout).Trim(), '\A(?:(?<state>Owned|Missing|Foreign)|(?<state>Owned) (?<key>[a-f0-9]{64}) (?<pending>[01]))\z')
+    if (!$response.Success) { throw 'profile-check-failed' }
+    return [pscustomobject]@{
+        State = $response.Groups['state'].Value
+        Key = $response.Groups['key'].Value
+        Pending = $response.Groups['pending'].Value -eq '1'
+    }
+}
+
+function Get-AppliedMarkerPath([string]$GitDirectory, [string]$Key) {
+    $name = 'hermes-tiit-applied-revision'
+    if ($Key) { $name += '-' + $Key }
+    return Join-Path $GitDirectory $name
 }
 
 $ok = $false
@@ -213,16 +249,15 @@ try {
     if (!(Test-Revision $revision)) { throw 'invalid-head' }
     $startRevision = $revision.ToLowerInvariant()
     $branch = Get-GitText @('branch', '--show-current')
-    if ($branch -ne 'main') { throw 'wrong-branch' }
+    if ($branch -cne 'main') { throw 'wrong-branch' }
     if (!(Test-WorkingTreeClean)) { throw 'dirty-worktree' }
-    $configuredRemotes = Get-GitText @('remote')
-    if (!$configuredRemotes -or @($configuredRemotes -split '\r?\n') -notcontains 'origin') { throw 'missing-origin' }
+    $originUrl = Get-GitText @('remote', 'get-url', 'origin')
+    if (!$originUrl) { throw 'missing-origin' }
 
-    $profileState = Get-ProfileCheck
-    if ($profileState -eq 'Foreign') { throw 'foreign-profile' }
-    if ($profileState -eq 'Error') { throw 'profile-check-failed' }
+    $profile = Get-ProfileCheck
+    if ($profile.State -eq 'Foreign') { throw 'foreign-profile' }
 
-    $fetch = Invoke-Git @('fetch', '--no-tags', '--no-recurse-submodules', 'origin', '+refs/heads/main:refs/remotes/origin/main') 30
+    $fetch = Invoke-UpdateFetch $startRevision $originUrl
     $fetchSucceeded = $fetch.Started -and !$fetch.TimedOut -and $fetch.ExitCode -eq 0
     $remoteRevision = Get-GitText @('rev-parse', '--verify', 'refs/remotes/origin/main')
     if (!(Test-Revision $remoteRevision)) { $remoteRevision = '' }
@@ -232,11 +267,7 @@ try {
     # Even after a failed transfer, only the configured origin/main ref is eligible as a cached candidate.
     $offline = !$fetchSucceeded
 
-    $currentAfterFetch = Get-GitText @('rev-parse', 'HEAD')
-    $branchAfterFetch = Get-GitText @('branch', '--show-current')
-    if ($currentAfterFetch -ne $startRevision -or $branchAfterFetch -ne 'main' -or !(Test-WorkingTreeClean)) {
-        throw 'checkout-changed-during-fetch'
-    }
+    Assert-UpdateCheckout $startRevision $originUrl
 
     $targetRevision = $remoteRevision.ToLowerInvariant()
     if ($usableRemoteRef) {
@@ -263,12 +294,17 @@ try {
     }
 
     $revision = $targetRevision
-    $markerPath = Join-Path ([IO.Path]::GetFullPath($gitCommon)) 'hermes-tiit-applied-revision'
+    $markerPath = Get-AppliedMarkerPath $gitCommon $profile.Key
     $appliedRevision = Read-AppliedRevision $markerPath
-    $applyRequired = $mergeRequired -or $appliedRevision -ne $targetRevision -or $profileState -eq 'Missing'
+    $applyRequired = $mergeRequired -or $appliedRevision -ne $targetRevision -or $profile.State -eq 'Missing' -or $profile.Pending
     if ($applyRequired) {
-        $setup = Get-SetupResult @('-Update')
+        $setup = Get-SetupResult @('-Update') 90
         if (!$setup.Started -or $setup.ExitCode -ne 0 -or $setup.TimedOut) { throw 'profile-apply-failed' }
+        $applied = Get-ProfileCheck
+        if ($applied.State -ne 'Owned' -or $applied.Pending -or ($profile.Key -and $applied.Key -ne $profile.Key)) {
+            throw 'profile-apply-failed'
+        }
+        $markerPath = Get-AppliedMarkerPath $gitCommon $applied.Key
         Save-AppliedRevision $markerPath $targetRevision
     }
 
@@ -286,6 +322,7 @@ try {
 } catch {
     $diagnostic = switch -Regex ([string]$_.Exception.Message) {
         '^wrong-branch$' { 'wrong-branch'; $message = 'Обновление остановлено: переключите клон на ветку main.'; break }
+        '^checkout-changed-during-fetch$' { 'checkout-changed-during-fetch'; $message = 'Клон или origin изменился во время проверки. Проверьте git status и адрес origin.'; break }
         '^dirty-worktree$' { 'dirty-worktree'; $message = 'Обновление остановлено: сначала сохраните или уберите локальные изменения.'; break }
         '^missing-origin$' { 'missing-origin'; $message = 'Обновление остановлено: у клона не настроен origin.'; break }
         '^missing-origin-main$' { 'missing-origin-main'; $message = 'Не удалось безопасно определить сохранённую ревизию origin/main.'; break }

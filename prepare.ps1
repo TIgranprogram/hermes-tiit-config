@@ -96,7 +96,7 @@ function Read-TiitPreparedCheckout([string]$LocalData) {
     $statePath = Get-TiitPrepareEntry (Join-Path $installRoot 'launch.json')
     $state = Get-Content -LiteralPath $statePath -Raw -Encoding UTF8 | ConvertFrom-Json
     $checkout = Get-TiitPrepareEntry $state.checkout -Directory
-    $launchPath = Get-TiitPrepareEntry (Join-Path $checkout 'Hermes-TIIT.vbs')
+    $launchPath = Get-TiitPrepareEntry (Join-Path $checkout 'Hermes-TIIT.cmd')
     $bin = Get-TiitPrepareEntry $state.hermesBin -Directory
     $hermes = foreach ($name in 'hermes.exe', 'hermes.cmd', 'hermes.bat') {
         $candidate = Join-Path $bin $name

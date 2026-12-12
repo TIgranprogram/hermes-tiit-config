@@ -12,6 +12,7 @@ from contextlib import closing
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
+from threading import Lock
 from urllib.parse import urlsplit
 
 PLUGIN = "tiit-learning"
@@ -530,16 +531,17 @@ def _persist(skills, candidate, prefix, catalog):
     return True
 
 
-def _claim_turn(profile, session_id, turn_id):
-    if not session_id or not turn_id:
-        return True
+def _claim_turn(profile, turn_key, *, release=False):
     path = profile / TURN_CLAIMS
     if not _safe_path(path) or not _safe_path(path.with_name(path.name + "-journal")):
         return False
-    turn_key = _digest(f"{session_id}\0{turn_id}".encode("utf-8"))
+
     now = int(time.time())
     with closing(sqlite3.connect(path, timeout=1)) as database, database:
         database.execute("CREATE TABLE IF NOT EXISTS claims (turn TEXT PRIMARY KEY, created INTEGER NOT NULL)")
+        if release:
+            database.execute("DELETE FROM claims WHERE turn = ?", (turn_key,))
+            return True
         database.execute("DELETE FROM claims WHERE created < ?", (now - 604800,))
         claim = database.execute("INSERT OR IGNORE INTO claims VALUES (?, ?)", (turn_key, now))
         return claim.rowcount == 1
@@ -587,6 +589,23 @@ def _queue_sync(profile):
 def register(ctx):
     profile = Path(__file__).absolute().parents[2]
     skills = profile / "skills"
+    local_claims = {}
+    claim_lock = Lock()
+
+    def claim(session_id, key, *, release=False):
+        if session_id:
+            return _claim_turn(profile, key, release=release)
+        # Without a session, only suppress replays within the same lease.
+        with claim_lock:
+            if release:
+                local_claims.pop(key, None)
+            elif key in local_claims:
+                return False
+            else:
+                if len(local_claims) >= 128:
+                    del local_claims[next(iter(local_claims))]
+                local_claims[key] = None
+            return True
 
     def workspace(platform):
         source = getattr(ctx, "session_source", lambda: "")()
@@ -611,17 +630,18 @@ def register(ctx):
         if not matches or matches[0][0] < 2:
             return
         cutoff = max(2, matches[0][0] * 0.65)
-        names = [skill.name for score, skill in matches[:2] if score >= cutoff]
+        names = [f"{skill.name} (ревизия {skill.revision[:12]})" for score, skill in matches[:2] if score >= cutoff]
         return {
             "context": "Возможные навыки TIIT: " + ", ".join(names)
-            + ". Перед решением прочитай подходящий через skill_view и проверь применимость."
+            + ". Прочитай подходящий через skill_view по имени без ревизии. Если ревизия изменилась, перечитай навык и проверь применимость."
         }
 
     def review_turn(*, side_question_token, conversation_history, assistant_response, platform=None,
                     session_id=None, turn_id=None, **_):
         if not assistant_response:
             return
-        evidence = dict(enumerate(list(current_evidence(conversation_history).values())[-5:]))
+        items = list(current_evidence(conversation_history).items())[-5:]
+        evidence = {n: description for n, (_, description) in enumerate(items)}
         if not evidence or not _safe_path(skills):
             LOG.info("TIIT learning skipped: no admissible evidence or unsafe skill root.")
             return
@@ -630,17 +650,33 @@ def register(ctx):
             if not side_question_token or cwd is None:
                 LOG.info("TIIT learning skipped: no lease or local session workspace.")
                 return
-            if not _claim_turn(profile, session_id, turn_id):
-                LOG.info("TIIT learning skipped: review of this turn was already claimed.")
-                return
-            LOG.info("TIIT learning review started: %d evidence item(s).", len(evidence))
             prefix = project_prefix(cwd)
-            library = _library(skills)
             viewed = _viewed_skills(conversation_history)
             original_request = next((message.get("content") for message in reversed(conversation_history) if message.get("role") == "user"), "")
-            query = "\n".join([str(original_request)[:1500], str(assistant_response)[:3000], *evidence.values()])
-            prompt = _review_context(skills, library, prefix, evidence, query, viewed)
-            reply = ctx.side_question(side_question_token, prompt, timeout=22)
+            # A replay can acquire a different turn ID. Only confirmations lack
+            # a paired call ID, so keep their turn identity. Store hashes only.
+            attempts = []
+            for index, description in items:
+                message = conversation_history[index]
+                identity = message.get("tool_call_id") if message.get("role") == "tool" else turn_id
+                content = str(message.get("content")).encode("utf-8", "surrogatepass")
+                attempts.append((index, identity, description, _digest(content)))
+            inputs = [session_id or side_question_token, prefix, attempts, str(original_request),
+                      str(assistant_response), sorted(viewed)]
+            key = _digest(json.dumps(inputs, default=str).encode())
+            if not claim(session_id, key):
+                LOG.info("TIIT learning skipped: review of this evidence was already claimed.")
+                return
+            LOG.info("TIIT learning review started: %d evidence item(s).", len(evidence))
+            reply = None
+            try:
+                library = _library(skills)
+                query = "\n".join([str(original_request)[:1500], str(assistant_response)[:3000], *evidence.values()])
+                prompt = _review_context(skills, library, prefix, evidence, query, viewed)
+                reply = ctx.side_question(side_question_token, prompt, timeout=22)
+            finally:
+                if reply is None:
+                    claim(session_id, key, release=True)
             if reply is None:
                 LOG.info("TIIT learning skipped: Hermes returned no review (see side-question outcome).")
                 return

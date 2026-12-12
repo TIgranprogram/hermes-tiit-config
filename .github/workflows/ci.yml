@@ -166,7 +166,7 @@ jobs:
               print(f"Validated {name}")
 
           manifest = yaml.safe_load(Path("distribution.yaml").read_text(encoding="utf-8-sig"))
-          if manifest.get("version") != "0.6.6":
+          if manifest.get("version") != "0.7.0":
               raise SystemExit(f"unexpected distribution version: {manifest.get('version')!r}")
           expected_owned = ["SOUL.md", "config.yaml", "skills/project-start", "plugins/tiit-learning/__init__.py", "plugins/tiit-learning/plugin.yaml", "distribution.yaml"]
           owned = manifest.get("distribution_owned")
@@ -180,6 +180,7 @@ jobs:
               raise SystemExit("The learning plugin manifest is missing its stable identity or hook")
           excluded = {
               ".git", "AGENTS.md", "README.md", "LEAK-CANARY.txt",
+              "Check-TIIT.cmd", "Hermes-TIIT.cmd", "TZ-Production-012.md",
               "experience.ps1", "experience-data.py", "docs/private-003.md",
               "learning-profile.py", "skill-catalog.py", "panel-skills.ps1",
               "docs/learning-005.md", "tests/test_learning.py", "tests/learning-flow.ps1",

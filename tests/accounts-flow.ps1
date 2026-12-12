@@ -1,4 +1,7 @@
 ﻿#requires -Version 5.1
+[CmdletBinding()]
+param([switch]$RequireNative)
+
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
 $tempParent = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\')
@@ -83,16 +86,43 @@ function Invoke-TiitRuntimeProcess($FileName, $Arguments, $TimeoutSeconds) {
     Initialize-TiitProcessEnvironment
     $installed = Get-TiitHermesInstallDirectory
     $python = Get-TiitHermesPython $installed
-    if ($python -and (Test-Path -LiteralPath (Join-Path $installed 'install-stamp.json'))) {
-        $stamp = [IO.File]::ReadAllText((Join-Path $installed 'install-stamp.json')) | ConvertFrom-Json
-        if ($stamp.baseVersion -in '0.23.4','0.23.6') {
+    if ($python) {
             $env:TIIT_ACCOUNTS_TEST_ROOT = Join-Path $fixture '.hermes'
             $env:TIIT_ACCOUNTS_TEST_REPO = $repo
             [void][IO.Directory]::CreateDirectory($env:TIIT_ACCOUNTS_TEST_ROOT)
             $env:TIIT_TEST_INSTALLED_ACCOUNTS = '1'
+            [IO.File]::WriteAllText((Join-Path $env:TIIT_ACCOUNTS_TEST_ROOT 'isolate.py'), @'
+import os
+import socket
+from pathlib import Path
+
+from hermes_constants import get_default_hermes_root
+
+fixture = Path(os.environ["TIIT_ACCOUNTS_TEST_ROOT"]).resolve(strict=True)
+if fixture.name != ".hermes" or not fixture.parent.name.startswith("TIIT account flow "):
+    raise RuntimeError("Unsafe native test fixture")
+os.environ["HERMES_HOME"] = str(fixture)
+if get_default_hermes_root().resolve() != fixture:
+    raise RuntimeError("Unexpected effective Hermes root")
+
+def deny_network(*args, **kwargs):
+    raise RuntimeError("Network disabled for account regression")
+
+socket.socket.connect = socket.socket.connect_ex = socket.socket.sendto = deny_network
+'@, $utf8)
+
             $mode = if ((Get-TiitHermesPythonLayout $installed $python) -eq 'Managed') { 'required' } else { 'legacy' }
-            & $python -I -B -c (Get-TiitHermesBootstrapCode) $mode $installed (Join-Path $PSScriptRoot 'test_accounts_runtime.py')
-            Assert-AccountFlow ($LASTEXITCODE -eq 0) 'Installed Hermes gateway preference regression failed.'
+            $upstreamBootstrap = Get-TiitHermesBootstrapCode
+            $entry = 'script = sys.argv.pop(1)'
+            Assert-AccountFlow ($upstreamBootstrap.Contains($entry)) 'Cannot isolate the installed Hermes bootstrap.'
+            $bootstrap = $upstreamBootstrap.Replace($entry, "runpy.run_path(os.path.join(os.environ['TIIT_ACCOUNTS_TEST_ROOT'], 'isolate.py')); $entry")
+            $native = Invoke-TiitRuntimeProcess $python @(
+                '-I', '-B', '-c', $bootstrap, $mode, $installed,
+                (Join-Path $PSScriptRoot 'test_accounts_runtime.py')
+            ) 60
+            if ($native.ExitCode -ne 0) { Write-Output $native.Stderr }
+            $receipt = [regex]::Match($native.Stdout, '(?m)^TIIT_NATIVE_ACCOUNTS version=(?<version>[0-9A-Za-z.+-]+) writable=(?<writable>[01])\r?$')
+            Assert-AccountFlow ($native.Started -and !$native.TimedOut -and $native.ExitCode -eq 0 -and $receipt.Success) 'Installed Hermes gateway preference regression did not pass.'
             # Bootstrap the existing installation first. Starting Hermes with a brand new data root
             # can provision dependencies into it before our account helper has even been imported.
             Copy-Item -LiteralPath (Join-Path $repo 'accounts-runtime.py') -Destination $app
@@ -100,7 +130,9 @@ function Invoke-TiitRuntimeProcess($FileName, $Arguments, $TimeoutSeconds) {
 . (Join-Path $env:TIIT_ACCOUNTS_TEST_REPO 'runtime.ps1')
 $upstreamBootstrap = Get-TiitHermesBootstrapCode
 function Get-TiitHermesBootstrapCode {
-    return $upstreamBootstrap.Replace('script = sys.argv.pop(1)', "os.environ['HERMES_HOME'] = os.environ['TIIT_ACCOUNTS_TEST_ROOT']; script = sys.argv.pop(1)")
+    $entry = 'script = sys.argv.pop(1)'
+    if (!$upstreamBootstrap.Contains($entry)) { throw 'Cannot isolate the installed Hermes bootstrap.' }
+    return $upstreamBootstrap.Replace($entry, "runpy.run_path(os.path.join(os.environ['TIIT_ACCOUNTS_TEST_ROOT'], 'isolate.py')); $entry")
 }
 '@, $utf8)
             $missing = Invoke-AccountFacade $facade @('-Action','List') 0
@@ -126,8 +158,22 @@ function Get-TiitHermesBootstrapCode {
             [IO.File]::WriteAllText($storePath, ($store | ConvertTo-Json -Depth 6), $utf8)
             $fingerprint = (Get-FileHash -LiteralPath $storePath).Hash
             $listed = Invoke-AccountFacade $facade @('-Action','List','-ProfileDirectory',$profile) 0
-            Assert-AccountFlow ($listed.canPrefer -and $listed.accounts.Count -eq 2 -and
+            $nativeWritable = $receipt.Groups['writable'].Value -eq '1'
+            Assert-AccountFlow ($listed.canPrefer -eq $nativeWritable -and $listed.accounts.Count -eq 2 -and
                 (Get-FileHash -LiteralPath $storePath).Hash -eq $fingerprint) 'Native listing changed the store or lost accounts.'
+            if (!$nativeWritable) {
+                foreach ($operation in 'Prefer', 'Rename', 'Remove') {
+                    $options = @('-Action', $operation, '-AccountId', 'beta', '-AccountScope', 'profile', '-ProfileDirectory', $profile)
+                    if ($operation -eq 'Rename') { $options += @('-AccountLabel', 'Flow renamed') }
+                    $blocked = Invoke-AccountFacade $facade $options 1
+                    Assert-AccountFlow (!$blocked.ok -and (Get-FileHash -LiteralPath $storePath).Hash -eq $fingerprint -and
+                        (Get-FileHash -LiteralPath $rootStorePath).Hash -eq $rootFingerprint -and
+                        !(Test-Path -LiteralPath (Join-Path $profile '.tiit-account-labels.json'))) 'Unsupported native write changed the fixture.'
+                }
+                Write-Output ("Installed Hermes {0} passed gateway and read-only account facade checks against synthetic stores." -f $receipt.Groups['version'].Value)
+                Write-Output 'Account facade contract passed.'
+                return
+            }
             $preferred = Invoke-AccountFacade $facade @('-Action','Prefer','-AccountId','beta','-AccountScope','profile') 0
             Assert-AccountFlow ($preferred.ok -and @($preferred.accounts | Where-Object preferred)[0].id -eq 'beta') 'Native preference was not confirmed.'
             $renamed = Invoke-AccountFacade $facade @('-Action','Rename','-AccountId','beta','-AccountScope','profile','-AccountLabel','Flow renamed') 0
@@ -154,10 +200,12 @@ function Get-TiitHermesBootstrapCode {
             Assert-AccountFlow ($listedAfterRemoval.accounts.Count -eq 1 -and
                 $listedAfterRemoval.accounts[0].id -eq 'alpha' -and $listedAfterRemoval.accounts[0].preferred -and
                 !$listedAfterRemoval.accounts[0].canRemove) 'A fresh process did not select and protect the remaining account.'
-            Write-Output 'Installed Hermes gateway and account facade passed against synthetic stores.'
-        }
+            Write-Output ("Installed Hermes {0} passed gateway and writable account facade checks against synthetic stores." -f $receipt.Groups['version'].Value)
     } else {
-        Write-Output 'Installed Hermes regression skipped (managed runtime unavailable).'
+        if ($RequireNative -or (Get-Command hermes -CommandType Application -ErrorAction SilentlyContinue)) {
+            throw 'Installed Hermes native regression could not resolve the Python runtime.'
+        }
+        Write-Output 'SKIP installed Hermes gateway and account facade (Hermes CLI unavailable).'
     }
     Write-Output 'Account facade contract passed.'
 } finally {
