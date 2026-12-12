@@ -54,8 +54,8 @@ internal sealed class SetupWindow : Form
         TabStop = false
     };
     private readonly LinkLabel openLog = new LinkLabel { Text = "Открыть журнал", AutoSize = true, Dock = DockStyle.Left };
-    private readonly RadioButton update = new RadioButton { Text = "Обновить", AutoSize = true };
-    private readonly RadioButton repair = new RadioButton { Text = "Восстановить", AutoSize = true };
+    private readonly RadioButton update = new RadioButton { Text = "Проверить и установить обновления", AutoSize = true };
+    private readonly RadioButton repair = new RadioButton { Text = "Переустановить с сохранением данных", AutoSize = true };
     private readonly Panel content = new Panel { Dock = DockStyle.Fill, Margin = new Padding(0) };
     private readonly TableLayoutPanel options = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1 };
     private readonly TableLayoutPanel activity = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1 };
@@ -187,9 +187,11 @@ internal sealed class SetupWindow : Form
             "Настройки, аккаунты, история, проекты и личные навыки сохраняются." +
             (maintenance ? Environment.NewLine + Environment.NewLine +
                 "Обновление проверит доступную версию." + Environment.NewLine +
-                "Восстановление повторно применит профиль и регистрацию." :
+                "Переустановка заново копирует файлы профиля, даже если версия актуальна." :
                 Environment.NewLine + "Установщик добавит ярлыки в меню «Пуск» и на рабочий стол.");
         if (maintenance) update.Checked = true;
+        update.CheckedChanged += (sender, args) => { if (update.Checked && page == Page.Welcome) UpdateActionButton(); };
+        repair.CheckedChanged += (sender, args) => { if (repair.Checked && page == Page.Welcome) UpdateActionButton(); };
     }
 
     private void ShowPage(Page next)
@@ -209,7 +211,7 @@ internal sealed class SetupWindow : Form
         {
             case Page.Welcome:
                 heading.Text = maintenance ? "Обслуживание Hermes TIIT" : "Установка Hermes TIIT";
-                install.Text = maintenance ? "Начать" : "Установить";
+                UpdateActionButton();
                 break;
             case Page.Running:
                 heading.Text = repair.Checked ? "Восстановление Hermes TIIT" :
@@ -224,6 +226,13 @@ internal sealed class SetupWindow : Form
                 install.Text = "Закрыть";
                 break;
         }
+    }
+
+    private void UpdateActionButton()
+    {
+        install.Text = maintenance
+            ? repair.Checked ? "Переустановить Hermes TIIT" : "Обновить Hermes TIIT"
+            : "Установить Hermes TIIT";
     }
 
     private static Bitmap LoadLogo()
