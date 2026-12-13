@@ -159,6 +159,14 @@ if ($env:TIIT_SCENARIO -eq 'install-failed') {
     [Console]::Out.WriteLine("TIIT-INSTALL Переключите существующий клон Hermes TIIT на ветку main $env:TIIT_CANARY")
     exit 5
 }
+if ($env:TIIT_SCENARIO -eq 'install-failed-stderr') {
+    [Console]::Error.WriteLine("TIIT-INSTALL Переключите существующий клон Hermes TIIT на ветку main $env:TIIT_CANARY")
+    exit 5
+}
+if ($env:TIIT_SCENARIO -eq 'install-failed-unknown') {
+    [Console]::Error.WriteLine("Unexpected failure $env:TIIT_CANARY")
+    exit 6
+}
 $install = Join-Path $env:LOCALAPPDATA 'Programs\Hermes-TIIT'
 [void][IO.Directory]::CreateDirectory($install)
 $checkout = if ($env:TIIT_SCENARIO -eq 'canonical-restart') { Join-Path $install 'app' } else { $PSScriptRoot }
@@ -178,6 +186,14 @@ exit 0
     $payload = Invoke-PreparationFixture 'install-failed' 'failed' 'None'
     Assert-Preparation ($payload.message -match 'ветку main' -and $payload.checks.Count -eq 1 -and
         !(Test-Path -LiteralPath (Join-Path $fixture 'sync-calls'))) 'Install failure was not safely actionable.'
+    $payload = Invoke-PreparationFixture 'install-failed-stderr' 'failed' 'None'
+    Assert-Preparation ($payload.message -match 'ветку main' -and $payload.message -notmatch $canary) 'A safe installer reason written to stderr was missed or leaked.'
+    $payload = Invoke-PreparationFixture 'install-failed-unknown' 'failed' 'None'
+    Assert-Preparation ($payload.message -match 'Setup.exe' -and $payload.message -notmatch $canary) 'An unknown installer failure lacked a safe next step or leaked details.'
+    $missingShell = Join-Path $fixture 'missing powershell.exe'
+    $launchFailure = Invoke-TiitPreparation $ownCheckout $localData $missingShell
+    Assert-Preparation ($launchFailure.state -eq 'failed' -and $launchFailure.message -match 'Setup.exe' -and
+        $launchFailure.message -notmatch $canary) 'A missing PowerShell executable did not produce safe actionable diagnostics.'
     $payload = Invoke-PreparationFixture 'ownership-mismatch' 'failed' 'None'
     Assert-Preparation ($payload.checks[-1].id -eq 'profile' -and
         !(Test-Path -LiteralPath (Join-Path $fixture 'sync-calls')) -and

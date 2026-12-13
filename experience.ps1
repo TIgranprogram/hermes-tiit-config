@@ -210,6 +210,18 @@ function Test-CommitHash([string]$Value) {
     return $Value -match '^[0-9a-fA-F]{40,64}$'
 }
 
+function Get-ExperienceFileHash([string]$Path) {
+    $algorithm = [Security.Cryptography.SHA256]::Create()
+    $stream = $null
+    try {
+        $stream = [IO.File]::OpenRead($Path)
+        return [BitConverter]::ToString($algorithm.ComputeHash($stream)).Replace('-', '')
+    } finally {
+        if ($stream) { $stream.Dispose() }
+        $algorithm.Dispose()
+    }
+}
+
 function Get-GitCredentialToken {
     $input = "protocol=https`nhost=github.com`npath=TIgranprogram/hermes-tiit-experience.git`nusername=TIgranprogram`n`n"
     $result = Invoke-CapturedProcess $script:Git.Source @('-c', 'credential.helper=', '-c', 'credential.helper=manager', '-c', 'credential.https://github.com.username=TIgranprogram', 'credential', 'fill') $script:ExperienceRoot 20 $input -UseSafeGitEnvironment
@@ -595,7 +607,7 @@ function Assert-OnlyPreparedFiles([string]$Store, [string[]]$PreparedPaths) {
             $fullPath = Join-Path $Store ($path.Replace('/', [IO.Path]::DirectorySeparatorChar))
             if (Test-Path -LiteralPath $fullPath -PathType Leaf) {
                 if (!$manifestSkills.ContainsKey($path)) { throw 'backend-path-invalid' }
-                $hash = (Get-FileHash -LiteralPath $fullPath -Algorithm SHA256).Hash.ToLowerInvariant()
+                $hash = (Get-ExperienceFileHash $fullPath).ToLowerInvariant()
                 if ($hash -ne $manifestSkills[$path]) { throw 'manifest-hash-mismatch' }
             } else {
                 $index = Get-GitOutput $Store @('ls-files', '--error-unmatch', '--', $path)
@@ -606,7 +618,7 @@ function Assert-OnlyPreparedFiles([string]$Store, [string[]]$PreparedPaths) {
 
     $gitConfig = Join-Path (Join-Path $Store '.git') 'config'
     if (Test-Path -LiteralPath $gitConfig -PathType Leaf) {
-        $configHash = (Get-FileHash -LiteralPath $gitConfig -Algorithm SHA256).Hash
+        $configHash = Get-ExperienceFileHash $gitConfig
         if ($configHash -ne $script:AttemptConfigHash) { throw 'git-config-changed' }
     }
     $changed = Get-ChangedPaths $Store
@@ -698,7 +710,7 @@ function Create-TransactionClone([string]$BaseRevision, [string]$AttemptRepo) {
     Assert-CleanWorkingTree $AttemptRepo
     Assert-SafeTrackedTree $AttemptRepo $BaseRevision
     $config = Join-Path (Join-Path $AttemptRepo '.git') 'config'
-    $script:AttemptConfigHash = (Get-FileHash -LiteralPath $config -Algorithm SHA256).Hash
+    $script:AttemptConfigHash = Get-ExperienceFileHash $config
 }
 
 function Stage-PreparedFiles([string]$Store, [string[]]$Paths) {

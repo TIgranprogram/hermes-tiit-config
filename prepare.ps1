@@ -23,6 +23,19 @@ function New-TiitPreparationResult(
     [pscustomobject]$result
 }
 
+function Get-TiitPreparationFileHash([string]$Path, [switch]$AllowMissing) {
+    if ($AllowMissing -and !(Test-Path -LiteralPath $Path -PathType Leaf)) { return '' }
+    $algorithm = [Security.Cryptography.SHA256]::Create()
+    $stream = $null
+    try {
+        $stream = [IO.File]::OpenRead($Path)
+        return [BitConverter]::ToString($algorithm.ComputeHash($stream)).Replace('-', '')
+    } finally {
+        if ($stream) { $stream.Dispose() }
+        $algorithm.Dispose()
+    }
+}
+
 function Invoke-TiitPrepareProcess(
     [string]$Executable, [string[]]$Arguments, [int]$TimeoutSeconds, [string]$Directory,
     [hashtable]$Environment = @{}
@@ -145,15 +158,15 @@ function Read-TiitLocalAuth([string]$Shell, $Checkout, [string]$Provider) {
 }
 
 function Invoke-TiitPreparationTools([string]$Shell, $Checkout) {
-    $message = 'Настройка встроенных групп CLI требует проверки. Откройте страницу «Инструменты».'
+    $message = 'Не удалось проверить встроенные подключения. Откройте «Подключения» через «Настройки → Подготовить Hermes TIIT».'
     try {
         $setup = Get-TiitPrepareEntry (Join-Path $Checkout.Directory 'setup.ps1')
         $result = Invoke-TiitPrepareScript $Shell $setup 90 $Checkout.Environment @('-Action', 'EnableAllTools')
         if ($result.Code -eq 0) {
-            return New-TiitPreparationCheck 'tools' 'ok' 'Встроенные группы включены для новых сеансов CLI.'
+            return New-TiitPreparationCheck 'tools' 'ok' 'Встроенные подключения подготовлены для новых сеансов CLI.'
         }
         if ($result.ErrorText -match 'Профиль tiit явно блокирует MCP|Общие ограничения сохранены') {
-            $message = 'Общие ограничения сохранены. Настройки групп можно проверить на странице «Инструменты».'
+            $message = 'Общие ограничения сохранены. Проверьте подключения через «Настройки → Подготовить Hermes TIIT».'
         }
     } catch { }
     return New-TiitPreparationCheck 'tools' 'pending' $message
@@ -182,8 +195,20 @@ function Get-TiitPreparationInstallFailure([string]$Text) {
         '(?m)^TIIT-INSTALL Профиль подготовлен, но Windows не удалось зарегистрировать ярлык' {
             return 'Профиль подготовлен. Повторите подготовку для регистрации ярлыка Windows.'
         }
-        default { return 'Не удалось подготовить зависимости и профиль tiit. Проверьте соединение и состояние установки, затем повторите подготовку.' }
+        default { return 'Установщик не сообщил причину сбоя. Повторно запустите Hermes-TIIT-Setup.exe из меню «Пуск» или папки загрузок; пользовательские данные сохраняются.' }
     }
+}
+
+function Get-TiitPreparationStartFailure([object]$ErrorRecord) {
+    $exception = $ErrorRecord.Exception
+    if ($exception -is [UnauthorizedAccessException] -or
+        ($exception -is [ComponentModel.Win32Exception] -and $exception.NativeErrorCode -eq 5)) {
+        return 'Windows запретила запуск установщика. Проверьте доступ к папке LocalAppData текущего пользователя и повторите подготовку.'
+    }
+    if ($exception -is [ComponentModel.Win32Exception] -and $exception.NativeErrorCode -in 2, 3) {
+        return 'Не найдены Windows PowerShell или файлы установщика. Запустите Hermes-TIIT-Setup.exe ещё раз, чтобы восстановить установку.'
+    }
+    return 'Не удалось запустить файл установщика. Запустите Hermes-TIIT-Setup.exe ещё раз; пользовательские данные сохраняются.'
 }
 
 function Read-TiitPreparationSync([string]$Shell, $Checkout) {
@@ -198,20 +223,20 @@ function Read-TiitPreparationSync([string]$Shell, $Checkout) {
         }
         if ($response.ErrorText -match '(?m)^experience\.ps1: remote-auth\s*$') {
             return New-TiitPreparationCheck 'github_auth' 'pending' `
-                'Откройте в меню «Пуск» ярлык «Вход в GitHub — Hermes TIIT», затем нажмите «Синхронизировать опыт».'
+                'Откройте в меню «Пуск» ярлык «Вход в GitHub — Hermes TIIT», затем нажмите «Синхронизировать с GitHub».'
         }
         $message = switch -Regex ($response.ErrorText) {
             '(?m)^experience\.ps1: (remote-repo|remote-permission|remote-identity)\s*$' {
-                'Проверьте доступ аккаунта GitHub к приватному хранилищу, затем нажмите «Синхронизировать опыт».'; break
+                'Проверьте доступ аккаунта GitHub к приватному хранилищу, затем нажмите «Синхронизировать с GitHub».'; break
             }
             '(?m)^experience\.ps1: (lock-busy|lock-pending)\s*$' {
                 'Синхронизация ещё выполняется. Проверьте её результат в разделе «Состояние и архив».'; break
             }
-            default { 'Приватная синхронизация не завершилась. Нажмите «Синхронизировать опыт».' }
+            default { 'Приватная синхронизация не завершилась. Нажмите «Синхронизировать с GitHub».' }
         }
         return New-TiitPreparationCheck 'sync' 'pending' $message
     } catch {
-        return New-TiitPreparationCheck 'sync' 'pending' 'Не удалось проверить результат. Нажмите «Синхронизировать опыт».'
+        return New-TiitPreparationCheck 'sync' 'pending' 'Не удалось проверить результат. Нажмите «Синхронизировать с GitHub».'
     }
 }
 
@@ -220,12 +245,12 @@ function Invoke-TiitPreparation([string]$RepoRoot, [string]$LocalData, [string]$
     $stage = 'install'
     $panel = Join-Path $RepoRoot 'panel.ps1'
     try {
-        $previousPanel = (Get-FileHash -LiteralPath $panel).Hash
+        $previousPanel = Get-TiitPreparationFileHash $panel
         $installer = Get-TiitPrepareEntry (Join-Path $RepoRoot 'install.ps1')
         $installed = Invoke-TiitPrepareScript $Shell $installer 3000
         if ($installed.Code -ne 0) {
             $message = if ($installed.Code -eq 124) { 'Подготовка зависимостей не уложилась во время. Повторите подготовку.' }
-                else { Get-TiitPreparationInstallFailure $installed.Text }
+                else { Get-TiitPreparationInstallFailure ($installed.Text + "`n" + $installed.ErrorText) }
             $checks.Add((New-TiitPreparationCheck $stage 'failed' $message))
             return New-TiitPreparationResult 'failed' $message 'None' $checks.ToArray()
         }
@@ -239,7 +264,7 @@ function Invoke-TiitPreparation([string]$RepoRoot, [string]$LocalData, [string]$
         $checks.Add((New-TiitPreparationCheck $stage 'ok' 'Дистрибутив tiit применён в его штатном клоне.'))
     } catch {
         $message = if ($stage -eq 'profile') { 'Не удалось подтвердить источник подготовленного профиля tiit. Повторите подготовку.' }
-            else { 'Не удалось запустить подготовку зависимостей Hermes TIIT.' }
+            else { Get-TiitPreparationStartFailure $_ }
         $checks.Add((New-TiitPreparationCheck $stage 'failed' $message))
         return New-TiitPreparationResult 'failed' $message 'None' $checks.ToArray()
     }
@@ -292,14 +317,14 @@ function Invoke-TiitPreparation([string]$RepoRoot, [string]$LocalData, [string]$
     $checks.Add($sync)
 
     if ($checkout.Directory -ine [IO.Path]::GetFullPath($RepoRoot).TrimEnd('\', '/') -or
-        $previousPanel -ne (Get-FileHash -LiteralPath $panel -ErrorAction SilentlyContinue).Hash) {
+        $previousPanel -ne (Get-TiitPreparationFileHash $panel -AllowMissing)) {
         return New-TiitPreparationResult 'restart_required' 'Откройте Hermes TIIT из меню «Пуск», чтобы продолжить из штатного клона.' `
             'Restart' $checks.ToArray() $provider $checkout.Launcher
     }
     if ($authState -ne 'ready') { return New-TiitPreparationResult $authState $authMessage $action $checks.ToArray() $provider }
     if ($tools.status -ne 'ok') { return New-TiitPreparationResult 'tools_pending' $tools.message 'Tools' $checks.ToArray() $provider }
     if ($sync.status -ne 'ok') { return New-TiitPreparationResult 'sync_pending' $sync.message 'Sync' $checks.ToArray() $provider }
-    return New-TiitPreparationResult 'ready' 'Профиль подготовлен. Группы CLI включены, модель и вход настроены локально, приватный опыт синхронизирован.' `
+    return New-TiitPreparationResult 'ready' 'Профиль подготовлен. Подключения, модель и вход настроены локально, приватный опыт синхронизирован.' `
         'None' $checks.ToArray() $provider
 }
 

@@ -5,6 +5,19 @@ param([switch]$Repair, [switch]$CleanInstall, [switch]$RemoveTiit, [switch]$Conf
 $script:TiitOrigin = 'https://github.com/TIgranprogram/hermes-tiit-config.git'
 $script:HermesBootstrap = 'https://hermes-agent.nousresearch.com/install.ps1'
 $script:Utf8 = [Text.UTF8Encoding]::new($false)
+
+function Get-TiitInstallFileHash([string]$Path) {
+    $algorithm = [Security.Cryptography.SHA256]::Create()
+    $stream = $null
+    try {
+        $stream = [IO.File]::OpenRead($Path)
+        return [BitConverter]::ToString($algorithm.ComputeHash($stream)).Replace('-', '')
+    } finally {
+        if ($stream) { $stream.Dispose() }
+        $algorithm.Dispose()
+    }
+}
+
 $script:Packages = @{
     AMD64 = @{
         Git = @('PortableGit-2.56.1-64-bit.7z.exe', '9dd04a608ceb5f6ab32a73709e0ecb159d211da71b697c45ff81f6dd0c6b49c7')
@@ -107,7 +120,7 @@ function Get-TiitAsset([string]$Url, [string]$Name, [string]$Sha256 = '') {
         [Net.ServicePointManager]::SecurityProtocol = $oldProtocols -bor [Net.SecurityProtocolType]::Tls12
         Invoke-WebRequest -UseBasicParsing -Uri $Url -OutFile $destination -TimeoutSec 180
     } finally { [Net.ServicePointManager]::SecurityProtocol = $oldProtocols }
-    if ($Sha256 -and (Get-FileHash -LiteralPath $destination -Algorithm SHA256).Hash -ne $Sha256) {
+    if ($Sha256 -and (Get-TiitInstallFileHash $destination) -ne $Sha256) {
         Stop-TiitInstall 'Контрольная сумма зависимости не совпала. Полученный файл не запущен.'
     }
     return $destination
@@ -500,7 +513,7 @@ function Get-TiitResetFingerprint([string]$Path, [bool]$Directory, [string]$Copy
         try { return 'D' + [Convert]::ToBase64String($sha.ComputeHash($script:Utf8.GetBytes(($entries -join "`n")))) }
         finally { $sha.Dispose() }
     }
-    $hash = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash
+    $hash = Get-TiitInstallFileHash $Path
     if ($CopyTo) { [IO.File]::Copy($Path, $CopyTo, $false) }
     return 'F' + $hash
 }

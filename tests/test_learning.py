@@ -5,6 +5,8 @@ are inputs to validation, not a simulated model or evidence-generation algorithm
 """
 import importlib.util
 import json
+import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -235,6 +237,136 @@ class LearningEvidenceTests(unittest.TestCase):
 
 
 class SkillCatalogTests(unittest.TestCase):
+    def test_catalog_shares_project_identity_and_resolves_safe_project_names(self):
+        with tempfile.TemporaryDirectory(prefix="tiit-project-identity-") as temp:
+            base = Path(temp)
+            selected = base / "Учебный проект [QA]"
+            recent = base / "Недавний проект"
+            selected.mkdir()
+            recent.mkdir()
+            untrusted_plugin = selected / "plugins" / "tiit-learning"
+            untrusted_plugin.mkdir(parents=True)
+            (untrusted_plugin / "__init__.py").write_text("raise RuntimeError('project code must not run')\n", encoding="utf-8")
+            profile = base / "profile"
+            skills = profile / "skills"
+            project_id = learning.project_prefix(selected).removeprefix("tiit-learned-").removesuffix("-")
+            recent_id = catalog.project_id_for_directory(recent)
+            unknown_id = "deadbeef0000"
+            named_id = "abcdef000000"
+            (base / "Hermes-TIIT-Panel").mkdir()
+            (base / "Hermes-TIIT-Panel" / "projects.json").write_text(json.dumps({"paths": [str(recent)]}), encoding="utf-8")
+            fixtures = {
+                "selected": f'scope: project\nproject_id: "{project_id}"\n',
+                "recent": f"scope: project\nproject_id: '{recent_id}'\n",
+                "unknown": f"scope: project\nproject_id: {unknown_id}\n",
+                "named": f'scope: project\nproject_id: {named_id}\nproject_name: "Тестовая библиотека"\n',
+                "unbound": "scope: project\n",
+                "invalid": "scope: project\nproject_id: https://example.invalid/private\n",
+                f"tiit-learned-{unknown_id}-ambiguous": f"scope: project\nproject_id: {project_id}\n",
+                "duplicate": f"scope: project\nproject_id: {unknown_id}\nproject_id: {project_id}\n",
+                "implicit-scope": f"project_id: {project_id}\n",
+            }
+            for name, fields in fixtures.items():
+                folder = skills / "fixture-category" / name
+                folder.mkdir(parents=True)
+                (folder / "SKILL.md").write_text(f"---\nname: {name}\ntitle: Обычный навык\n{fields}---\n", encoding="utf-8")
+            (skills / ".usage.json").write_text(json.dumps({name: {"created_by": "agent"} for name in fixtures}), encoding="utf-8")
+            result = subprocess.run(
+                [sys.executable, "-I", "-B", "-X", "utf8", str(ROOT / "skill-catalog.py"), "--profile", str(profile),
+                 "--days", "7", "--project-directory", str(selected)], cwd=selected,
+                env=dict(os.environ, LOCALAPPDATA=str(base)), capture_output=True, timeout=10, check=True,
+            )
+            data = json.loads(result.stdout.decode("utf-8"))
+            self.assertEqual(data["project_id"], project_id)
+            self.assertEqual(data["project_names"], {project_id: selected.name, recent_id: recent.name, named_id: "Тестовая библиотека"})
+            linked = {row["id"].split("/")[-1]: row["project_id"] for row in data["skills"] if row["project_id"]}
+            self.assertEqual(linked, {"selected": project_id, "recent": recent_id, "unknown": unknown_id, "named": named_id})
+            self.assertNotIn(str(base), result.stdout.decode("utf-8"))
+            self.assertIsNone(catalog.project_id_for_directory(base / "missing"))
+
+    def test_catalog_resolves_a_git_project_sibling_by_the_existing_algorithm(self):
+        git = shutil.which("git")
+        if not git:
+            self.skipTest("Git CLI is unavailable")
+        with tempfile.TemporaryDirectory(prefix="tiit-sibling-") as temp:
+            current = Path(temp) / "main fixture"
+            sibling = Path(temp) / "sibling project"
+            current.mkdir()
+            sibling.mkdir()
+            git_env = {key: value for key, value in os.environ.items() if key not in ("GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS")}
+            subprocess.run([git, "init", "--quiet", str(sibling)], check=True, timeout=8, env=git_env)
+            subprocess.run([git, "-C", str(sibling), "remote", "add", "origin", "https://example.invalid/fixture/sibling.git"],
+                           check=True, timeout=8, env=git_env)
+            sibling_id = catalog.project_id_for_directory(sibling)
+            self.assertEqual(learning.project_prefix(sibling), f"tiit-learned-{sibling_id}-")
+            self.assertEqual(catalog._project_names([{"project_id": sibling_id, "project_name": None}], current,
+                                                   catalog.project_id_for_directory(current), None)[sibling_id], sibling.name)
+
+    def test_scripts_catalog_and_audit_exclude_paths_code_and_secrets(self):
+        with tempfile.TemporaryDirectory(prefix="tiit-catalog-scripts-") as temp:
+            base = Path(temp)
+            profile = base / "profile"
+            skill = profile / "skills" / "demo-skill"
+            script_dir = skill / "scripts"
+            nested = script_dir / "Рабочие сценарии"
+            nested.mkdir(parents=True)
+            outside = base / "outside"
+            outside.mkdir()
+            (outside / "linked.py").write_text("outside-content", encoding="utf-8")
+            (script_dir / "verify.ps1").write_text("script-private-src-token", encoding="utf-8")
+            for name in ("plain.txt", "hidden.exe", ".hidden.py"):
+                (script_dir / name).touch()
+            for suffix in ("py", "js", "ts", "sh"):
+                (nested / f"verify.{suffix}").touch()
+            try:
+                (script_dir / "linked.py").symlink_to(outside / "linked.py")
+            except OSError:
+                pass
+            if os.name == "nt":
+                subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(script_dir / "linked"), str(outside)],
+                               check=True, capture_output=True, timeout=8)
+            else:
+                (script_dir / "linked").symlink_to(outside, target_is_directory=True)
+            (skill / "SKILL.md").write_text(
+                "---\nname: demo-skill\ntitle: Проверка результата\ndescription: Подготовка макета\nscope: project\n"
+                'project_id: "0123456789ab"\nproject_name: "Проект тестов"\n---\n'
+                "## Условия применения\n\nПосле изменения шаблона\n## Действия\n\nСверить формат вывода\nПроверить relative/input.txt\n"
+                "## Проверка\n\nУбедиться, что размеры совпадают\n", encoding="utf-8",
+            )
+            (profile / "skills" / ".usage.json").write_text('{"demo-skill":{"created_by":"agent"}}', encoding="utf-8")
+            rows = catalog.list_skills(profile)
+            self.assertEqual(rows[0]["scripts"], ["scripts/verify.ps1"] + [f"scripts/Рабочие сценарии/verify.{s}" for s in ("js", "py", "sh", "ts")])
+            self.assertNotIn("script-private-src-token", json.dumps(rows, ensure_ascii=False))
+            audit = catalog._audit_prompt(rows)
+            self.assertIn("Убедиться, что размеры совпадают", audit)
+            self.assertIn("проект 1", audit)
+            self.assertIn('".ps1"', audit)
+            for private in ("relative/input.txt", "verify.ps1", "demo-skill", "0123456789ab", "Проект тестов", "script-private-src-token", "linked.py"):
+                self.assertNotIn(private, audit)
+            self.assertIsNone(catalog._audit_prompt([]))
+
+    def test_audit_can_disable_automatic_learning_hooks(self):
+        context = Mock()
+        with patch.dict(os.environ, {"TIIT_LEARNING_OFF": "1"}):
+            learning.register(context)
+        context.register_hook.assert_not_called()
+
+    def test_audit_workspace_skips_gateway_learning_hooks(self):
+        with tempfile.TemporaryDirectory(prefix="tiit-audit-fixture-") as temp:
+            workspace = Path(temp) / ("tiit-audit-" + "a" * 32)
+            workspace.mkdir()
+            (workspace / "review.md").write_text("read-only audit", encoding="utf-8")
+            context = Mock()
+            context.session_source.return_value = "cli"
+            context.session_cwd.return_value = str(workspace)
+            with patch.dict(os.environ, {"TIIT_LEARNING_OFF": ""}), patch.object(learning, "_safe_path", return_value=True):
+                learning.register(context)
+                hooks = dict(call.args for call in context.register_hook.call_args_list)
+                self.assertIsNone(hooks["pre_llm_call"](user_message="Проверь процедуру"))
+                hooks["post_llm_call"](side_question_token="test", conversation_history=successful_history(),
+                                       assistant_response="Отчёт готов", platform="cli")
+                context.side_question.assert_not_called()
+
     def test_catalog_metadata_steps_and_project_scope(self):
         with tempfile.TemporaryDirectory(prefix="tiit-catalog-") as temp:
             skills = Path(temp) / "skills"

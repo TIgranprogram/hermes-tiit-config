@@ -1,6 +1,6 @@
 ﻿#requires -Version 5.1
 [CmdletBinding()]
-param()
+param([string]$PreviewDirectory)
 
 $ErrorActionPreference = 'Stop'
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
@@ -18,7 +18,7 @@ function Assert-True([bool]$Condition, [string]$Message) {
 }
 
 try {
-    foreach ($directory in @($testRoot, $localData, $fakeHome, $fakeBin)) {
+    foreach ($directory in @($testRoot, $localData, $fakeHome, $fakeBin, (Join-Path $fakeHome 'profiles\tiit\memories'))) {
         New-Item -ItemType Directory -Path $directory -Force | Out-Null
     }
     $source = [IO.File]::ReadAllText((Join-Path $repoRoot 'panel.ps1'), [Text.Encoding]::UTF8)
@@ -210,6 +210,29 @@ if ($dialog.Name -eq 'accountListDialog') {
 '@
     $source = $source.Replace('if ($dialog.ShowDialog($form) -eq [Windows.Forms.DialogResult]::OK) { $target = $dialog.Tag }',
         ($dialogSmoke + "`r`n" + 'if ($dialog.ShowDialog($form) -eq [Windows.Forms.DialogResult]::OK) { $target = $dialog.Tag }'))
+    $confirmSignature = 'function Confirm-PanelChat([string]$Title, [string]$Message) {'
+    $confirmationProbe = '    $smokeState.ConfirmationTitle = $Title; return $smokeState.Confirm'
+    $source = $source.Replace($confirmSignature, ($confirmSignature + [Environment]::NewLine + $confirmationProbe))
+    $source = $source.Replace('[Diagnostics.Process]::Start($auditInfo)',
+        '(& { $auditInfo.WindowStyle = "Hidden"; [Diagnostics.Process]::Start($auditInfo) })')
+    $loginFixture = @'
+(& {
+    if (!$loginInfo.UseShellExecute -or $loginInfo.Arguments -notmatch '(^|\s)-NoExit(\s|$)') {
+        throw 'The GitHub login terminal was not configured for interactive use.'
+    }
+    $loginInfo.WindowStyle = 'Hidden'
+    $loginInfo.Arguments = $loginInfo.Arguments -replace '(^|\s)-NoExit(?=\s|$)', ''
+    $fixtureLoginProcess = [Diagnostics.Process]::Start($loginInfo)
+    if (!$fixtureLoginProcess.WaitForExit(5000)) {
+        $fixtureLoginProcess.Kill()
+        [void]$fixtureLoginProcess.WaitForExit(5000)
+        $fixtureLoginProcess.Dispose()
+        throw 'The local GitHub login fixture did not exit.'
+    }
+    $fixtureLoginProcess
+})
+'@
+    $source = $source.Replace('[Diagnostics.Process]::Start($loginInfo)', $loginFixture)
     $source = $source.Replace('Start-Process -FilePath $executable -ArgumentList $commandLine',
         'Start-Process -WindowStyle Hidden -FilePath $executable -ArgumentList $commandLine')
     $source = $source.Replace('[Diagnostics.Process]::Start($workInfo)', '(& { if (!$workInfo.UseShellExecute) { throw "Hidden console inherited" }; $workInfo.WindowStyle = "Hidden"; [Diagnostics.Process]::Start($workInfo) })')
@@ -317,7 +340,7 @@ function Invoke-CatalogSmokeStep {
     if ($smokeState.Stage -eq 0) {
         $experienceStarted = Test-Path -LiteralPath (Join-Path $env:HERMES_TIIT_PANEL_TEST_ROOT 'experience.started')
         if ($experienceStarted -and !$updateState.Running -and !$experienceState.Running -and !$accountState.Reading) {
-            if ($smokeState.Tools -eq 0 -and ($panelMessage.Text -ne 'synthetic update' -or $experienceMessage.Text -ne 'synthetic experience')) {
+            if ($smokeState.Tools -eq 0 -and $smokeState.Sync -eq 0 -and ($panelMessage.Text -ne 'synthetic update' -or $experienceMessage.Text -ne 'synthetic experience')) {
                 throw 'The panel did not report both fixture processes as successful.'
             }
             if ($modelWizard.Text -ne 'Настроить модель…') { throw 'Unexpected model setup button label.' }
@@ -329,24 +352,67 @@ function Invoke-CatalogSmokeStep {
                 throw "Model setup needs $requiredWidth px but has $($modelWizard.Width) px."
             }
             if ($smokeState.Work -ne 'Done') { Test-WorkStart; return }
+            if (!((Test-PanelUpdatesSmoke) -eq 'Done')) { return }
             if (!((Test-PanelPreparationSmoke) -eq 'Done')) { return }
             if ($smokeState.Study -eq 0) {
                 if (!((Test-PanelToolsSmoke) -eq 'Done')) { return }
                 if (!((Test-PanelAccountsSmoke) -eq 'Done')) { return }
             }
             if (!((Test-PanelStudySmoke) -eq 'Done')) { return }
-            Set-PanelPage 'Skills'
+            Invoke-TestLink $openSkillsLink
+            if ($pageHeading.Text -ne 'Опыт' -or !$pageSkills.Visible) { throw 'The study page did not lead to experience.' }
             $smokeState.Stage = 1
         }
         return
     }
+    if ($smokeState.Stage -eq 5) {
+        $auditRequest = Join-Path $env:HERMES_TIIT_PANEL_TEST_ROOT 'audit.request'
+        if ($auditState.Process -or ![IO.File]::Exists($auditRequest)) { return }
+        if ([IO.File]::ReadAllText($auditRequest).Trim() -cne 'openai-codex|gpt-6.3-astra||False|0|True' -or
+            $panelMessage.Text -ne 'Сеанс проверки навыков завершён.' -or !$skillAuditButton.Enabled) {
+            throw 'Audit changed the active model, received a project, ran unprotected or did not report completion.'
+        }
+        $memorySection = $form.Controls.Find('statusSectionPicker', $true)[0]
+        $memoryRows = $form.Controls.Find('statusDetails', $true)[0]
+        if ($smokeState.Memory -eq 0) {
+            $skillMemoryButton.PerformClick()
+            $smokeState.Memory = 1
+            return
+        }
+        if (!$memoryRows.Items.Count) { return }
+        $memoryFolderLink = $form.Controls.Find('statusFoldermemories', $true)[0]
+        if (!$memoryFolderLink.Enabled) { return }
+        if (!$diagnosticLayout.Visible -or !$pageState.Visible -or $memorySection.SelectedItem -ne 'ПАМЯТЬ' -or
+            $memoryRows.Items[0].Text -ne 'Встроенная память') {
+            throw 'The memory button did not scroll to native memory status.'
+        }
+        [IO.File]::WriteAllText((Join-Path $env:HERMES_TIIT_PANEL_TEST_ROOT 'skills.checked'), 'pass')
+        $smokeWatch.Stop()
+        $form.Close()
+        return
+    }
     if (!$skillCatalogState.Loaded -or $skillCatalogState.Process) { return }
     if ($smokeState.Stage -eq 1) {
-        if ($skillList -isnot [System.Windows.Forms.TreeView] -or $skillList.Nodes.Count -ne 2) {
-            throw 'The catalogue did not render two category branches in a TreeView.'
+        if ($skillList -isnot [Windows.Forms.TreeView] -or $skillList.Nodes['project'].Nodes['abcdef012345'].Text -ne 'Проект QA' -or
+            $skillList.Nodes['other'].Nodes['AutoCAD'].Nodes[0].Tag.id -ne 'unknown' -or !$skillList.Nodes['portable']) {
+            throw 'The catalogue did not distinguish project, portable and unbound skills.'
         }
+        $skillProjectFilter.SelectedIndex = 1
+        if ($skillList.Nodes['other'] -or !$skillList.Nodes['project'].Nodes['abcdef012345']) {
+            throw 'The project filter kept unbound skills or removed the matching project.'
+        }
+        $skillProjectFilter.SelectedIndex = 0
+        Save-TestPanelPreview 'Skills'
+        $skillMode.SelectedIndex = 1
+        $scriptNode = $skillList.Nodes['portable'].Nodes['Inventor'].Nodes[0]
+        $skillList.SelectedNode = $scriptNode
+        if ($scriptNode.Tag.path -ne 'scripts/check-assembly.ps1' -or $skillTitle.Text -notmatch 'Проверка сборки') {
+            throw 'The scripts view did not show the saved relative path and owner.'
+        }
+        $skillMode.SelectedIndex = 0
         $skillCategory.SelectedItem = 'Inventor'
-        if ($skillList.Nodes.Count -ne 1 -or $skillList.SelectedNode.Tag.id -ne 'assembly' -or
+        if ($skillList.Nodes['project'].Nodes.Count -or $skillList.Nodes['other'].Nodes.Count -or
+            $skillList.Nodes['portable'].Nodes['Inventor'].Nodes.Count -ne 1 -or $skillList.SelectedNode.Tag.id -ne 'assembly' -or
             $skillSteps.Text -notmatch 'Проверьте пересечения' -or $skillSteps.Text -notmatch 'Проверено при изучении проекта' -or
             $skillTitle.Text -cne 'Проверка сборки' -or $skillSteps.Text -notmatch 'Проверка посадки' -or !$skillSteps.ReadOnly -or $skillSteps.ScrollBars -ne 'Vertical') {
             throw 'The category filter or selected read-only details did not render.'
@@ -366,121 +432,167 @@ function Invoke-CatalogSmokeStep {
     }
     if ($smokeState.Stage -eq 3) {
         if ($skillCategory.SelectedItem -ne 'Inventor' -or $skillList.SelectedNode.Tag.id -ne 'assembly' -or
-            $skillList.Nodes[0].Nodes.Count -ne 2 -or $skillUsageCost.Text -notmatch '0[.,]00 USD') {
+            $skillList.Nodes['portable'].Nodes['Inventor'].Nodes.Count -ne 2 -or $skillUsageCost.Text -notmatch '0[.,]00 USD') {
             throw 'Refresh did not show the new skill and preserve the filter, selection and measured zero.'
         }
-        $skillCatalogState.RefreshAfter = [DateTime]::MinValue
+        $skillSyncButton.PerformClick()
+        if (!$experienceState.Running -or $skillSyncButton.Enabled) { throw 'The catalogue sync shortcut did not start one background exchange.' }
         $smokeState.Stage = 4
         return
     }
-    if ($skillList.Nodes[0].Nodes.Count -ne 3) { return }
+    if ($skillList.Nodes['portable'].Nodes['Inventor'].Nodes.Count -ne 3) { return }
     if ($skillCategory.SelectedItem -ne 'Inventor' -or $skillList.SelectedNode.Tag.id -ne 'assembly') {
         throw 'Scheduled refresh did not preserve the filter and selection.'
     }
-    [IO.File]::WriteAllText((Join-Path $env:HERMES_TIIT_PANEL_TEST_ROOT 'skills.checked'), 'pass')
-    $smokeWatch.Stop()
-    $form.Close()
+    $skillAuditButton.PerformClick()
+    if (!$auditState.Process -or $skillAuditButton.Enabled) { throw 'Skill audit did not start once using the active model.' }
+    $skillAuditButton.PerformClick()
+    $smokeState.Stage = 5
+}
+function Invoke-TestLink($Link) {
+    if (!$Link.Visible -or !$Link.Enabled -or !$Link.TabStop) { throw "Unavailable link $($Link.Name)." }
+    $method = $Link.GetType().GetMethod('OnLinkClicked', [Reflection.BindingFlags]'Instance, NonPublic')
+    [void]$method.Invoke($Link, @([Windows.Forms.LinkLabelLinkClickedEventArgs]::new($Link.Links[0])))
+}
+function Save-TestPanelPreview([string]$Name) {
+    if (!$env:HERMES_TIIT_PANEL_TEST_PREVIEW) { return }
+    $bitmap = [Drawing.Bitmap]::new($form.Width, $form.Height)
+    try {
+        $form.DrawToBitmap($bitmap, [Drawing.Rectangle]::new([Drawing.Point]::Empty, $bitmap.Size))
+        $bitmap.Save((Join-Path $env:HERMES_TIIT_PANEL_TEST_PREVIEW ($Name + '.png')), [Drawing.Imaging.ImageFormat]::Png)
+    } finally { $bitmap.Dispose() }
+}
+function Assert-TestPanelDestination([string]$Destination, $Link = $workIssueLink) {
+    if ($Link.Tag.Destination -ne $Destination) { throw "Expected a link to $Destination, got $($Link.Tag.Destination)." }
+    $reason = $Link.Tag.Reason
+    Invoke-TestLink $Link
+    $target = $panelNavigation.Targets[$Destination]
+    if (!$target.Card.Visible -or $target.Card.BackColor.ToArgb() -eq [Drawing.Color]::White.ToArgb() -or
+        !$navigationReason.Visible -or $navigationReason.Text -ne $reason -or $form.AcceptButton) {
+        throw "Link did not reach and highlight $Destination with its reason."
+    }
+    $visible = $pages[$target.Page].RectangleToScreen($pages[$target.Page].ClientRectangle)
+    if (!$visible.IntersectsWith($target.Card.RectangleToScreen($target.Card.ClientRectangle))) {
+        throw "The target card $Destination was not scrolled into view."
+    }
+    if ($Destination -eq 'Model') { Save-TestPanelPreview 'Settings' }
+    Set-PanelPage 'Project'
 }
 function Test-WorkStart {
     if ($accountList.Process) { return }
     $root = $env:HERMES_TIIT_PANEL_TEST_ROOT
     $requests = Join-Path $root 'work.requests'
     if ($smokeState.Work -eq 'Startup') {
-        if ($workButton.Text -eq 'Отменить запуск') { return }
+        if ($chatButton.Text -eq 'Отменить запуск') { return }
         if ($workMessage.Text -notmatch 'Чат запущен') { throw "Startup click failed: $($workMessage.Text), state=$($accountList.Result.state)" }
-        if (!$workButton.Enabled -or !(Test-Path -LiteralPath $requests)) { return }
+        if (!$chatButton.Enabled -or !(Test-Path -LiteralPath $requests)) { return }
         if ([IO.File]::ReadAllText($requests).Trim() -cne 'nous|saved-model|False|0|True|Работа [QA]') { throw 'Wrong startup chat.' }
         Remove-Item -LiteralPath $requests
         $form.Size = $form.MinimumSize
-        if (!$workButton.Visible -or $workButton.Text -ne 'Начать работу' -or
-            $workButton.GetPreferredSize([Drawing.Size]::Empty).Width -gt $workButton.Width -or
-            !$pageProject.RectangleToScreen($pageProject.ClientRectangle).Contains($workButton.RectangleToScreen($workButton.ClientRectangle))) {
+        if (!$chatButton.Visible -or $chatButton.Text -ne 'Открыть чат' -or
+            $chatButton.GetPreferredSize([Drawing.Size]::Empty).Width -gt $chatButton.Width -or
+            !$pageProject.RectangleToScreen($pageProject.ClientRectangle).Contains($chatButton.RectangleToScreen($chatButton.ClientRectangle))) {
             throw 'Start work is missing or clipped on the initial project page.'
         }
+        if ($prepareCard.Visible -or $modelConnectCard.Visible -or $accountsCard.Visible -or $form.AcceptButton -ne $chatButton) {
+            throw 'The default action is wrong or persistent settings are visible in the project view.'
+        }
+        Save-TestPanelPreview 'Project'
         $updateState.RestartRequired = $true
-        $workButton.PerformClick()
-        if ($workMessage.Text -notmatch 'Перезапустить пульт') { throw 'A stale panel accepted work.' }
+        $restartButton.Visible = $true
+        $chatButton.PerformClick()
+        Assert-TestPanelDestination 'Restart'
         $updateState.RestartRequired = $false
+        $restartButton.Visible = $false
         $projectPicker.Text = Join-Path $root 'gone'
-        $workButton.PerformClick()
+        $chatButton.PerformClick()
         if ($workMessage.Text -notmatch 'папка проекта недоступна') { throw 'Missing project was accepted.' }
         $projectPicker.Text = Join-Path $root 'Работа [QA]'
         $accountState.Auth.nous = 'Unknown'
-        $workButton.PerformClick()
-        if ($workMessage.Text -notmatch 'Открыть чат') {
-            if (!$workButton.Enabled) { Start-Sleep -Seconds 2 }
-            throw 'An auth error allowed automatic startup.'
-        }
+        $chatButton.PerformClick()
+        if (!$workState.OfferRetry) { throw 'Unknown login had no safe retry.' }
+        Assert-TestPanelDestination 'Accounts'
         $accountState.Auth.nous = 'Saved'
         $modelId.Text = ''
-        $workButton.PerformClick()
-        if ($workMessage.Text -notmatch 'Настроить модель') { throw 'Missing model had no next step.' }
+        $chatButton.PerformClick()
+        Assert-TestPanelDestination 'Model'
         $modelId.Text = 'fixture-local-model'
         $accountState.Auth.nous = 'SignedOut'
-        $workButton.PerformClick()
-        if ($workMessage.Text -notmatch 'Войти в браузере') { throw 'Missing login had no next step.' }
+        $chatButton.PerformClick()
+        Assert-TestPanelDestination 'Accounts'
         $accountState.Auth.nous = 'Saved'
         $accountList.Result.state = 'missing_profile'
-        $workButton.PerformClick()
-        if ($workMessage.Text -notmatch 'Подготовить Hermes TIIT') { throw 'Missing profile had no next step.' }
-        $accountList.Result.state = 'unknown'
-        $workButton.PerformClick()
-        if ($workMessage.Text -notmatch 'Открыть чат') { throw 'Unknown connection did not offer direct chat.' }
+        $chatButton.PerformClick()
+        Assert-TestPanelDestination 'Preparation'
         $accountList.Result.state = 'saved'
         $accountList.Result.guest = $true
-        $workButton.PerformClick()
-        if ($workMessage.Text -notmatch 'Войти в браузере') { throw 'Guest status was mistaken for a saved login.' }
+        $studyButton.PerformClick()
+        Assert-TestPanelDestination 'Accounts' $studyIssueLink
+        $chatButton.PerformClick()
+        Assert-TestPanelDestination 'Accounts'
         Request-PanelAccounts
-        $workButton.PerformClick()
-        if (!$accountList.Process -or $workButton.Text -ne 'Отменить запуск' -or $workMessage.Text -notmatch 'Жду') {
+        $chatButton.PerformClick()
+        if (!$accountList.Process -or $chatButton.Text -ne 'Отменить запуск' -or $workMessage.Text -notmatch 'Проверяю') {
             throw 'The daily request did not wait for account lookup with a visible cancel action.'
         }
-        $workButton.PerformClick()
-        if ($workButton.Text -ne 'Начать работу' -or $workMessage.Text -notmatch 'отменён') { throw 'Cancel failed.' }
-        $workButton.PerformClick()
+        $chatButton.PerformClick()
+        if ($chatButton.Text -ne 'Открыть чат' -or $workMessage.Text -notmatch 'отменён') { throw 'Cancel failed.' }
+        $chatButton.PerformClick()
         Set-PanelPage 'Tools'
-        if ($workButton.Text -ne 'Начать работу') { throw 'A hidden start request survived navigation.' }
+        if ($chatButton.Text -ne 'Открыть чат') { throw 'A hidden start request survived navigation.' }
         Set-PanelPage 'Project'
-        $workButton.PerformClick()
+        $chatButton.PerformClick()
         $projectPicker.Text = $root
-        if ($workButton.Text -ne 'Начать работу') { throw 'Changing folders did not cancel the pending chat.' }
+        if ($chatButton.Text -ne 'Открыть чат') { throw 'Changing folders did not cancel the pending chat.' }
         $projectPicker.Text = Join-Path $root 'Работа [QA]'
-        $workButton.PerformClick()
+        $chatButton.PerformClick()
         $modelId.Text = 'another-model'
-        if ($workButton.Text -ne 'Начать работу') { throw 'Changing models did not cancel the pending chat.' }
+        if ($chatButton.Text -ne 'Открыть чат') { throw 'Changing models did not cancel the pending chat.' }
         $modelId.Text = 'fixture-local-model'
-        $workButton.PerformClick()
+        $chatButton.PerformClick()
         $workState.TimeoutSeconds = 0
         $smokeState.Work = 'Timeout'
         return
     }
     if ($smokeState.Work -eq 'Timeout') {
-        if ($workButton.Text -ne 'Начать работу') { return }
-        if ($workMessage.Text -notmatch 'повторите' -or (Test-Path -LiteralPath $requests)) { throw 'Expired work was not discarded.' }
+        if ($workState.Clock) { return }
+        if (!$workState.OfferRetry -or (Test-Path -LiteralPath $requests)) { throw 'Expired chat was not discarded.' }
         $workState.TimeoutSeconds = 60
-        Request-PanelAccounts
+        Set-PanelPage 'Tools'
+        Set-PanelPage 'Project'
         $unattended.Checked = $true
-        $env:HERMES_YOLO_MODE = '1'
-        $workButton.PerformClick()
-        if ($workButton.Text -ne 'Отменить запуск') { throw 'Work was not queued.' }
-        $smokeState.Work = 'Queued'
+        $chatButton.PerformClick()
+        if ($smokeState.ConfirmationTitle -ne 'Запуск без подтверждений' -or $unattended.Checked -or
+            $workMessage.Text -notmatch 'отменён' -or (Test-Path -LiteralPath $requests)) {
+            throw 'Declining this mode opened a chat or retained the selection.'
+        }
+        $unattended.Checked = $true
+        $smokeState.Confirm = $true
+        $chatButton.PerformClick()
+        $smokeState.Confirm = $false
+        if ($unattended.Checked -or $workMessage.Text -notmatch 'Чат запущен без подтверждений' -or $env:HERMES_YOLO_MODE -ne '1') {
+            throw 'The explicit one-time mode did not launch or modified the parent environment.'
+        }
+        $smokeState.Work = 'Yolo'
         return
     }
-    if ($smokeState.Work -eq 'Queued') {
-        if ($workButton.Text -eq 'Отменить запуск') { return }
-        $workButton.PerformClick()
-        if ($unattended.Checked -or $workMessage.Text -notmatch 'Чат запущен' -or $env:HERMES_YOLO_MODE -ne '1') {
-            throw "Ordinary launch failed: $($workMessage.Text); $($accountState.Auth.nous); $($accountList.Result.state)"
+    if ($smokeState.Work -eq 'Yolo') {
+        if (!$chatButton.Enabled -or !(Test-Path -LiteralPath $requests)) { return }
+        $chatButton.PerformClick()
+        if ($workMessage.Text -notmatch 'Чат запущен с подтверждениями' -or $env:HERMES_YOLO_MODE -ne '1') {
+            throw 'The ordinary chat after YOLO did not restore protected mode.'
         }
-        $env:HERMES_YOLO_MODE = '0'
         $smokeState.Work = 'Started'
         return
     }
-    if (!(Test-Path -LiteralPath $requests) -or !$workButton.Enabled) { return }
-    if ([IO.File]::ReadAllText($requests).Trim() -cne 'nous|fixture-local-model|False|0|True|Работа [QA]' -or
+    if (!$chatButton.Enabled -or @([IO.File]::ReadAllLines($requests)).Count -lt 2) { return }
+    $expected = 'nous|fixture-local-model|True|0|True|Работа [QA]|nous|fixture-local-model|False|0|True|Работа [QA]'
+    if (([IO.File]::ReadAllLines($requests) -join '|') -cne $expected -or
         (Test-Path -LiteralPath (Join-Path $root 'prepare.requests')) -or (Test-Path -LiteralPath (Join-Path $root 'tool.requests'))) {
-        throw 'Daily startup changed settings, repeated preparation or passed unsafe chat arguments.'
+        throw 'Chat was repeated or changed settings, or passed unsafe arguments.'
     }
+    $settings = Get-Content -LiteralPath $settingsFile -Raw | ConvertFrom-Json
+    if ($settings.paths[0] -ne $projectPicker.Text) { throw 'The selected project was not saved.' }
     $smokeState.Work = 'Done'
 }
 function Test-PanelBrandingSmoke {
@@ -534,6 +646,7 @@ function Test-PanelPreparationSmoke {
     if ($accountList.Process) { return }
     switch ($smokeState.Preparation) {
         0 {
+            Set-PanelPage 'Settings'
             $form.Size = $form.MinimumSize
             Test-PanelBrandingSmoke
             $headingWidth = [Windows.Forms.TextRenderer]::MeasureText($heading.Text, $heading.Font).Width
@@ -569,6 +682,9 @@ function Test-PanelPreparationSmoke {
                 !$connect.Enabled -or $accountState.Flow -or $unattended.Checked) {
                 throw 'Preparation did not offer the right browser login and restore controls safely.'
             }
+            Invoke-TestLink $prepareIssueLink
+            Set-PanelPage 'Settings'
+            $pageSettings.ScrollControlIntoView($prepareButton)
             $providerPicker.SelectedIndex = 0
             $providerPicker.Tag = $true
             $modelId.Text = 'fixture-local-model'
@@ -611,48 +727,124 @@ function Test-PanelPreparationSmoke {
         }
     }
 }
-function Test-PanelToolsSmoke {
-    if ($pendingChange.Running) { return }
-    switch ($smokeState.Tools) {
+function Test-PanelUpdatesSmoke {
+    $root = $env:HERMES_TIIT_PANEL_TEST_ROOT
+    $requests = Join-Path $root 'experience.requests'
+    $offline = Join-Path $root 'experience.offline'
+    $remoteAuth = Join-Path $root 'experience.remote-auth'
+    $loginRequest = Join-Path $root 'github-login.request'
+    if ($experienceState.Running) { return }
+    switch ($smokeState.Sync) {
         0 {
-            Set-PanelPage 'Tools'
-            if ($enableAllToolsButton.Text -ne 'Включить всё' -or $manualToolsButton.Text -ne 'Ручная настройка…' -or
-                $enableAllToolsButton.GetPreferredSize([Drawing.Size]::Empty).Width -gt $enableAllToolsButton.Width -or
-                $manualToolsButton.GetPreferredSize([Drawing.Size]::Empty).Width -gt $manualToolsButton.Width -or
-                $panelHints.GetToolTip($enableAllToolsButton) -notmatch 'новых чатов CLI.*Подтверждения') {
-                throw 'Bulk and manual tool settings are not clearly distinguished at the minimum panel size.'
+            Set-PanelPage 'State'
+            Save-TestPanelPreview 'Updates'
+            if ($pageHeading.Text -ne 'Обновления и архив' -or !$stateLayout.Visible -or $diagnosticLayout.Visible -or
+                [IO.File]::Exists((Join-Path $root 'status-Memory')) -or
+                $lastExperienceSync.Text -notmatch 'Последний подтверждённый обмен' -or
+                !$experienceArchiveButton.Enabled -or $experienceState.NextPull -lt [DateTime]::UtcNow.AddMinutes(14) -or
+                $navStateButton.GetPreferredSize([Drawing.Size]::Empty).Width -gt $navStateButton.Width) {
+                throw "Updates layout: $($pageHeading.Text), page=$($stateLayout.Visible), diagnostics=$($diagnosticLayout.Visible), memory job=$([IO.File]::Exists((Join-Path $root 'status-Memory'))), exchange=$($lastExperienceSync.Text), archive=$($experienceArchiveButton.Enabled), deadline=$($experienceState.NextPull), nav size=$($navStateButton.GetPreferredSize([Drawing.Size]::Empty).Width)/$($navStateButton.Width)."
             }
-            $enableAllToolsButton.PerformClick()
-            $info = $pendingChange.Process.StartInfo
-            if (!$pendingChange.Running -or !$info.CreateNoWindow -or $info.UseShellExecute -or
-                !$info.RedirectStandardInput -or $info.Arguments -notmatch '-NonInteractive.*-Action EnableAllTools' -or
-                $info.Arguments -match '-Pause|-Yolo' -or @($toolActionButtons | Where-Object Enabled).Count) {
-                throw 'Bulk tool settings did not start as a single hidden, noninteractive action.'
+            $gitHubLoginButton.PerformClick()
+            if (!$pageSettings.Visible -or $panelNavigation.Highlight -ne $prepareCard -or
+                $navigationReason.Text -notmatch 'после установки Hermes TIIT' -or [IO.File]::Exists($loginRequest)) {
+                throw 'The uninstalled login shortcut did not lead to preparation.'
             }
-            $enableAllToolsButton.PerformClick()
-            $smokeState.Tools = 1
+            Set-PanelPage 'State'
+            $experienceState.NextPull = [DateTime]::MinValue
+            $experienceState.RetryAfter = [DateTime]::MinValue
+            [void][IO.Directory]::CreateDirectory((Split-Path $experienceState.PausePath -Parent))
+            [IO.File]::WriteAllText($experienceState.PausePath, 'Hermes TIIT: automatic experience sync paused after clean installation (v1).')
+            Invoke-PanelExperienceTick
+            if ($experienceState.Running -or @(Get-Content -LiteralPath $requests).Count -ne 1) { throw 'Periodic sync ignored the pause.' }
+            Remove-Item -LiteralPath $experienceState.PausePath
+            [IO.File]::WriteAllText($offline, '1')
+            Invoke-PanelExperienceTick
+            $started = $experienceState.Process
+            Invoke-PanelExperienceTick
+            if (!$started -or $experienceState.Process -ne $started) { throw 'Periodic sync was not started once.' }
+            $smokeState.Sync = 1
         }
         1 {
-            if ($panelMessage.Text -notmatch 'Все группы инструментов включены' -or !$enableAllToolsButton.Enabled) {
-                throw 'Bulk enable did not report success and restore the tool controls.'
-            }
-            $toolPicker.SelectedIndex = 1
-            $toolEnableButton.PerformClick()
-            $smokeState.Tools = 2
+            if (@(Get-Content -LiteralPath $requests).Count -ne 2 -or !$experienceState.RetryDue -or
+                $experienceState.RetryDelaySeconds -ne 120 -or $exchangeStatus.Text -ne 'synthetic offline' -or
+                $experienceButton.Text -ne 'Повторить обмен') { throw 'Offline pull did not set backoff and feedback.' }
+            Invoke-PanelExperienceTick
+            if ($experienceState.Running) { throw 'The retry ran before the backoff deadline.' }
+            Remove-Item -LiteralPath $offline
+            $experienceState.RetryAfter = [DateTime]::MinValue
+            Invoke-PanelExperienceTick
+            if (!$experienceState.Running) { throw 'An offline pull had no retry.' }
+            $smokeState.Sync = 2
         }
         2 {
-            $toolDisableButton.PerformClick()
-            $smokeState.Tools = 3
+            if ($experienceState.RetryDue -or $experienceState.NextPull -lt [DateTime]::UtcNow.AddMinutes(14) -or
+                $experienceState.RetryDelaySeconds -ne 60 -or @(Get-Content -LiteralPath $requests).Count -ne 3) {
+                throw 'Successful pull did not restore the normal interval.'
+            }
+            $updateButton.PerformClick()
+            if (!$updateState.Running) { throw 'A manual update did not start.' }
+            $smokeState.Sync = 3
         }
         3 {
-            $requests = Join-Path $env:HERMES_TIIT_PANEL_TEST_ROOT 'tool.requests'
-            if ((@(Get-Content -LiteralPath $requests) -join '|') -cne 'EnableAllTools|EnableTool browser|DisableTool browser' -or
-                !$enableAllToolsButton.Enabled -or $unattended.Checked) {
-                throw 'Bulk enable was repeated, enabled YOLO or changed individual tools dispatch.'
+            if ($updateState.Running -or $accountState.Reading) { return }
+            if (@(Get-Content -LiteralPath $requests).Count -ne 3) { throw 'A manual program update also exchanged experience.' }
+            $installedRoot = Join-Path $env:LOCALAPPDATA 'Programs\Hermes-TIIT'
+            [void][IO.Directory]::CreateDirectory($installedRoot)
+            Copy-Item -LiteralPath (Join-Path $root 'github-login-fixture.ps1') -Destination (Join-Path $installedRoot 'Launch.ps1')
+            [IO.File]::WriteAllText((Join-Path $installedRoot 'launch.json'), '{}')
+            [IO.File]::WriteAllText($remoteAuth, '1')
+            $experienceButton.PerformClick()
+            $smokeState.Sync = 4
+        }
+        4 {
+            if ($exchangeStatus.Text -cne 'Войдите в GitHub, затем нажмите «Повторить обмен».' -or
+                $experienceButton.Text -cne 'Повторить обмен') {
+                throw 'A missing GitHub login did not surface the actual retry path.'
             }
+            Remove-Item -LiteralPath $remoteAuth
+            $gitHubLoginButton.PerformClick()
+            $smokeState.Sync = 5
+        }
+        5 {
+            if (![IO.File]::Exists($loginRequest)) { return }
+            if ([IO.File]::ReadAllText($loginRequest) -cne 'True' -or $experienceMessage.Text -notmatch 'Завершите вход в GitHub') {
+                throw 'The installed launcher did not get the GitHubLogin switch.'
+            }
+            Invoke-TestLink $diagnosticLink
+            if (!$diagnosticLayout.Visible -or $stateLayout.Visible) { throw 'Diagnostics did not open on demand.' }
+            Invoke-TestLink $diagnosticBack
+            if ($diagnosticLayout.Visible -or !$stateLayout.Visible) { throw 'Diagnostics did not return to updates.' }
+            $smokeState.Sync = 6
             return 'Done'
         }
+        6 { return 'Done' }
     }
+}
+function Test-PanelToolsSmoke {
+    $root = $env:HERMES_TIIT_PANEL_TEST_ROOT
+    if ($smokeState.Tools -eq 0) {
+        Set-PanelPage 'Tools'
+        if ($pageHeading.Text -ne 'Подключения' -or $pageTools.Controls.Find('toolPicker', $true).Count) {
+            throw 'The connections page still exposes individual tool toggles.'
+        }
+        foreach ($action in 'Gateway', 'Mcp', 'Tools') {
+            $button = $pageTools.Controls.Find($action + 'ConnectionButton', $true)[0]
+            if (!$button.Visible -or $button.GetPreferredSize([Drawing.Size]::Empty).Width -gt $button.Width) {
+                throw "The connection shortcut $action is missing or clipped."
+            }
+            $button.PerformClick()
+        }
+        Save-TestPanelPreview 'Connections'
+        $smokeState.Tools = 1
+        return
+    }
+    foreach ($action in 'Gateway', 'Mcp', 'Tools') {
+        $request = Join-Path $root ('connection-' + $action)
+        if (![IO.File]::Exists($request)) { return }
+        if ([IO.File]::ReadAllText($request).Trim() -cne 'True|False') { throw "Wrong launch for $action." }
+    }
+    return 'Done'
 }
 function Test-PanelAccountsSmoke {
     if ($accountList.Process -or $accountState.Flow -or $accountState.Reading) { return }
@@ -662,16 +854,16 @@ function Test-PanelAccountsSmoke {
     $badMetadata = Join-Path $fixture 'bad-metadata'
     switch ($smokeState.Accounts) {
         0 {
-            Set-PanelPage 'Project'
+            Set-PanelPage 'Settings'
             $providerPicker.SelectedIndex = 1
             $smokeState.Accounts = 1
         }
         1 {
             $form.Size = $form.MinimumSize
-            $pageProject.ScrollControlIntoView($showAccounts)
+            $pageSettings.ScrollControlIntoView($showAccounts)
             if ($accountSummary.Text -notmatch '^Основной: Вымышленный личный' -or !$showAccounts.Enabled -or
                 $showAccounts.GetPreferredSize([Drawing.Size]::Empty).Width -gt $showAccounts.Width -or
-                !($pageProject.RectangleToScreen($pageProject.ClientRectangle).Contains($showAccounts.RectangleToScreen($showAccounts.ClientRectangle)))) {
+                !($pageSettings.RectangleToScreen($pageSettings.ClientRectangle).Contains($showAccounts.RectangleToScreen($showAccounts.ClientRectangle)))) {
                 throw "Account summary/button is missing or clipped at minimum size. Summary: $($accountSummary.Text). Enabled: $($showAccounts.Enabled). Button: $($showAccounts.Width) of $($showAccounts.GetPreferredSize([Drawing.Size]::Empty).Width). Bounds: $($showAccounts.RectangleToScreen($showAccounts.ClientRectangle)) in $($pageProject.RectangleToScreen($pageProject.ClientRectangle))."
             }
             $smokeWatch.Stop()
@@ -769,17 +961,23 @@ function Test-PanelAccountsSmoke {
             if ($providerPicker.SelectedItem.Value -ne 'qwen-oauth' -or $modelId.Text -ne 'qwen-native' -or $connect.Enabled) {
                 throw 'A saved model from an unlisted provider was not preserved.'
             }
+            Set-PanelPage 'Project'
             $projectPicker.Text = $fixture
             $experienceState.Running = $true
-            $workButton.PerformClick()
             $chatButton.PerformClick()
+            if (!$workState.OfferRetry) { throw 'Unknown native provider had no explicit retry.' }
+            $smokeState.Confirm = $true
+            $chatButton.PerformClick()
+            $smokeState.Confirm = $false
             $experienceState.Running = $false
-            if ($workButton.Text -ne 'Начать работу') { throw 'Direct chat left another launch queued.' }
+            if ($workState.Clock -or $workMessage.Text -notmatch 'Чат запущен с подтверждениями') {
+                throw 'Fallback waited on optional sync or left another chat queued.'
+            }
             $smokeState.Accounts = 8
         }
         8 {
             $chatRequest = Join-Path $fixture 'chat.request'
-            if (!(Test-Path -LiteralPath $chatRequest)) { return }
+            if (!(Test-Path -LiteralPath $chatRequest) -or !$chatButton.Enabled) { return }
             if ((Get-Content -LiteralPath $chatRequest -Raw).Trim() -ne 'native' -or
                 (Test-Path -LiteralPath (Join-Path $env:LOCALAPPDATA 'Hermes-TIIT-Panel\account-choice.json'))) {
                 throw 'A chat received overrides or account settings were copied to the panel.'
@@ -799,17 +997,17 @@ function Test-PanelStudySmoke {
             $pageProject.ScrollControlIntoView($studyButton)
             if (!$studyButton.Enabled -or $studyButton.Text -ne 'Изучить проект' -or
                 $studyButton.GetPreferredSize([Drawing.Size]::Empty).Width -gt $studyButton.Width -or
-                $studyButton.Right -gt $chatRow.ClientSize.Width -or $form.AcceptButton -ne $chatButton) {
+                $studyButton.Right -gt $studyCard.ClientSize.Width -or $form.AcceptButton -ne $chatButton) {
                 throw 'The study shortcut is unavailable, clipped or replaces the ordinary chat default.'
             }
             $projectPicker.Text = ''
             $studyButton.PerformClick()
-            if ($studyState.Process -or [IO.File]::ReadAllText($actionError) -ne 'Сначала выберите папку проекта.') {
+            if ($studyState.Process -or $studyFeedback.Text -ne 'Сначала выберите папку проекта.') {
                 throw 'Study started with an empty project path.'
             }
             $projectPicker.Text = Join-Path $fixture 'Отсутствующая папка'
             $studyButton.PerformClick()
-            if ($studyState.Process -or [IO.File]::ReadAllText($actionError) -ne 'Выбранная папка проекта недоступна.') {
+            if ($studyState.Process -or $studyFeedback.Text -ne 'Выбранная папка проекта недоступна.') {
                 throw 'Study started with a missing project path.'
             }
             [void][IO.Directory]::CreateDirectory($projectFolder)
@@ -831,8 +1029,8 @@ function Test-PanelStudySmoke {
             $skillCatalogState.RefreshAfter = [DateTime]::UtcNow.AddMinutes(10)
             [IO.File]::WriteAllText($actionError, '')
             $studyButton.PerformClick()
-            if (!$studyState.Process -or $studyButton.Enabled -or !$chatButton.Enabled -or !$unattended.Checked) {
-                throw "Study launch: process $([bool]$studyState.Process), study $($studyButton.Enabled), chat $($chatButton.Enabled), unattended $($unattended.Checked), action error $([IO.File]::ReadAllText($actionError))."
+            if (!$studyState.Process -or $studyButton.Enabled -or !$chatButton.Enabled -or $unattended.Checked) {
+                throw "Study launch: process $([bool]$studyState.Process), study $($studyButton.Enabled), chat $($chatButton.Enabled), unattended $($unattended.Checked), action error $($studyFeedback.Text)."
             }
             $smokeState.Study = 2
         }
@@ -858,13 +1056,15 @@ function Test-PanelStudySmoke {
 $form.Add_Shown({
     [IO.File]::WriteAllText($smokeProgress, ('shown' + [Environment]::NewLine))
     $smokeState.Work = 'Startup'
+    $smokeState.Sync = 0
+    $smokeState.Memory = 0
     $env:HERMES_YOLO_MODE = '1'
     $smokeWatch.Start()
-    $workButton.PerformClick()
-    if ($workButton.Text -ne 'Начать работу' -or $projectPicker.Text) { throw 'Folder cancellation left a pending launch.' }
+    $chatButton.PerformClick()
+    if ($chatButton.Text -ne 'Открыть чат' -or $projectPicker.Text) { throw 'Folder cancellation left a pending launch.' }
     $smokeState.Pick = [IO.Directory]::CreateDirectory((Join-Path $env:HERMES_TIIT_PANEL_TEST_ROOT 'Работа [QA]')).FullName
-    $workButton.PerformClick()
-    if (!$updateState.Running -or $workButton.Text -ne 'Отменить запуск') { throw 'Startup request was not queued.' }
+    $chatButton.PerformClick()
+    if (!$updateState.Running -or $chatButton.Text -ne 'Отменить запуск') { throw 'Startup request was not queued.' }
 })
 '@
     $source = $source.Insert($showIndex, $catalogSmoke + "`r`n    ")
@@ -888,8 +1088,20 @@ $form.Add_Shown({
     } finally { $ico.Dispose() }
 
     @'
+param([switch]$GitHubLogin)
+[IO.File]::WriteAllText((Join-Path $env:HERMES_TIIT_PANEL_TEST_ROOT 'github-login.request'), [string][bool]$GitHubLogin)
+exit 0
+'@ | Set-Content -LiteralPath (Join-Path $testRoot 'github-login-fixture.ps1') -Encoding UTF8
+
+    @'
 param([string]$Section = 'All')
 if ($Section -eq 'AuthNous') { 'Saved'; return }
+if ($Section -eq 'AuthCodex') { 'Saved'; return }
+if ($Section -eq 'Memory') {
+    [IO.File]::WriteAllText((Join-Path $env:HERMES_TIIT_PANEL_TEST_ROOT 'status-Memory'), '1')
+    'ПАМЯТЬ'; 'Встроенная память: Включена'; return
+}
+if ($Section -eq 'Paths') { Join-Path $env:HERMES_HOME 'profiles\tiit'; return }
 if ($Section -eq 'ModelSelection' -and (Test-Path -LiteralPath (Join-Path $env:HERMES_TIIT_PANEL_TEST_ROOT 'custom-provider'))) {
     [pscustomobject]@{ Provider = 'qwen-oauth'; Model = 'qwen-native'; CanInitialize = $false }
     return
@@ -1031,12 +1243,33 @@ if ($failure) {
     [ordered]@{ok=$false;message="Experience did not inherit the fixture Hermes. $failure"} | ConvertTo-Json -Compress
     exit 3
 }
-[IO.File]::WriteAllText((Join-Path $env:HERMES_TIIT_PANEL_TEST_ROOT 'experience.started'), $env:LOCALAPPDATA)
+$root = $env:HERMES_TIIT_PANEL_TEST_ROOT
+[IO.File]::WriteAllText((Join-Path $root 'experience.started'), $env:LOCALAPPDATA)
+Add-Content -LiteralPath (Join-Path $root 'experience.requests') -Value 'start'
+if ([IO.File]::Exists((Join-Path $root 'experience.offline'))) {
+    [ordered]@{ok=$false;message='synthetic offline'} | ConvertTo-Json -Compress
+    exit 1
+}
+if ([IO.File]::Exists((Join-Path $root 'experience.remote-auth'))) {
+    [Console]::Error.WriteLine('experience.ps1: remote-auth')
+    [ordered]@{ok=$false;message='Git Credential Manager'} | ConvertTo-Json -Compress
+    exit 1
+}
+$store = Join-Path $env:LOCALAPPDATA 'Hermes-TIIT-Panel\experience'
+[void][IO.Directory]::CreateDirectory((Join-Path $store 'repo\archives'))
+[void][IO.Directory]::CreateDirectory((Join-Path $store 'state'))
+[IO.File]::WriteAllText((Join-Path $store 'state\baseline.json'), '{}')
 [ordered]@{ok=$true;message='synthetic experience'} | ConvertTo-Json -Compress
 '@ | Set-Content -LiteralPath (Join-Path $testRoot 'experience.ps1') -Encoding UTF8
     $setupFixture = @'
 param([string]$Action, [int]$Days, [string]$Tool, [switch]$Pause, [switch]$Yolo,
     [string]$Provider, [string]$ModelId, [string]$AccountLabel, [string]$ProjectDirectory)
+if ($Action -eq 'AuditSkills') {
+    $path = Join-Path $env:HERMES_TIIT_PANEL_TEST_ROOT 'audit.request'
+    [IO.File]::AppendAllText($path, "$Provider|$ModelId|$ProjectDirectory|$Yolo|$env:HERMES_YOLO_MODE|$Pause`n")
+    Start-Sleep -Milliseconds 350
+    exit 0
+}
 if ($Action -eq 'Connect') {
     [IO.File]::WriteAllText((Join-Path $env:HERMES_TIIT_PANEL_TEST_ROOT 'connect.request'), "$Provider|$AccountLabel", [Text.UTF8Encoding]::new($false))
     exit 0
@@ -1078,10 +1311,8 @@ if ($Action -eq 'StudyProject') {
     [IO.File]::WriteAllText((Join-Path $env:HERMES_TIIT_PANEL_TEST_ROOT 'study.request'), $ProjectDirectory)
     exit 0
 }
-if ($Action -in 'EnableAllTools', 'EnableTool', 'DisableTool') {
-    if ($Pause -or $Yolo -or ![Console]::IsInputRedirected -or $null -ne [Console]::ReadLine()) { exit 5 }
-    $request = ("$Action $Tool").Trim()
-    Add-Content -LiteralPath (Join-Path $env:HERMES_TIIT_PANEL_TEST_ROOT 'tool.requests') -Value $request
+if ($Action -in 'Gateway', 'Mcp', 'Tools') {
+    Add-Content -LiteralPath (Join-Path $env:HERMES_TIIT_PANEL_TEST_ROOT ('connection-' + $Action)) -Value "$Pause|$Yolo"
     exit 0
 }
 if ($Action -ne 'Skills') { exit 2 }
@@ -1090,8 +1321,9 @@ $requests = Join-Path $env:HERMES_TIIT_PANEL_TEST_ROOT 'skills.requests'
 $count = if (Test-Path -LiteralPath $requests) { @(Get-Content -LiteralPath $requests).Count } else { 0 }
 Add-Content -LiteralPath $requests -Value $Days
 $skills = @(
-    @{id='assembly'; title='Проверка сборки'; category='Inventor'; scope='portable'; description='Проверка посадки.'; steps='Проверьте пересечения в сборке.'}
-    @{id='layers'; title='Review the drawing layers'; category='AutoCAD'; scope='project'; description='Review the layers.'; steps='Compare with the project template.'}
+    @{id='assembly'; name='assembly'; title='Проверка сборки'; category='Inventor'; scope='portable'; scripts=@('scripts/check-assembly.ps1'); description='Проверка посадки.'; steps='Проверьте пересечения в сборке.'}
+    @{id='layers'; title='Review the drawing layers'; category='AutoCAD'; scope='project'; project_id='abcdef012345'; scripts=@(); description='Review the layers.'; steps='Compare with the project template.'}
+    @{id='unknown'; title='Review the fixture'; category='AutoCAD'; scope='project'; scripts=@(); description='An unbound example.'; steps='Inspect the fixture.'}
 )
 if (Test-Path -LiteralPath (Join-Path $env:HERMES_TIIT_PANEL_TEST_ROOT 'study.request')) {
     $skills[0].steps += ' Проверено при изучении проекта.'
@@ -1105,7 +1337,7 @@ if ($count -ge 2) {
 if ($count -ge 3) {
     $skills += @{id='report'; title='Write the report'; category='Inventor'; scope='portable'; description='Summarize the check.'; steps='Include verified changes.'}
 }
-@{skills=$skills;usage=@{days=$Days;input_tokens=280;output_tokens=20;cache_read_tokens=0;cache_write_tokens=$null;cost_usd=$cost;cost_status=$status}} |
+@{skills=$skills;project_id='abcdef012345';project_names=@{abcdef012345='Проект QA'};usage=@{days=$Days;input_tokens=280;output_tokens=20;cache_read_tokens=0;cache_write_tokens=$null;cost_usd=$cost;cost_status=$status}} |
     ConvertTo-Json -Depth 4 -Compress
 '@
     [IO.File]::WriteAllText((Join-Path $testRoot 'setup.ps1'), $setupFixture, [Text.UTF8Encoding]::new($true))
@@ -1145,6 +1377,10 @@ $result | ConvertTo-Json -Compress -Depth 4
     $startInfo.EnvironmentVariables['HERMES_HOME'] = $fakeHome
     $startInfo.EnvironmentVariables['HERMES_TIIT_PANEL_TEST_EXCEPTION_LOG'] = $logPath
     $startInfo.EnvironmentVariables['HERMES_TIIT_PANEL_TEST_ROOT'] = $testRoot
+    if ($PreviewDirectory) {
+        [void][IO.Directory]::CreateDirectory($PreviewDirectory)
+        $startInfo.EnvironmentVariables['HERMES_TIIT_PANEL_TEST_PREVIEW'] = [IO.Path]::GetFullPath($PreviewDirectory)
+    }
     $startInfo.EnvironmentVariables['HERMES_TIIT_PANEL_TEST_EXPECTED_LOCALAPPDATA'] = $localData
     $startInfo.EnvironmentVariables['HERMES_TIIT_PANEL_TEST_EXPECTED_HERMES'] = $fixtureHermes
     $startInfo.EnvironmentVariables['PATH'] = Join-Path $env:SystemRoot 'System32'
@@ -1177,7 +1413,7 @@ $result | ConvertTo-Json -Compress -Depth 4
     Assert-True (Test-Path -LiteralPath (Join-Path $testRoot 'skills.checked') -PathType Leaf) 'The skill catalogue never completed its checks.'
     $requestSequence = @(Get-Content -LiteralPath (Join-Path $testRoot 'skills.requests') | Select-Object -First 4) -join ','
     Assert-True ($requestSequence -eq '30,7,7,7') "Unexpected catalogue request sequence: $requestSequence"
-    Assert-True (@([IO.File]::ReadAllLines((Join-Path $testRoot 'work.requests'))).Count -eq 1) 'Extra daily chat detected.'
+    Assert-True (@([IO.File]::ReadAllLines((Join-Path $testRoot 'work.requests'))).Count -eq 2) 'The two explicit chat requests were not preserved.'
     Write-Output "Panel startup, branding, daily chat, preparation, accounts, tool settings and the skill catalogue passed with $($PSVersionTable.PSVersion) and LOCALAPPDATA unset."
 } finally {
     if ($process -and !$process.HasExited) { $process.Kill() }

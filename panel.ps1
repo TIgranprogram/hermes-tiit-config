@@ -167,23 +167,25 @@ $form.StartPosition = 'CenterScreen'
 $form.BackColor = [System.Drawing.Color]::FromArgb(242, 245, 249)
 $form.ForeColor = [System.Drawing.Color]::FromArgb(35, 44, 58)
 $panelInteraction = @{ UserInteracted = $false }
+$panelHints = New-Object System.Windows.Forms.ToolTip
 
-$shellGrid = New-PanelGrid @(172, -100) @(-100)
-$navigationPanel = New-PanelGrid @(-100) @(64, 10, 46, 46, 46, 46, -100)
+$shellGrid = New-PanelGrid @(182, -100) @(-100)
+$navigationPanel = New-PanelGrid @(-100) @(64, 10, 46, 46, 46, 46, 46, -100)
 $navigationPanel.Name = 'navigationPanel'
 $navigationPanel.Padding = [System.Windows.Forms.Padding]::new(10, 0, 10, 0)
 $navigationPanel.BackColor = [System.Drawing.Color]::FromArgb(27, 38, 58)
 $brand = New-PanelGrid @(46, -100) @(-100)
 $navigationPanel.Controls.Add($brand, 0, 0)
 
-$contentHost = New-PanelGrid @(-100) @(58, -100, 34)
+$contentHost = New-PanelGrid @(-100) @(58, 1, -100, 34)
 $contentHost.Name = 'contentHost'
 $contentHost.Padding = [System.Windows.Forms.Padding]::new(18, 0, 18, 0)
 $pageProject = New-Object System.Windows.Forms.Panel
 $pageTools = New-Object System.Windows.Forms.Panel
 $pageSkills = New-Object System.Windows.Forms.Panel
 $pageState = New-Object System.Windows.Forms.Panel
-$pages = [ordered]@{ Project = $pageProject; Tools = $pageTools; Skills = $pageSkills; State = $pageState }
+$pageSettings = New-Object System.Windows.Forms.Panel
+$pages = [ordered]@{ Project = $pageProject; Skills = $pageSkills; Tools = $pageTools; Settings = $pageSettings; State = $pageState }
 foreach ($key in $pages.Keys) {
     $page = $pages[$key]
     $page.Name = 'page' + $key
@@ -195,8 +197,8 @@ $pageContainer = New-Object System.Windows.Forms.Panel
 $pageContainer.Name = 'pageContainer'
 $pageContainer.Dock = 'Fill'
 $pageContainer.Margin = [System.Windows.Forms.Padding]::Empty
-$pageContainer.Controls.AddRange(@($pageProject, $pageTools, $pageSkills, $pageState))
-$contentHost.Controls.Add($pageContainer, 0, 1)
+$pageContainer.Controls.AddRange(@($pageProject, $pageSkills, $pageTools, $pageSettings, $pageState))
+$contentHost.Controls.Add($pageContainer, 0, 2)
 $shellGrid.Controls.Add($navigationPanel, 0, 0)
 $shellGrid.Controls.Add($contentHost, 1, 0)
 $form.Controls.Add($shellGrid)
@@ -235,7 +237,7 @@ $heading.ForeColor = [System.Drawing.Color]::White
 $brand.Controls.Add($heading, 1, 0)
 
 $navButtons = @()
-foreach ($nav in @(@('Рабочий проект','navProjectButton'), @('Инструменты','navToolsButton'), @('Навыки','navSkillsButton'), @('Состояние и архив','navStateButton'))) {
+foreach ($nav in @(@('Рабочий проект','navProjectButton'), @('Опыт','navSkillsButton'), @('Подключения','navToolsButton'), @('Настройки','navSettingsButton'), @('Обновления и архив','navStateButton'))) {
     $button = New-Object System.Windows.Forms.Button
     $button.Name = $nav[1]
     $button.Text = $nav[0]
@@ -251,25 +253,47 @@ foreach ($nav in @(@('Рабочий проект','navProjectButton'), @('Ин�
     $navButtons += $button
 }
 $navProjectButton = $navButtons[0]
-$navToolsButton = $navButtons[1]
-$navSkillsButton = $navButtons[2]
-$navStateButton = $navButtons[3]
+$navSkillsButton = $navButtons[1]
+$navToolsButton = $navButtons[2]
+$navSettingsButton = $navButtons[3]
+$navStateButton = $navButtons[4]
 $pageHeading = New-PanelLabel 'Рабочий проект' -Heading
 $pageHeading.Name = 'pageHeading'
 $pageHeading.Font = [System.Drawing.Font]::new('Segoe UI Semibold', 21)
 $contentHost.Controls.Add($pageHeading, 0, 0)
+$navigationReason = New-PanelLabel ''
+$navigationReason.Name = 'navigationReason'
+$navigationReason.BackColor = [Drawing.Color]::FromArgb(221, 234, 253)
+$navigationReason.ForeColor = [Drawing.Color]::FromArgb(31, 65, 125)
+$navigationReason.Padding = [Windows.Forms.Padding]::new(12, 0, 12, 0)
+$navigationReason.Margin = [Windows.Forms.Padding]::new(0, 0, 0, 8)
+$navigationReason.Visible = $false
+$contentHost.Controls.Add($navigationReason, 0, 1)
+$panelNavigation = @{ Highlight = $null; Targets = @{}; SelectMemory = $null; OpenDiagnostics = $null }
 $navProjectButton.Add_Click({ Set-PanelPage 'Project' })
 $navToolsButton.Add_Click({ Set-PanelPage 'Tools' })
 $navSkillsButton.Add_Click({ Set-PanelPage 'Skills' })
+$navSettingsButton.Add_Click({ Set-PanelPage 'Settings' })
 $navStateButton.Add_Click({ Set-PanelPage 'State' })
 
 function Set-PanelPage([string]$Page) {
-    if ($Page -ne 'Project') { Stop-PanelWork }
+    if ($Page -ne 'Project') {
+        Stop-PanelWork
+        $unattended.Checked = $false
+        $workState.OfferRetry = $false
+    }
+    if ($panelNavigation.Highlight) {
+        $panelNavigation.Highlight.BackColor = [Drawing.Color]::White
+        $panelNavigation.Highlight = $null
+    }
+    $navigationReason.Visible = $false
+    $contentHost.RowStyles[1].Height = 0
     foreach ($key in $pages.Keys) { $pages[$key].Visible = $key -eq $Page }
     $selected = switch ($Page) {
         'Project' { $navProjectButton }
         'Tools' { $navToolsButton }
         'Skills' { $navSkillsButton }
+        'Settings' { $navSettingsButton }
         'State' { $navStateButton }
     }
     $pageHeading.Text = $selected.Text
@@ -278,7 +302,60 @@ function Set-PanelPage([string]$Page) {
         $button.ForeColor = if ($button -eq $selected) { [System.Drawing.Color]::White } else { [System.Drawing.Color]::FromArgb(205, 214, 228) }
     }
     $form.AcceptButton = if ($Page -eq 'Project') { $chatButton } else { $null }
+    $messageGrid.Visible = $Page -ne 'State'
+    $contentHost.RowStyles[3].Height = if ($Page -eq 'State') { 0 } else { 34 }
+    if ($Page -eq 'State') {
+        $diagnosticLayout.Visible = $false
+        $stateLayout.Visible = $true
+        $pageState.AutoScrollPosition = [Drawing.Point]::Empty
+        Update-ExperienceArchiveControl
+    }
     if ($Page -eq 'Skills' -and $skillsPanelAvailable) { Start-TiitSkillCatalog -Force }
+}
+
+function Show-PanelDestination([string]$Destination, [string]$Reason) {
+    $target = $panelNavigation.Targets[$Destination]
+    Set-PanelPage $target.Page
+    if ($Destination -eq 'Status') { & $panelNavigation.OpenDiagnostics }
+    $navigationReason.Text = $Reason
+    $contentHost.RowStyles[1].Height = 58
+    $navigationReason.Visible = $true
+    $target.Card.BackColor = [Drawing.Color]::FromArgb(229, 239, 255)
+    $panelNavigation.Highlight = $target.Card
+    $page = $pages[$target.Page]
+    if ($target.Control.CanFocus) { [void]$target.Control.Focus() }
+    $page.ScrollControlIntoView($target.Card)
+}
+
+function Show-PanelMemory {
+    Show-PanelDestination 'Status' 'Память общая для профиля tiit. Записи можно посмотреть в папке «Память» внизу страницы.'
+    & $panelNavigation.SelectMemory
+}
+
+function New-PanelLink([string]$Name, [string]$Text) {
+    $link = New-Object Windows.Forms.LinkLabel
+    $link.Name = $Name
+    $link.Text = $Text
+    $link.Dock = 'Fill'
+    $link.Margin = [Windows.Forms.Padding]::Empty
+    $link.TextAlign = 'MiddleLeft'
+    $link.LinkColor = [Drawing.Color]::FromArgb(38, 78, 150)
+    return $link
+}
+
+function Set-PanelActionLink($Link, [string]$Destination, [string]$Reason) {
+    $Link.Tag = @{ Destination = $Destination; Reason = $Reason }
+    $Link.Visible = [bool]$Destination
+    $Link.Text = switch ($Destination) {
+        'Preparation' { 'К подготовке Hermes →' }
+        'Model' { 'К настройке модели →' }
+        'Accounts' { 'К настройке аккаунтов →' }
+        'Sync' { 'К синхронизации →' }
+        'Update' { 'К обновлению пульта →' }
+        'Restart' { 'К перезапуску пульта →' }
+        'Status' { 'К диагностике Hermes →' }
+    }
+    $Link.AccessibleDescription = $Reason
 }
 
 function New-PanelButton([string]$Text, [scriptblock]$Click, [switch]$Primary) {
@@ -346,7 +423,6 @@ $updateState = @{
     RestartRequired = $false
     StartupRun = $false
     AutoRestartPending = $false
-    ReloadStatus = $false
     InitialCompleted = $false
 }
 $experienceState = @{
@@ -357,6 +433,11 @@ $experienceState = @{
     Watch = $null
     StorePath = Join-Path (Split-Path -Parent $settingsFile) 'experience\repo'
     PendingPath = Join-Path (Split-Path -Parent $settingsFile) 'experience\pending-sync'
+    BaselinePath = Join-Path (Split-Path -Parent $settingsFile) 'experience\state\baseline.json'
+    LastSuccess = $null
+    PausePath = Join-Path (Split-Path -Parent $settingsFile) 'experience\disabled-hooks\sync-disabled-after-clean-install.txt'
+    NextPull = [DateTime]::UtcNow.AddMinutes(15)
+    RetryDue = $false
     RetryWatch = $null
     RetryDelaySeconds = 60
     RetryAfter = [DateTime]::MinValue
@@ -364,6 +445,7 @@ $experienceState = @{
     Queued = $false
 }
 $studyState = @{ Process = $null; Watch = $null }
+$auditState = @{ Process = $null; Watch = $null }
 $accountState = @{
     Auth = @{ nous = 'Pending'; 'openai-codex' = 'Pending' }
     Selection = $null
@@ -398,7 +480,6 @@ function Start-PanelChange([string[]]$Arguments, [string]$WorkingDirectory, [str
     $errors = $process.StandardError.ReadToEndAsync()
     $pendingChange.Running = $true
     $pendingChange.Process = $process
-    foreach ($button in $toolActionButtons) { $button.Enabled = $false }
     Update-AccountControls
     $panelMessage.Text = 'Сохраняю настройку…'
     $panelHints.SetToolTip($panelMessage, '')
@@ -423,7 +504,6 @@ function Start-PanelChange([string[]]$Arguments, [string]$WorkingDirectory, [str
             $pendingChange.Running = $false
             $pendingChange.Process = $null
             $pendingChange.Watch = $null
-            foreach ($button in $toolActionButtons) { $button.Enabled = $true }
             Update-AccountControls
             $watch.Dispose()
             $process.Dispose()
@@ -441,77 +521,126 @@ function Get-PanelPowerShellPath {
     return $candidate
 }
 
-function Stop-PanelWork([string]$Message = 'Запуск отменён. Нажмите «Начать работу», чтобы повторить.') {
+function Stop-PanelWork([string]$Message = 'Запуск отменён. Нажмите «Открыть чат», чтобы повторить.',
+    [string]$Destination = '', [switch]$AllowRetry) {
     if (!$workState.Clock) { return }
     $workState.Clock = $null
     $workWatch.Stop()
-    $workButton.Text = 'Начать работу'
+    $chatButton.Text = 'Открыть чат'
     $workMessage.Text = $Message
+    $workState.OfferRetry = [bool]$AllowRetry
+    $unattended.Enabled = $true
+    Set-PanelActionLink $workIssueLink $Destination $Message
+}
+
+function Confirm-PanelChat([string]$Title, [string]$Message) {
+    return [Windows.Forms.MessageBox]::Show(
+        $form, $Message, $Title, [Windows.Forms.MessageBoxButtons]::YesNo,
+        [Windows.Forms.MessageBoxIcon]::Warning, [Windows.Forms.MessageBoxDefaultButton]::Button2
+    ) -eq [Windows.Forms.DialogResult]::Yes
+}
+
+function Get-PanelChatProblem {
+    if (!$panelEnvironment.HermesAvailable) {
+        return @{ Destination = 'Preparation'; Reason = 'Hermes CLI недоступен. Подготовьте установку и профиль.' }
+    }
+    $provider = $providerPicker.SelectedItem.Value
+    $snapshot = $accountList.Result
+    $status = if ($snapshot.provider -ceq $provider) { $snapshot.state }
+    if ($status -eq 'missing_profile') {
+        return @{ Destination = 'Preparation'; Reason = 'Профиль tiit отсутствует. Нажмите «Подготовить Hermes TIIT».' }
+    }
+    $id = $modelId.Text.Trim()
+    $native = $providerPicker.SelectedItem.NativeOnly
+    if (!$id -or (!$native -and $id -notmatch $modelIdPattern) -or
+        ($native -and ($accountState.Selection.Provider -cne $provider -or $id -cne $accountState.Selection.Model))) {
+        return @{ Destination = 'Model'; Reason = 'Выберите модель или нажмите «Настроить модель…».' }
+    }
+    if ($status -eq 'missing' -or ($status -and $snapshot.guest) -or $accountState.Auth[$provider] -in 'SignedOut', 'Guest') {
+        if ($provider -in 'nous', 'openai-codex') {
+            return @{ Destination = 'Accounts'; Reason = 'Вход в аккаунт не настроен. Нажмите «Войти в браузере».' }
+        }
+        return @{ Destination = 'Model'; Reason = 'Подключите выбранного провайдера через «Настроить модель…».' }
+    }
 }
 
 function Resume-PanelWork {
     if (!$workState.Clock) { return }
     if ($updateState.RestartRequired) {
-        Stop-PanelWork 'Нажмите «Перезапустить пульт» в разделе «Состояние и архив».'
+        Stop-PanelWork 'После обновления требуется перезапуск пульта.' 'Restart'
+        return
+    }
+    if ($prepareState.Process -or $accountState.Flow -or $studyState.Process -or $auditState.Process -or $pendingChange.Running -or
+        ($accountList.Process -and $accountList.Action -ne 'List')) {
+        Stop-PanelWork 'Завершите текущую настройку и повторите запуск.'
+        return
+    }
+    if (!$panelEnvironment.HermesAvailable) {
+        Stop-PanelWork 'Hermes CLI недоступен. Подготовьте установку и профиль.' 'Preparation'
         return
     }
     if ($workState.Clock.Elapsed.TotalSeconds -ge $workState.TimeoutSeconds) {
-        Stop-PanelWork 'Время ожидания истекло. Повторите запуск или нажмите «Открыть чат».'
+        $where = if ($updateState.Running) { 'Update' } else { 'Accounts' }
+        Stop-PanelWork 'Проверка не завершилась. Нажмите «Открыть чат», чтобы повторить.' $where -AllowRetry:(!$updateState.Running)
         return
     }
-    if ($prepareState.Process -or $accountState.Flow -or $studyState.Process -or $pendingChange.Running -or
-        ($accountList.Process -and $accountList.Action -ne 'List')) {
-        Stop-PanelWork 'Завершите текущую операцию и повторите запуск.'
-        return
-    }
-    if (!$updateState.InitialCompleted -or $updateState.Running -or $experienceState.Running -or
-        $accountState.Reading -or $accountList.Process) { return }
+    if ($updateState.Running -or (!$workState.Retry -and
+        (!$updateState.InitialCompleted -or $accountState.Reading -or $accountList.Process))) { return }
 
     $provider = $providerPicker.SelectedItem.Value
     $snapshot = $accountList.Result
     $status = if ($snapshot.provider -ceq $provider) { $snapshot.state }
-    if (!$panelEnvironment.HermesAvailable -or $status -eq 'missing_profile') {
-        Stop-PanelWork 'Сначала нажмите «Подготовить Hermes TIIT». Затем повторите запуск.'
+    $problem = Get-PanelChatProblem
+    if ($problem) {
+        Stop-PanelWork $problem.Reason $problem.Destination
         return
     }
-    if (!$modelId.Text.Trim()) {
-        Stop-PanelWork 'Выберите модель или нажмите «Настроить модель…».'
-        return
-    }
-    if ($status -eq 'missing' -or $snapshot.guest -or $accountState.Auth[$provider] -in 'SignedOut', 'Guest') {
-        if ($provider -in 'nous', 'openai-codex') { Stop-PanelWork 'Нажмите «Войти в браузере», затем повторите запуск.' }
-        else { Stop-PanelWork 'Настройте подключение через «Настроить модель…».' }
-        return
-    }
-    if ($status -ne 'saved' -or ($accountState.Auth.ContainsKey($provider) -and $accountState.Auth[$provider] -ne 'Saved') -or
-        ($snapshot.accounts.Count -and !($snapshot.accounts | Where-Object state -eq 'saved'))) {
-        Stop-PanelWork 'Вход не подтверждён. Проверьте подключение или нажмите «Открыть чат».'
+    if (!$workState.Retry -and ($status -ne 'saved' -or
+        ($accountState.Auth.ContainsKey($provider) -and $accountState.Auth[$provider] -ne 'Saved') -or
+        ($snapshot.accounts.Count -and !($snapshot.accounts | Where-Object state -eq 'saved')))) {
+        Stop-PanelWork 'Вход не подтверждён. Проверьте аккаунт или повторите запуск.' 'Accounts' -AllowRetry
         return
     }
 
-    # Consume before Remember-Project changes the picker and raises events synchronously.
+    $runWithoutConfirmations = $workState.Yolo -and !$workState.Retry
     Stop-PanelWork 'Запускаю чат…'
-    $unattended.Checked = $false
-    Start-PanelAction 'Chat' -Work
+    if ($runWithoutConfirmations -and !(Confirm-PanelChat 'Запуск без подтверждений' (
+        'В этом чате Hermes сможет выполнять опасные команды без вопросов в пределах прав вашей учётной записи Windows. Продолжить?'
+    ))) {
+        $workMessage.Text = 'Запуск без подтверждений отменён.'
+        return
+    }
+    Start-PanelAction 'Chat' -Yolo:$runWithoutConfirmations
 }
 
-function Start-PanelAction([string]$Action, [string[]]$Options = @(), [switch]$Work) {
+function Start-PanelAction([string]$Action, [string[]]$Options = @(), [switch]$Yolo) {
     Stop-PanelWork
     try {
         if ($prepareState.Process) { throw 'Дождитесь завершения подготовки Hermes TIIT.' }
         if ($updateState.Running) { throw 'Дождитесь завершения обновления пульта и профиля Hermes.' }
-        if (!$panelEnvironment.HermesAvailable) { throw 'Сначала нажмите «Подготовить Hermes TIIT».' }
+        if (!$panelEnvironment.HermesAvailable -and $Action -notin 'StudyProject', 'AuditSkills') {
+            throw 'Сначала нажмите «Подготовить Hermes TIIT».'
+        }
+        if ($updateState.RestartRequired -and $Action -in 'StudyProject', 'AuditSkills') {
+            $reason = 'После обновления требуется перезапуск пульта.'
+            if ($Action -eq 'AuditSkills') { Show-PanelDestination 'Restart' $reason }
+            else {
+                Set-PanelActionLink $studyIssueLink 'Restart' $reason
+                $studyFeedback.Text = $reason
+            }
+            return
+        }
         if ($accountList.Process -and $accountList.Action -in 'Prefer', 'Rename', 'Remove') { throw 'Дождитесь сохранения изменений аккаунта.' }
-        if ($Action -in 'Tools', 'Connect', 'Model', 'Chat', 'StudyProject' -and $pendingChange.Running) { throw 'Дождитесь сохранения предыдущей настройки.' }
-        if ($Action -in 'Chat', 'StudyProject' -and $accountState.Flow) { throw 'Сначала завершите настройку аккаунта.' }
-        if ($Action -eq 'StudyProject' -and $studyState.Process) { return }
+        if ($Action -in 'Tools', 'Connect', 'Model', 'Chat', 'StudyProject', 'AuditSkills' -and $pendingChange.Running) {
+            throw 'Дождитесь сохранения предыдущей настройки.'
+        }
+        if ($Action -in 'Chat', 'StudyProject', 'AuditSkills' -and $accountState.Flow) { throw 'Сначала завершите настройку аккаунта.' }
+        if ($Action -in 'StudyProject', 'AuditSkills' -and ($studyState.Process -or $auditState.Process)) { return }
         $workingDirectory = $panelDirectory
         $launchArguments = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $setupScriptPath)
         $launchArguments += @('-Action', $Action) + $Options
-        if ($Action -in 'SaveModel', 'EnableTool', 'DisableTool', 'EnableAllTools') {
-            $successMessage = if ($Action -eq 'EnableAllTools') { 'Все группы инструментов включены для новых чатов CLI.' }
-                else { 'Настройка сохранена.' }
-            Start-PanelChange (@('-NonInteractive') + $launchArguments) $workingDirectory $successMessage
+        if ($Action -eq 'SaveModel') {
+            Start-PanelChange (@('-NonInteractive') + $launchArguments) $workingDirectory
             return
         }
         $launchArguments += '-Pause'
@@ -525,7 +654,19 @@ function Start-PanelAction([string]$Action, [string[]]$Options = @(), [switch]$W
             }
             $workingDirectory = $project.FullName
             if ($Action -eq 'StudyProject') { $launchArguments += @('-ProjectDirectory', $workingDirectory) }
-
+        }
+        if ($Action -in 'StudyProject', 'AuditSkills') {
+            $problem = Get-PanelChatProblem
+            if ($problem) {
+                if ($Action -eq 'AuditSkills') { Show-PanelDestination $problem.Destination $problem.Reason }
+                else {
+                    $studyFeedback.Text = $problem.Reason
+                    Set-PanelActionLink $studyIssueLink $problem.Destination $problem.Reason
+                }
+                return
+            }
+        }
+        if ($Action -in 'Chat', 'StudyProject', 'AuditSkills') {
             $id = $modelId.Text.Trim()
             if ($providerPicker.SelectedItem.NativeOnly) {
                 if ($accountState.Selection.Provider -cne $providerPicker.SelectedItem.Value -or
@@ -543,25 +684,13 @@ function Start-PanelAction([string]$Action, [string[]]$Options = @(), [switch]$W
                 throw 'Сначала выберите модель в пульте или в мастере Hermes.'
             }
 
-            if ($Action -eq 'Chat' -and !$Work -and $unattended.Checked) {
-                $confirmation = [System.Windows.Forms.MessageBox]::Show(
-                    $form,
-                    'В этом чате Hermes сможет выполнять опасные команды без вопросов в пределах прав вашей учётной записи Windows. Продолжить?',
-                    'Запуск без подтверждений',
-                    [System.Windows.Forms.MessageBoxButtons]::YesNo,
-                    [System.Windows.Forms.MessageBoxIcon]::Warning,
-                    [System.Windows.Forms.MessageBoxDefaultButton]::Button2
-                )
-                if ($confirmation -ne [System.Windows.Forms.DialogResult]::Yes) { return }
-                $launchArguments += '-Yolo'
-                $unattended.Checked = $false
-            }
-            Remember-Project $workingDirectory
+            if ($Action -eq 'Chat' -and $Yolo) { $launchArguments += '-Yolo' }
+            if ($Action -ne 'AuditSkills') { Remember-Project $workingDirectory }
         }
 
         $executable = Get-PanelPowerShellPath
         $commandLine = ConvertTo-PanelCommandLine $launchArguments
-        if ($Work) {
+        if ($Action -eq 'Chat') {
             $workInfo = New-Object Diagnostics.ProcessStartInfo
             $workInfo.FileName = $executable
             $workInfo.Arguments = $commandLine
@@ -574,8 +703,10 @@ function Start-PanelAction([string]$Action, [string[]]$Options = @(), [switch]$W
                 $env:HERMES_YOLO_MODE = '0'
                 [Diagnostics.Process]::Start($workInfo).Dispose()
             } finally { $env:HERMES_YOLO_MODE = $previousMode }
-            $workMessage.Text = 'Чат запущен с подтверждениями. Перейдите в терминал.'
-            $workButton.Enabled = $false
+            $workMessage.Text = if ($Yolo) { 'Чат запущен без подтверждений. Перейдите в терминал.' }
+                else { 'Чат запущен с подтверждениями. Перейдите в терминал.' }
+            $workState.Cooldown = $true
+            $chatButton.Enabled = $false
             $workWatch.Interval = 1000
             $workWatch.Start()
         } elseif ($Action -in 'Connect', 'Model') {
@@ -591,23 +722,50 @@ function Start-PanelAction([string]$Action, [string[]]$Options = @(), [switch]$W
             $studyStartInfo.WorkingDirectory = $workingDirectory
             $studyStartInfo.UseShellExecute = $true
             $studyState.Process = [Diagnostics.Process]::Start($studyStartInfo)
+            $studyFeedback.Text = ''
+            Set-PanelActionLink $studyIssueLink '' ''
             $panelMessage.Text = 'Изучение проекта запущено в Hermes.'
             $panelHints.SetToolTip($panelMessage, $panelMessage.Text)
             Update-AccountControls
             $studyState.Watch.Start()
+        } elseif ($Action -eq 'AuditSkills') {
+            $auditInfo = New-Object Diagnostics.ProcessStartInfo
+            $auditInfo.FileName = $executable
+            $auditInfo.Arguments = $commandLine
+            $auditInfo.WorkingDirectory = $workingDirectory
+            $auditInfo.UseShellExecute = $true
+            $previousMode = $env:HERMES_YOLO_MODE
+            try {
+                $env:HERMES_YOLO_MODE = '0'
+                $auditState.Process = [Diagnostics.Process]::Start($auditInfo)
+            } finally { $env:HERMES_YOLO_MODE = $previousMode }
+            $panelMessage.Text = 'Проверка навыков запущена в Hermes.'
+            $panelHints.SetToolTip($panelMessage, $panelMessage.Text)
+            Update-AccountControls
+            $auditState.Watch.Start()
         } else {
             Start-Process -FilePath $executable -ArgumentList $commandLine -WorkingDirectory $workingDirectory
         }
     } catch {
-        if ($Work) { $workMessage.Text = $_.Exception.Message; return }
+        if ($Action -eq 'Chat') { $workMessage.Text = $_.Exception.Message; return }
+        if ($Action -eq 'StudyProject') {
+            $studyFeedback.Text = $_.Exception.Message
+            Set-PanelActionLink $studyIssueLink '' ''
+            return
+        }
+        if ($Action -eq 'AuditSkills') {
+            $panelMessage.Text = $_.Exception.Message
+            $panelHints.SetToolTip($panelMessage, $panelMessage.Text)
+            return
+        }
         [void][System.Windows.Forms.MessageBox]::Show($form, $_.Exception.Message, 'Hermes TIIT')
     }
 }
 
 function Start-PanelUpdate([switch]$Startup) {
     if ($prepareState.Process) { return }
-    if ($studyState.Process) {
-        $panelMessage.Text = 'Завершите сеанс изучения перед обновлением.'
+    if ($studyState.Process -or $auditState.Process) {
+        $panelMessage.Text = 'Завершите сеанс Hermes перед обновлением.'
         return
     }
     if ($accountList.Process -and $accountList.Action -in 'Prefer', 'Rename', 'Remove') { return }
@@ -624,7 +782,7 @@ function Start-PanelUpdate([switch]$Startup) {
     if (!(Test-Path -LiteralPath $updateScript -PathType Leaf)) {
         $panelMessage.Text = 'Файл update.ps1 не найден.'
         $panelHints.SetToolTip($panelMessage, $updateScript)
-        Start-ExperienceSync -Automatic
+        if ($Startup -or $experienceState.Queued) { Start-ExperienceSync -Automatic }
         if ($updateState.StatusRefresh) { & $updateState.StatusRefresh }
         return
     }
@@ -649,6 +807,7 @@ function Start-PanelUpdate([switch]$Startup) {
         $updateButton.Enabled = $false
         $updateButton.Text = 'Обновление…'
         $panelMessage.Text = 'Проверяю обновления…'
+        $programStatus.Text = $panelMessage.Text
         $panelHints.SetToolTip($panelMessage, 'Пульт и профиль Hermes временно недоступны для изменений.')
         Update-AccountControls
         $updateState.Watch.Start()
@@ -657,8 +816,9 @@ function Start-PanelUpdate([switch]$Startup) {
         $updateButton.Enabled = $true
         $updateButton.Text = 'Проверить обновления'
         $panelMessage.Text = 'Не удалось запустить обновление.'
+        $programStatus.Text = 'Не удалось запустить проверку. Нажмите «Проверить обновления», чтобы повторить.'
         $panelHints.SetToolTip($panelMessage, $_.Exception.Message)
-        Start-ExperienceSync -Automatic
+        if ($Startup -or $experienceState.Queued) { Start-ExperienceSync -Automatic }
         if ($updateState.StatusRefresh) { & $updateState.StatusRefresh }
     }
 }
@@ -674,8 +834,8 @@ function Invoke-PendingAutoRestart {
 
 function Restart-PanelAfterUpdate {
     if ($prepareState.Process -or $updateState.Running -or !$updateState.RestartRequired) { return }
-    if ($studyState.Process) {
-        $panelMessage.Text = 'Завершите сеанс изучения перед перезапуском пульта.'
+    if ($studyState.Process -or $auditState.Process) {
+        $panelMessage.Text = 'Завершите сеанс Hermes перед перезапуском пульта.'
         return
     }
     try {
@@ -695,7 +855,41 @@ function Update-ExperienceArchiveControl {
         $experienceState.ArchivePath = Join-Path $experienceState.StorePath 'archives'
     }
     $experienceArchiveButton.Enabled = [bool](Test-Path -LiteralPath $experienceState.ArchivePath -PathType Container -ErrorAction SilentlyContinue)
-    $panelHints.SetToolTip($experienceArchiveButton, $(if ($experienceArchiveButton.Enabled) { $experienceState.ArchivePath } else { 'Локальный архив появится после первой синхронизации.' }))
+    $archiveSummary.Text = if ($experienceArchiveButton.Enabled) {
+        'История сеансов и резервные копии опыта, сохранённые локально.'
+    } else { 'Локальный архив появится после первого обмена с GitHub.' }
+    $panelHints.SetToolTip($experienceArchiveButton, $archiveSummary.Text)
+    $baseline = Get-Item -LiteralPath $experienceState.BaselinePath -ErrorAction SilentlyContinue
+    if ($baseline -and !$baseline.PSIsContainer -and !(($baseline.Attributes -band [IO.FileAttributes]::ReparsePoint))) {
+        $experienceState.LastSuccess = $baseline.LastWriteTime
+    }
+    $lastExperienceSync.Text = if ($experienceState.LastSuccess) {
+        'Последний подтверждённый обмен на этом ПК: ' + $experienceState.LastSuccess.ToString('dd.MM.yyyy HH:mm')
+    } else { 'На этом ПК ещё нет подтверждённого обмена.' }
+}
+
+function Set-PanelExperienceSchedule([bool]$Succeeded) {
+    $now = [DateTime]::UtcNow
+    if ($Succeeded) { $experienceState.RetryDelaySeconds = 60 }
+    $experienceState.RetryAfter = $now.AddSeconds($experienceState.RetryDelaySeconds)
+    $experienceState.RetryDue = !$Succeeded
+    if ($Succeeded) {
+        $experienceState.NextPull = $now.AddMinutes(15)
+    } else {
+        $experienceState.RetryDelaySeconds = [Math]::Min($experienceState.RetryDelaySeconds * 2, 900)
+    }
+}
+
+function Invoke-PanelExperienceTick {
+    if ($pageState.Visible) { Update-ExperienceArchiveControl }
+    if (!$panelEnvironment.HermesAvailable -or $prepareState.Process -or $updateState.Running -or
+        $updateState.RestartRequired -or $experienceState.Running -or $studyState.Process -or
+        [DateTime]::UtcNow -lt $experienceState.RetryAfter -or
+        [IO.File]::Exists($experienceState.PausePath)) { return }
+    if ([DateTime]::UtcNow -ge $experienceState.NextPull -or $experienceState.RetryDue -or
+        [IO.File]::Exists($experienceState.PendingPath)) {
+        Start-ExperienceSync -Automatic
+    }
 }
 
 function Start-ExperienceSync([switch]$Automatic) {
@@ -711,6 +905,7 @@ function Start-ExperienceSync([switch]$Automatic) {
     if (!(Test-Path -LiteralPath $scriptPath -PathType Leaf)) {
         $experienceMessage.Text = 'Синхронизация опыта пока недоступна.'
         $panelHints.SetToolTip($experienceMessage, $scriptPath)
+        Set-PanelExperienceSchedule $false
         Update-ExperienceArchiveControl
         return
     }
@@ -732,6 +927,7 @@ function Start-ExperienceSync([switch]$Automatic) {
         $experienceState.Running = $true
         $experienceState.Queued = $false
         $experienceButton.Enabled = $false
+        if ($skillSyncButton) { $skillSyncButton.Enabled = $false }
         $experienceMessage.Text = if ($Automatic) { 'Синхронизирую опыт…' } else { 'Проверяю синхронизацию опыта…' }
         $panelHints.SetToolTip($experienceMessage, 'Пульт остаётся доступен; синхронизация выполняется в фоне.')
         Update-ExperienceArchiveControl
@@ -739,7 +935,9 @@ function Start-ExperienceSync([switch]$Automatic) {
     } catch {
         $experienceState.Running = $false
         $experienceButton.Enabled = $true
+        if ($skillSyncButton) { $skillSyncButton.Enabled = $true }
         $experienceMessage.Text = 'Не удалось запустить синхронизацию опыта.'
+        Set-PanelExperienceSchedule $false
         $panelHints.SetToolTip($experienceMessage, $_.Exception.Message)
     }
 }
@@ -750,8 +948,32 @@ function Open-ExperienceArchive {
     try {
         Invoke-Item -LiteralPath $experienceState.ArchivePath -ErrorAction Stop
     } catch {
-        $experienceMessage.Text = 'Не удалось открыть локальный архив.'
+        $experienceMessage.Text = 'Не удалось открыть локальный архив. Повторите обмен с GitHub.'
         $panelHints.SetToolTip($experienceMessage, $_.Exception.Message)
+    }
+}
+
+function Start-PanelGitHubLogin {
+    $installedRoot = Join-Path $localAppData 'Programs\Hermes-TIIT'
+    $launcher = Join-Path $installedRoot 'Launch.ps1'
+    if (!(Test-Path -LiteralPath $launcher -PathType Leaf) -or
+        !(Test-Path -LiteralPath (Join-Path $installedRoot 'launch.json') -PathType Leaf)) {
+        Show-PanelDestination 'Preparation' 'Мастер входа появится после установки Hermes TIIT. Нажмите «Подготовить Hermes TIIT».'
+        return
+    }
+    try {
+        $loginInfo = New-Object Diagnostics.ProcessStartInfo
+        $loginInfo.FileName = Get-PanelPowerShellPath
+        $loginInfo.Arguments = ConvertTo-PanelCommandLine @(
+            '-NoProfile', '-NoExit', '-ExecutionPolicy', 'Bypass', '-File', $launcher, '-GitHubLogin'
+        )
+        $loginInfo.WorkingDirectory = $installedRoot
+        $loginInfo.UseShellExecute = $true
+        [Diagnostics.Process]::Start($loginInfo).Dispose()
+        $experienceMessage.Text = "Завершите вход в GitHub и нажмите «$($experienceButton.Text)»."
+    } catch {
+        $experienceMessage.Text = 'Откройте «Пуск» → «Вход в GitHub — Hermes TIIT», чтобы завершить вход.'
+        $panelHints.SetToolTip($exchangeStatus, $experienceMessage.Text)
     }
 }
 
@@ -1092,6 +1314,11 @@ function Update-AccountControls {
     if (!$providerId) { return }
     $auth = $accountState.Auth[$providerId]
     $activeModel = $accountState.Selection
+    $currentId = $modelId.Text.Trim()
+    $chatModelSummary.Text = if ($currentId -match $modelIdPattern) {
+        "$providerId · $currentId"
+    } elseif ($accountState.SelectionChecked) { 'Выберите модель' } else { 'Читаю модель…' }
+    $panelHints.SetToolTip($chatModelSummary, $chatModelSummary.Text)
     $changingAccount = $accountList.Process -and $accountList.Action -in 'Prefer', 'Rename', 'Remove'
     $canChange = $panelEnvironment.HermesAvailable -and !$accountState.Flow -and !$prepareState.Process -and
         !$pendingChange.Running -and !$updateState.Running -and !$changingAccount
@@ -1111,8 +1338,9 @@ function Update-AccountControls {
         $providerId -ceq 'openai-codex' -and !$accountList.Process -and $matchingList -and $snapshot.canAdd)
     $providerPicker.Enabled = $canChange
     $showAccounts.Enabled = $canChange -and !$accountList.Process -and $rows.Count -gt 0
-    $chatButton.Enabled = $canChange
-    $studyButton.Enabled = $canChange -and !$studyState.Process
+    $chatButton.Enabled = !$prepareState.Process -and !$workState.Cooldown
+    $studyButton.Enabled = !$prepareState.Process -and !$updateState.Running -and !$studyState.Process -and !$auditState.Process
+    if ($skillAuditButton) { $skillAuditButton.Enabled = $studyButton.Enabled }
     $modelWizard.Enabled = $canChange
     $canInitialize = $saved -and $activeModel.CanInitialize
     $modelId.Enabled = $canChange -and !$providerPicker.SelectedItem.NativeOnly
@@ -1176,22 +1404,23 @@ function Update-AccountControls {
     if ($accountList.RefreshDialog) { & $accountList.RefreshDialog }
 }
 
-function Set-PanelPreparationMessage([string]$Message, [string]$Detail = '') {
+function Set-PanelPreparationMessage([string]$Message, [string]$Detail = '', [string]$Destination = '') {
     $prepareMessage.Text = $Message
     $panelHints.SetToolTip($prepareMessage, $(if ($Detail) { $Detail } else { $Message }))
+    Set-PanelActionLink $prepareIssueLink $Destination $Message
 }
 
 function Start-PanelPreparation {
     Stop-PanelWork
     if ($prepareState.Process) { return }
-    if ($updateState.Running -or $experienceState.Running -or $pendingChange.Running -or $accountState.Reading -or $studyState.Process -or
+    if ($updateState.Running -or $experienceState.Running -or $pendingChange.Running -or $accountState.Reading -or $studyState.Process -or $auditState.Process -or
         ($accountList.Process -and $accountList.Action -in 'Prefer', 'Rename', 'Remove') -or
         ($accountState.Flow -and !$accountState.Flow.HasExited)) {
         Set-PanelPreparationMessage 'Дождитесь завершения текущей операции и повторите подготовку.'
         return
     }
     if ($updateState.RestartRequired) {
-        Set-PanelPreparationMessage 'Сначала нажмите «Перезапустить пульт» в разделе «Состояние и архив».'
+        Set-PanelPreparationMessage 'Сначала нажмите «Перезапустить пульт» в разделе «Обновления и архив».'
         return
     }
     if (!(Test-Path -LiteralPath $prepareScriptPath -PathType Leaf)) {
@@ -1218,6 +1447,7 @@ function Start-PanelPreparation {
         $updateButton.Enabled = $false
         $restartButton.Enabled = $false
         $experienceButton.Enabled = $false
+        if ($skillSyncButton) { $skillSyncButton.Enabled = $false }
         $providerPicker.Enabled = $false
         $modelId.Enabled = $false
         Update-AccountControls
@@ -1235,10 +1465,10 @@ function Finish-PanelPreparation {
     $prepareState.Output = $null
     $prepareState.Errors = $null
     $prepareButton.Enabled = $true
-    $chatButton.Enabled = $panelEnvironment.HermesAvailable
     $updateButton.Enabled = $updateState.InitialCompleted -and !$updateState.Running
     $restartButton.Enabled = $true
     $experienceButton.Enabled = !$updateState.Running -and !$experienceState.Running
+    if ($skillSyncButton) { $skillSyncButton.Enabled = $experienceButton.Enabled }
     $providerPicker.Enabled = $true
     $modelId.Enabled = $true
     Update-AccountControls
@@ -1294,7 +1524,7 @@ function Show-PanelPreparationResult([object]$Result, [int]$ExitCode) {
         }
         'tools_pending' {
             if ($Result.nextAction -ne 'Tools') { throw 'Unexpected tool status.' }
-            'Профиль подготовлен. Проверьте ограничения в разделе «Инструменты».'
+            'Профиль установлен. Повторите подготовку, чтобы завершить настройку инструментов.'
         }
         'sync_pending' {
             if ($Result.nextAction -ne 'Sync') { throw 'Unexpected sync status.' }
@@ -1311,7 +1541,13 @@ function Show-PanelPreparationResult([object]$Result, [int]$ExitCode) {
         }
         default { throw 'Unexpected Hermes TIIT preparation status.' }
     }
-    Set-PanelPreparationMessage $message $detail
+    $destination = switch ($Result.nextAction) {
+        'Connect' { 'Accounts' }
+        'Model' { 'Model' }
+        'Tools' { 'Preparation' }
+        'Sync' { if (!$githubLogin) { 'Sync' } }
+    }
+    Set-PanelPreparationMessage $message $detail $destination
 }
 
 function Read-ModelChoice {
@@ -1366,10 +1602,12 @@ function Add-PanelStatus {
     })
     $toolbar = New-PanelGrid @(170, 12, 46, -100) @(-100)
     $sectionPicker = New-PanelChoice
+    $sectionPicker.Name = 'statusSectionPicker'
     $sectionPicker.AccessibleName = 'Раздел диагностики'
     $sectionPicker.DropDownStyle = 'DropDownList'
     $searchLabel = New-PanelLabel 'Поиск'
     $search = New-Object System.Windows.Forms.TextBox
+    $search.Name = 'statusSearch'
     $search.AccessibleName = 'Поиск по диагностике'
     $search.Anchor = 'Left, Right'
     $search.Margin = [System.Windows.Forms.Padding]::Empty
@@ -1416,6 +1654,7 @@ function Add-PanelStatus {
     $folderIndex = 0
     foreach ($key in $folderLabels.Keys) {
         $link = New-Object System.Windows.Forms.LinkLabel
+        $link.Name = 'statusFolder' + $key
         $link.Text = $folderLabels[$key]
         $link.Dock = 'Fill'
         $link.Margin = [System.Windows.Forms.Padding]::new(0, 0, 4, 0)
@@ -1448,7 +1687,8 @@ function Add-PanelStatus {
     $authProviders = @{ AuthNous = 'nous'; AuthCodex = 'openai-codex' }
     $timer = New-Object System.Windows.Forms.Timer
     $timer.Interval = 200
-    $state = @{ Pool = $null; Jobs = @{}; Rows = @{}; Profile = ''; Reload = $false }
+    $state = @{ Pool = $null; Jobs = @{}; Rows = @{}; Profile = ''; ReadingAccounts = $false;
+        PendingReady = $false; PendingDetails = $false }
     $dataDirectory = Split-Path -Parent $settingsFile
     $folderTips = New-Object System.Windows.Forms.ToolTip
     $updateLinks = {
@@ -1503,12 +1743,29 @@ function Add-PanelStatus {
         & $updateLinks
         & $renderStatus
     }.GetNewClosure())
+    $panelNavigation.Targets.Status = @{ Page = 'State'; Card = $pane; Control = $refresh }
+    $panelNavigation.SelectMemory = {
+        $search.Clear()
+        if (!$sectionPicker.Items.Contains('ПАМЯТЬ')) { [void]$sectionPicker.Items.Add('ПАМЯТЬ') }
+        $sectionPicker.SelectedItem = 'ПАМЯТЬ'
+        $pageState.ScrollControlIntoView($toolbar)
+        [void]$sectionPicker.Focus()
+    }.GetNewClosure()
     $sectionNames = @{ Summary = 'МОДЕЛЬ И ПОДКЛЮЧЕНИЯ'; Memory = 'ПАМЯТЬ'; Tools = 'ИНСТРУМЕНТЫ'; Mcp = 'MCP-СЕРВЕРЫ' }
     $loadStatus = {
-        if ($prepareState.Process) { return }
-        if ($updateState.Running) { $updateState.ReloadStatus = $true; return }
-        if ($state.Jobs.Count) { $state.Reload = $true; return }
-        if ($updateButton) { $updateButton.Enabled = $false }
+        param([string]$Kind = 'Ready')
+        if ($Kind -eq 'Details') { $state.PendingDetails = $true }
+        if ($Kind -eq 'Ready') { $state.PendingReady = $true }
+        if ($prepareState.Process -or $updateState.Running -or $state.Jobs.Count) { return }
+        $state.ReadingAccounts = $state.PendingReady
+        $requested = @(
+            if ($state.PendingReady) { 'AuthNous'; 'AuthCodex'; 'ModelSelection' }
+            if ($state.PendingDetails) { 'Summary'; 'Memory'; 'Tools'; 'Mcp'; 'Paths' }
+        )
+        $state.PendingReady = $false
+        $state.PendingDetails = $false
+        if (!$requested.Count) { return }
+        if ($state.ReadingAccounts -and $updateButton) { $updateButton.Enabled = $false }
         $refresh.Enabled = $false
         if (!$panelEnvironment.HermesAvailable) {
             $message.Text = 'Hermes CLI не найден.'
@@ -1522,7 +1779,7 @@ function Add-PanelStatus {
             if (Invoke-PendingAutoRestart) { return }
             return
         }
-        $progress.Visible = $true
+        $progress.Visible = $diagnosticLayout.Visible
         $message.Text = 'Читаю текущее состояние профиля tiit…'
         try {
             if (!$state.Pool) {
@@ -1530,7 +1787,7 @@ function Add-PanelStatus {
                 try { $pool.Open() } catch { $pool.Dispose(); throw }
                 $state.Pool = $pool
             }
-            foreach ($section in $sections) {
+            foreach ($section in $requested) {
                 $pipeline = [powershell]::Create()
                 try {
                     $pipeline.RunspacePool = $state.Pool
@@ -1550,7 +1807,7 @@ function Add-PanelStatus {
             }
             & $updateAccount
             if ($state.Jobs.Count) {
-                $accountState.Reading = $true
+                $accountState.Reading = $state.ReadingAccounts
                 $timer.Start()
             } else {
                 throw 'Не удалось запустить ни одной проверки.'
@@ -1636,9 +1893,10 @@ function Add-PanelStatus {
             try {
                 $sectionPicker.Items.Clear()
                 [void]$sectionPicker.Items.Add('Все разделы')
+                [void]$sectionPicker.Items.Add($sectionNames.Memory)
                 $names = foreach ($section in $sections) { $state.Rows[$section].Section }
                 foreach ($name in ($names | Where-Object { $_ } | Select-Object -Unique)) {
-                    [void]$sectionPicker.Items.Add($name)
+                    if (!$sectionPicker.Items.Contains($name)) { [void]$sectionPicker.Items.Add($name) }
                 }
                 $sectionPicker.SelectedIndex = [Math]::Max(0, $sectionPicker.Items.IndexOf($selection))
             } finally {
@@ -1653,16 +1911,11 @@ function Add-PanelStatus {
             $refresh.Enabled = $true
             $message.Text = 'Обновлено: ' + (Get-Date -Format 'HH:mm:ss')
             $updateState.InitialCompleted = $true
-            $updateState.ReloadStatus = $false
             if ($updateButton) { $updateButton.Enabled = !$prepareState.Process; $updateButton.Text = 'Проверить обновления' }
             $restartButton.Visible = $updateState.RestartRequired
-            if ($state.Reload) {
-                $state.Reload = $false
-                & $loadStatus
-                return
-            }
             if (Invoke-PendingAutoRestart) { return }
-            Request-PanelAccounts
+            if ($state.ReadingAccounts) { Request-PanelAccounts }
+            if ($state.PendingReady -or $state.PendingDetails) { & $loadStatus 'Pending' }
         }
     }.GetNewClosure())
     $pane.Controls.Add($toolbar, 0, 1)
@@ -1670,9 +1923,15 @@ function Add-PanelStatus {
     $pane.Controls.Add($details, 0, 3)
     $pane.Controls.Add($folders, 0, 4)
     $pane.Controls.Add($footer, 0, 5)
-    $stateLayout.Controls.Add($pane, 0, 2)
+    $diagnosticLayout.Controls.Add($pane, 0, 1)
     $updateState.StatusRefresh = $loadStatus
-    $refresh.Add_Click($loadStatus)
+    $refresh.Add_Click({ & $loadStatus 'Details' }.GetNewClosure())
+    $panelNavigation.OpenDiagnostics = {
+        $stateLayout.Visible = $false
+        $diagnosticLayout.Visible = $true
+        $pageState.AutoScrollPosition = [Drawing.Point]::Empty
+        & $loadStatus 'Details'
+    }.GetNewClosure()
     & $updateLinks
     & $renderStatus
     $form.Add_FormClosed({
@@ -1713,46 +1972,42 @@ function ConvertTo-StatusRows([string[]]$Lines, [string]$Project) {
     }
 }
 
-$projectLayout = New-PanelGrid @(-100) @(107, 12, 164, 12, 284)
+$projectLayout = New-PanelGrid @(-100) @(105, 10, 119, 10, 117)
 $projectLayout.Dock = 'Top'
-$projectLayout.Height = 579
-$prepareCard = New-PanelCard 'prepareCard' @(204, 12, -100) @(42, -100)
-$workState = @{ Clock = $null; TimeoutSeconds = 60 }
-$workWatch = New-Object Windows.Forms.Timer
-$workWatch.Add_Tick({
-    if ($workState.Clock) { Resume-PanelWork; return }
-    $workWatch.Stop()
-    $workButton.Enabled = $true
-})
-$form.Add_FormClosed({ $workWatch.Dispose() })
-$workButton = New-PanelButton 'Начать работу' {
-    if ($workState.Clock) { Stop-PanelWork; return }
-    if (!$projectPicker.Text.Trim()) {
-        $pickProjectButton.PerformClick()
-        if (!$projectPicker.Text.Trim()) { $workMessage.Text = 'Выберите папку проекта и повторите запуск.'; return }
-    }
-    $workState.Clock = [Diagnostics.Stopwatch]::StartNew()
-    $workButton.Text = 'Отменить запуск'
-    $workMessage.Text = 'Жду завершения фоновых задач (до 60 с). Затем откроется чат.'
-    $workWatch.Interval = 200
-    $workWatch.Start()
-    Resume-PanelWork
-} -Primary
-$workButton.Name = 'workButton'
-$prepareCard.Controls.Add($workButton, 0, 0)
-$workMessage = New-PanelLabel 'Выберите папку ниже. Откроется обычный чат с подтверждениями.'
-$workMessage.Name = 'workMessage'
-$prepareCard.Controls.Add($workMessage, 2, 0)
+$projectLayout.Height = 361
+$projectFolderCard = New-PanelCard 'projectFolderCard' @(-100, 12, 148) @(30, 38, -100)
+$chatCard = New-PanelCard 'chatCard' @(172, 14, -100) @(35, 42, -100)
+$studyCard = New-PanelCard 'studyCard' @(172, 14, -100) @(39, 27, -100)
+
+$settingsLayout = New-PanelGrid @(-100) @(142, 10, 173, 10, 135, 10, 93)
+$settingsLayout.Dock = 'Top'
+$settingsLayout.Height = 573
+$prepareCard = New-PanelCard 'prepareCard' @(204, 14, -100) @(30, 50, 36)
+$prepareTitle = New-PanelLabel 'Подготовка Hermes' -Heading
+$prepareCard.Controls.Add($prepareTitle, 0, 0)
+$prepareCard.SetColumnSpan($prepareTitle, 3)
 $prepareButton = New-PanelButton 'Подготовить Hermes TIIT' { Start-PanelPreparation }
 $prepareButton.Name = 'prepareButton'
 $prepareButton.AccessibleDescription = 'Проверяет установку и профиль Hermes, вход, модель и синхронизацию опыта. Сохраняет память, ключи и выбранную модель.'
-$prepareCard.Controls.Add($prepareButton, 0, 1)
-$prepareMessage = New-PanelLabel 'Проверьте профиль, подключение и синхронизацию опыта.'
+$prepareCard.Controls.Add($prepareButton, 0, 2)
+$prepareMessage = New-PanelLabel 'Подготовка проверяет профиль и включает встроенные группы CLI. Hermes выбирает инструменты для каждой задачи.'
 $prepareMessage.Name = 'prepareMessage'
 $prepareMessage.AutoEllipsis = $true
-$prepareCard.Controls.Add($prepareMessage, 2, 1)
-$projectFolderCard = New-PanelCard 'projectFolderCard' @(-100, 12, 132) @(30, 38, 42, 34)
-$modelConnectCard = New-PanelCard 'modelConnectCard' @(-100, 10, 156, 10, 192) @(30, 22, 38, 22, 38, 22, 38, 52)
+$prepareCard.Controls.Add($prepareMessage, 0, 1)
+$prepareCard.SetColumnSpan($prepareMessage, 3)
+$prepareIssueLink = New-PanelLink 'prepareIssueLink' ''
+$prepareIssueLink.Visible = $false
+$prepareIssueLink.Add_LinkClicked({ param($link); Show-PanelDestination $link.Tag.Destination $link.Tag.Reason })
+$prepareCard.Controls.Add($prepareIssueLink, 2, 2)
+
+$modelConnectCard = New-PanelCard 'modelConnectCard' @(-100, 12, 180) @(30, 20, 36, 20, 36)
+$accountsCard = New-PanelCard 'accountsCard' @(-100, 10, 156, 10, 192) @(30, 38, -100)
+$recentCard = New-PanelCard 'recentProjectsCard' @(218, 14, -100) @(30, -100)
+$recentTitle = New-PanelLabel 'Последние папки' -Heading
+$recentCard.Controls.Add($recentTitle, 0, 0)
+$recentCard.SetColumnSpan($recentTitle, 3)
+$recentCard.Controls.Add((New-PanelLabel 'Список помогает вернуться к рабочей папке.'), 2, 1)
+
 $projectHeading = New-PanelLabel 'Папка проекта' -Heading
 $projectFolderCard.Controls.Add($projectHeading, 0, 0)
 $projectFolderCard.SetColumnSpan($projectHeading, 3)
@@ -1795,30 +2050,102 @@ $pickProjectButton = New-PanelButton 'Выбрать папку…' {
 }
 $pickProjectButton.Name = 'pickProjectButton'
 $projectFolderCard.Controls.Add($pickProjectButton, 2, 1)
-$chatRow = New-PanelGrid @(144, 8, 144, 14, -100) @(-100)
-$chatButton = New-PanelButton 'Открыть чат' { Start-PanelAction 'Chat' }
+$projectNote = New-PanelLabel 'Hermes начнёт работу в этой папке. Эта настройка задаёт только начальный путь.'
+$projectFolderCard.Controls.Add($projectNote, 0, 2)
+$projectFolderCard.SetColumnSpan($projectNote, 3)
+
+$workState = @{ Clock = $null; TimeoutSeconds = 60; Retry = $false; OfferRetry = $false; Yolo = $false; Cooldown = $false }
+$workWatch = New-Object Windows.Forms.Timer
+$workWatch.Add_Tick({
+    if ($workState.Clock) { Resume-PanelWork; return }
+    $workWatch.Stop()
+    $workState.Cooldown = $false
+    Update-AccountControls
+})
+$form.Add_FormClosed({ $workWatch.Dispose() })
+$chatButton = New-PanelButton 'Открыть чат' {
+    if ($workState.Clock) { Stop-PanelWork; return }
+    if ($workState.Cooldown) { return }
+    if (!$projectPicker.Text.Trim()) {
+        $pickProjectButton.PerformClick()
+        if (!$projectPicker.Text.Trim()) { $workMessage.Text = 'Выберите папку проекта и повторите запуск.'; return }
+    }
+    if (!(Test-Path -LiteralPath ($projectPicker.Text.Trim()) -PathType Container -ErrorAction SilentlyContinue)) {
+        $workMessage.Text = 'Выбранная папка проекта недоступна.'
+        $unattended.Checked = $false
+        return
+    }
+    $workState.Retry = $workState.OfferRetry -and !$unattended.Checked -and !$updateState.Running -and
+        (Confirm-PanelChat 'Проверка подключения' (
+            $workMessage.Text + [Environment]::NewLine + [Environment]::NewLine +
+            'Открыть обычный чат сейчас и дать Hermes проверить подключение в терминале?'
+        ))
+    if ($workState.OfferRetry -and !$workState.Retry -and !$unattended.Checked) { return }
+    $workState.OfferRetry = $false
+    $workState.Yolo = $unattended.Checked
+    $unattended.Checked = $false
+    $unattended.Enabled = $false
+    Set-PanelActionLink $workIssueLink '' ''
+    $workState.Clock = [Diagnostics.Stopwatch]::StartNew()
+    $chatButton.Text = 'Отменить запуск'
+    $workMessage.Text = 'Проверяю готовность (до 60 с). Затем откроется чат.'
+    $workWatch.Interval = 200
+    $workWatch.Start()
+    Resume-PanelWork
+} -Primary
 $chatButton.Name = 'chatButton'
-$chatButton.Enabled = $panelEnvironment.HermesAvailable
-$chatRow.Controls.Add($chatButton, 0, 0)
+$chatTitle = New-PanelLabel 'Чат Hermes' -Heading
+$chatCard.Controls.Add($chatTitle, 0, 0)
+$chatModelRow = New-PanelGrid @(-100, 10, 78) @(-100)
+$chatModelSummary = New-PanelLabel 'Читаю модель…'
+$chatModelSummary.Name = 'chatModelSummary'
+$chatModelSummary.AutoEllipsis = $true
+$chatModelLink = New-PanelLink 'chatModelLink' 'Изменить'
+$chatModelLink.Add_LinkClicked({ Show-PanelDestination 'Model' 'Модель и провайдер для новых чатов.' })
+$chatModelRow.Controls.Add($chatModelSummary, 0, 0)
+$chatModelRow.Controls.Add($chatModelLink, 2, 0)
+$chatCard.Controls.Add($chatModelRow, 2, 0)
+$chatCard.Controls.Add($chatButton, 0, 1)
+$unattended = New-Object System.Windows.Forms.CheckBox
+$unattended.Name = 'unattended'
+$unattended.Text = 'Без подтверждений в этом чате'
+$unattended.AccessibleDescription = 'Hermes пропустит запросы подтверждения опасных команд в следующем чате. Выбор действует один раз и требует отдельного подтверждения.'
+$unattended.Dock = 'Fill'
+$unattended.Margin = [System.Windows.Forms.Padding]::Empty
+$chatCard.Controls.Add($unattended, 2, 1)
+$workMessage = New-PanelLabel 'По умолчанию Hermes запрашивает подтверждение опасных действий.'
+$workMessage.Name = 'workMessage'
+$workIssueLink = New-PanelLink 'workIssueLink' ''
+$workIssueLink.Visible = $false
+$workIssueLink.Add_LinkClicked({ param($link); Show-PanelDestination $link.Tag.Destination $link.Tag.Reason })
+$chatFeedback = New-PanelGrid @(-100, 12, 180) @(-100)
+$chatFeedback.Controls.Add($workMessage, 0, 0)
+$chatFeedback.Controls.Add($workIssueLink, 2, 0)
+$chatFeedback.SetColumnSpan($workMessage, 3)
+$workIssueLink.Add_VisibleChanged({
+    $chatFeedback.SetColumnSpan($workMessage, $(if ($workIssueLink.Visible) { 1 } else { 3 }))
+})
+$chatCard.Controls.Add($chatFeedback, 0, 2)
+$chatCard.SetColumnSpan($chatFeedback, 3)
+
 $studyButton = New-PanelButton 'Изучить проект' { Start-PanelAction 'StudyProject' }
 $studyButton.Name = 'studyButton'
 $studyButton.AccessibleDescription = 'Открывает Hermes с заданием изучить выбранную папку и сохранить проверенные навыки в личной библиотеке tiit.'
 $studyButton.Enabled = $panelEnvironment.HermesAvailable
-$chatRow.Controls.Add($studyButton, 2, 0)
-$unattended = New-Object System.Windows.Forms.CheckBox
-$unattended.Text = 'Без подтверждений в этом чате'
-$unattended.AccessibleDescription = @(
-    'Hermes пропустит запросы подтверждения опасных команд в следующем чате. Флажок сбрасывается после запуска.'
-    'Чтобы вернуть подтверждения, закройте текущий чат и откройте новый со снятым флажком.'
-) -join [Environment]::NewLine
-$unattended.Dock = 'Fill'
-$unattended.Margin = [System.Windows.Forms.Padding]::Empty
-$chatRow.Controls.Add($unattended, 4, 0)
-$projectFolderCard.Controls.Add($chatRow, 0, 2)
-$projectFolderCard.SetColumnSpan($chatRow, 3)
-$projectNote = New-PanelLabel 'Папка задаёт старт чата и не ограничивает доступ к файлам.'
-$projectFolderCard.Controls.Add($projectNote, 0, 3)
-$projectFolderCard.SetColumnSpan($projectNote, 3)
+$studyCard.Controls.Add($studyButton, 0, 0)
+$studyDescription = New-PanelLabel 'Hermes проверит сценарии проекта и сохранит подтверждённые приёмы в библиотеке опыта.'
+$studyCard.Controls.Add($studyDescription, 2, 0)
+$openSkillsLink = New-PanelLink 'openSkillsLink' 'Открыть опыт →'
+$openSkillsLink.Add_LinkClicked({ Set-PanelPage 'Skills'; [void]$navSkillsButton.Focus() })
+$studyCard.Controls.Add($openSkillsLink, 0, 1)
+$studyFeedback = New-PanelLabel ''
+$studyFeedback.Name = 'studyFeedback'
+$studyCard.Controls.Add($studyFeedback, 0, 2)
+$studyCard.SetColumnSpan($studyFeedback, 3)
+$studyIssueLink = New-PanelLink 'studyIssueLink' ''
+$studyIssueLink.Visible = $false
+$studyIssueLink.Add_LinkClicked({ param($link); Show-PanelDestination $link.Tag.Destination $link.Tag.Reason })
+$studyCard.Controls.Add($studyIssueLink, 2, 1)
 
 # Список подсказок обновлять вручную; актуальный каталог доступен в мастере Hermes.
 $suggestedModels = @{
@@ -1839,9 +2166,9 @@ $providers = @(
     [pscustomobject]@{ Value = 'deepseek'; Label = 'DeepSeek — API-ключ через мастер' }
     [pscustomobject]@{ Value = 'anthropic'; Label = 'Anthropic — API-ключ через мастер' }
 )
-$modelHeading = New-PanelLabel 'Модель и подключение' -Heading
+$modelHeading = New-PanelLabel 'Модель и провайдер' -Heading
 $modelConnectCard.Controls.Add($modelHeading, 0, 0)
-$modelConnectCard.SetColumnSpan($modelHeading, 5)
+$modelConnectCard.SetColumnSpan($modelHeading, 3)
 $modelConnectCard.Controls.Add((New-PanelLabel 'Провайдер'), 0, 1)
 $providerPicker = New-ListChoice $providers
 $providerPicker.Name = 'providerPicker'
@@ -1871,24 +2198,24 @@ $connect = New-PanelButton 'Войти в браузере' {
     }
     Start-PanelAction 'Connect' @('-Provider', $providerId)
 }
-$modelConnectCard.Controls.Add($connect, 2, 2)
+$accountsTitle = New-PanelLabel 'Аккаунты' -Heading
+$accountsCard.Controls.Add($accountsTitle, 0, 0)
+$accountsCard.SetColumnSpan($accountsTitle, 5)
+$accountsCard.Controls.Add($connect, 2, 1)
 $modelWizard = New-PanelButton 'Настроить модель…' { Start-PanelAction 'Model' }
-$modelConnectCard.Controls.Add($modelWizard, 4, 2)
-$modelConnectCard.Controls.Add((New-PanelLabel 'Аккаунт'), 0, 3)
+$modelConnectCard.Controls.Add($modelWizard, 2, 2)
 $accountSummary = New-PanelLabel ''
 $accountSummary.Name = 'accountSummary'
 $accountSummary.AutoEllipsis = $true
-$modelConnectCard.Controls.Add($accountSummary, 0, 4)
-$modelConnectCard.SetColumnSpan($accountSummary, 3)
+$accountsCard.Controls.Add($accountSummary, 0, 1)
 $showAccounts = New-PanelButton 'Подключённые аккаунты' { Stop-PanelWork; Show-PanelAccountList }
 $showAccounts.Name = 'showAccounts'
-$modelConnectCard.Controls.Add($showAccounts, 4, 4)
-$modelConnectCard.Controls.Add((New-PanelLabel 'Модель'), 0, 5)
+$accountsCard.Controls.Add($showAccounts, 4, 1)
+$modelConnectCard.Controls.Add((New-PanelLabel 'Модель'), 0, 3)
 $modelId = New-PanelChoice
 $modelId.Name = 'modelId'
 $modelId.AccessibleName = 'Идентификатор модели'
-$modelConnectCard.Controls.Add($modelId, 0, 6)
-$modelConnectCard.SetColumnSpan($modelId, 3)
+$modelConnectCard.Controls.Add($modelId, 0, 4)
 $modelHint = New-Object System.Windows.Forms.ToolTip
 $modelHint.AutoPopDelay = 15000
 $modelHint.SetToolTip($unattended, $unattended.AccessibleDescription)
@@ -1924,11 +2251,11 @@ $saveModel = New-PanelButton 'Сохранить модель' {
     }
     Start-PanelAction 'SaveModel' @('-Provider', $providerPicker.SelectedItem.Value, '-ModelId', $id)
 }
-$modelConnectCard.Controls.Add($saveModel, 4, 6)
+$modelConnectCard.Controls.Add($saveModel, 2, 4)
 $accountMessage = New-PanelLabel ''
 $accountMessage.AutoEllipsis = $true
-$modelConnectCard.Controls.Add($accountMessage, 0, 7)
-$modelConnectCard.SetColumnSpan($accountMessage, 5)
+$accountsCard.Controls.Add($accountMessage, 0, 2)
+$accountsCard.SetColumnSpan($accountMessage, 5)
 $accountWatch = New-Object System.Windows.Forms.Timer
 $accountWatch.Interval = 300
 $accountWatch.Add_Tick({
@@ -1955,6 +2282,19 @@ $studyState.Watch.Add_Tick({
         $skillCatalogState.RefreshAfter = [DateTime]::MinValue
         Start-TiitSkillCatalog -Force
     }
+})
+$auditState.Watch = New-Object Windows.Forms.Timer
+$auditState.Watch.Interval = 300
+$auditState.Watch.Add_Tick({
+    $process = $auditState.Process
+    if (!$process -or !$process.HasExited) { return }
+    $auditState.Watch.Stop()
+    $auditState.Process = $null
+    $panelMessage.Text = if ($process.ExitCode -eq 0) { 'Сеанс проверки навыков завершён.' }
+        else { 'Сеанс проверки навыков завершился с ошибкой. Подробности в терминале Hermes.' }
+    $panelHints.SetToolTip($panelMessage, $panelMessage.Text)
+    $process.Dispose()
+    Update-AccountControls
 })
 $accountListWatch = New-Object Windows.Forms.Timer
 $accountListWatch.Interval = 200
@@ -2053,10 +2393,15 @@ $accountListWatch.Add_Tick({
 })
 $projectPicker.Add_KeyDown({ if ($_.KeyCode -eq 'Enter') { $_.Handled = $true; $_.SuppressKeyPress = $true } })
 $modelId.Add_KeyDown({ if ($_.KeyCode -eq 'Enter') { $_.Handled = $true; $_.SuppressKeyPress = $true } })
-$projectLayout.Controls.Add($prepareCard, 0, 0)
-$projectLayout.Controls.Add($projectFolderCard, 0, 2)
-$projectLayout.Controls.Add($modelConnectCard, 0, 4)
+$projectLayout.Controls.Add($projectFolderCard, 0, 0)
+$projectLayout.Controls.Add($chatCard, 0, 2)
+$projectLayout.Controls.Add($studyCard, 0, 4)
 $pageProject.Controls.Add($projectLayout)
+$settingsLayout.Controls.Add($prepareCard, 0, 0)
+$settingsLayout.Controls.Add($modelConnectCard, 0, 2)
+$settingsLayout.Controls.Add($accountsCard, 0, 4)
+$settingsLayout.Controls.Add($recentCard, 0, 6)
+$pageSettings.Controls.Add($settingsLayout)
 
 $form.Add_FormClosing({
     param($sender, $eventArgs)
@@ -2096,72 +2441,97 @@ $form.Add_FormClosing({
     }
 })
 
-$tools = @(
-    [pscustomobject]@{ Value = 'web'; Label = 'Поиск и чтение страниц' }
-    [pscustomobject]@{ Value = 'browser'; Label = 'Управление браузером' }
-    [pscustomobject]@{ Value = 'file'; Label = 'Работа с файлами' }
-    [pscustomobject]@{ Value = 'terminal'; Label = 'Терминал и процессы' }
-    [pscustomobject]@{ Value = 'memory'; Label = 'Память' }
+$connectionsLayout = New-PanelGrid @(-100) @(99, 10, 99, 10, 109)
+$connectionsLayout.Dock = 'Top'
+$connectionsLayout.Height = 327
+$connectionCards = @(
+    @{ Name = 'gatewayCard'; Title = 'Мессенджеры'; Button = 'Настроить мессенджеры'; Action = 'Gateway';
+        Text = 'Подключите Telegram и другие мессенджеры к профилю Hermes.' }
+    @{ Name = 'mcpCard'; Title = 'Каталог MCP'; Button = 'Открыть каталог MCP'; Action = 'Mcp';
+        Text = 'Просмотрите и настройте внешние серверы, которыми пользуется Hermes.' }
+    @{ Name = 'servicesCard'; Title = 'Сервисы и ключи'; Button = 'Открыть мастер сервисов'; Action = 'Tools';
+        Text = 'В мастере Hermes можно повторно настроить провайдера инструмента и его API-ключ.' }
 )
-$toolsLayout = New-PanelGrid @(-100) @(132, 12, 92)
-$toolsLayout.Dock = 'Top'
-$toolsLayout.Height = 236
-$toolsCard = New-PanelCard 'toolsCard' @(-100, 10, 100, 10, 104) @(32, 40, 40)
-$toolsTitle = New-PanelLabel 'Группы инструментов' -Heading
-$toolsCard.Controls.Add($toolsTitle, 0, 0)
-$toolsCard.SetColumnSpan($toolsTitle, 5)
-$toolPicker = New-ListChoice $tools
-$toolPicker.Name = 'toolPicker'
-$toolPicker.AccessibleName = 'Группа инструментов'
-$toolPicker.DropDownWidth = 274
-$toolsCard.Controls.Add($toolPicker, 0, 1)
-$toolEnableButton = New-PanelButton 'Включить' { Start-PanelAction 'EnableTool' @('-Tool', $toolPicker.SelectedItem.Value) }
-$toolDisableButton = New-PanelButton 'Выключить' { Start-PanelAction 'DisableTool' @('-Tool', $toolPicker.SelectedItem.Value) }
-$toolsCard.Controls.Add($toolEnableButton, 2, 1)
-$toolsCard.Controls.Add($toolDisableButton, 4, 1)
-$toolBulkRow = New-PanelGrid @(138, 10, 172, -100) @(-100)
-$enableAllToolsButton = New-PanelButton 'Включить всё' { Start-PanelAction 'EnableAllTools' }
-$enableAllToolsButton.Name = 'enableAllToolsButton'
-$enableAllToolsButton.AccessibleDescription = 'Включает все группы инструментов для новых чатов CLI. Подтверждения действий сохраняются. Ключи внешних сервисов вводятся отдельно.'
-$manualToolsButton = New-PanelButton 'Ручная настройка…' { Start-PanelAction 'Tools' }
-$manualToolsButton.Name = 'manualToolsButton'
-$manualToolsButton.AccessibleDescription = 'Открывает мастер выбора групп инструментов Hermes в терминале.'
-$toolBulkRow.Controls.Add($enableAllToolsButton, 0, 0)
-$toolBulkRow.Controls.Add($manualToolsButton, 2, 0)
-$toolsCard.Controls.Add($toolBulkRow, 0, 2)
-$toolsCard.SetColumnSpan($toolBulkRow, 5)
-$toolActionButtons = @($toolEnableButton, $toolDisableButton, $enableAllToolsButton, $manualToolsButton)
-$connectionsCard = New-PanelCard 'connectionsCard' @(120, 10, 156, -100) @(32, 40)
-$connectionsTitle = New-PanelLabel 'Подключения' -Heading
-$connectionsCard.Controls.Add($connectionsTitle, 0, 0)
-$connectionsCard.SetColumnSpan($connectionsTitle, 4)
-$connectionsCard.Controls.Add((New-PanelButton 'MCP…' { Start-PanelAction 'Mcp' }), 0, 1)
-$connectionsCard.Controls.Add((New-PanelButton 'Мессенджеры…' { Start-PanelAction 'Gateway' }), 2, 1)
-$toolsLayout.Controls.Add($toolsCard, 0, 0)
-$toolsLayout.Controls.Add($connectionsCard, 0, 2)
-$pageTools.Controls.Add($toolsLayout)
+for ($i = 0; $i -lt $connectionCards.Count; $i++) {
+    $item = $connectionCards[$i]
+    $card = New-PanelCard $item.Name @(214, 14, -100) @(32, -100)
+    $title = New-PanelLabel $item.Title -Heading
+    $card.Controls.Add($title, 0, 0)
+    $card.SetColumnSpan($title, 3)
+    $action = $item.Action
+    $button = New-PanelButton $item.Button ({ Start-PanelAction $action }.GetNewClosure())
+    $button.Name = $action + 'ConnectionButton'
+    $card.Controls.Add($button, 0, 1)
+    $card.Controls.Add((New-PanelLabel $item.Text), 2, 1)
+    $connectionsLayout.Controls.Add($card, 0, (2 * $i))
+}
+$pageTools.Controls.Add($connectionsLayout)
 if ($skillsPanelAvailable) {
     . $skillsPanelPath
 } else {
     $pageSkills.Controls.Add((New-PanelLabel 'Каталог навыков недоступен.'))
 }
 
-$stateLayout = New-PanelGrid @(-100) @(100, 12, -100)
+$stateLayout = New-PanelGrid @(-100) @(166, 10, 128, 10, 38)
 $stateLayout.Dock = 'Top'
-$stateLayout.Height = 464
+$stateLayout.Height = 352
+$diagnosticLayout = New-PanelGrid @(-100) @(38, -100)
+$diagnosticLayout.Dock = 'Top'
+$diagnosticLayout.Height = 480
+$diagnosticLayout.Visible = $false
+$pageState.Controls.Add($diagnosticLayout)
 $pageState.Controls.Add($stateLayout)
 $pageState.Add_ClientSizeChanged({
-    param($page)
-    $stateLayout.Height = [Math]::Max(464, $page.ClientSize.Height)
-}.GetNewClosure())
-$serviceActionGrid = New-PanelCard 'serviceActionFlow' @(-34, 8, -36, 8, -30) @(40, 40)
+    $diagnosticLayout.Height = [Math]::Max(480, $pageState.ClientSize.Height)
+})
+$diagnosticBack = New-PanelLink 'diagnosticBack' '← К обновлениям и архиву'
+$diagnosticBack.Add_LinkClicked({ Set-PanelPage 'State'; [void]$diagnosticLink.Focus() })
+$diagnosticLayout.Controls.Add($diagnosticBack, 0, 0)
+
+$exchangeCard = New-PanelCard 'exchangeCard' @(196, 12, 142, 12, -100) @(30, 25, 28, 37, 25)
+$exchangeTitle = New-PanelLabel 'Обмен опытом' -Heading
+$exchangeCard.Controls.Add($exchangeTitle, 0, 0)
+$exchangeCard.SetColumnSpan($exchangeTitle, 5)
+$lastExperienceSync = New-PanelLabel 'На этом ПК ещё нет подтверждённого обмена.'
+$lastExperienceSync.Name = 'lastExperienceSync'
+$exchangeCard.Controls.Add($lastExperienceSync, 0, 1)
+$exchangeCard.SetColumnSpan($lastExperienceSync, 5)
+$exchangeStatus = New-PanelLabel 'Ожидается обмен с GitHub.'
+$exchangeStatus.AutoEllipsis = $true
+$exchangeCard.Controls.Add($exchangeStatus, 0, 2)
+$exchangeCard.SetColumnSpan($exchangeStatus, 5)
+$experienceButton = New-PanelButton 'Синхронизировать с GitHub' { Start-ExperienceSync }
+$experienceArchiveButton = New-PanelButton 'Открыть архив' { Open-ExperienceArchive }
+$gitHubLoginButton = New-PanelButton 'Войти в GitHub' { Start-PanelGitHubLogin }
+$gitHubLoginButton.Name = 'gitHubLoginButton'
+$experienceArchiveButton.Enabled = $false
+$exchangeCard.Controls.Add($experienceButton, 0, 3)
+$exchangeCard.Controls.Add($experienceArchiveButton, 2, 3)
+$exchangeCard.Controls.Add($gitHubLoginButton, 4, 3)
+$archiveSummary = New-PanelLabel ''
+$exchangeCard.Controls.Add($archiveSummary, 0, 4)
+$exchangeCard.SetColumnSpan($archiveSummary, 5)
+
+$programCard = New-PanelCard 'programCard' @(196, 12, 180, -100) @(30, 38, 40)
+$programTitle = New-PanelLabel 'Обновление пульта' -Heading
+$programCard.Controls.Add($programTitle, 0, 0)
+$programCard.SetColumnSpan($programTitle, 4)
+$programStatus = New-PanelLabel 'Ожидается проверка обновлений.'
+$programStatus.AutoEllipsis = $true
+$programCard.Controls.Add($programStatus, 0, 1)
+$programCard.SetColumnSpan($programStatus, 4)
 $updateButton = New-PanelButton 'Проверить обновления' { Start-PanelUpdate }
 $updateButton.Enabled = $false
-$experienceButton = New-PanelButton 'Синхронизировать опыт' { Start-ExperienceSync }
-$experienceArchiveButton = New-PanelButton 'Открыть архив' { Open-ExperienceArchive }
-$experienceArchiveButton.Enabled = $false
 $restartButton = New-PanelButton 'Перезапустить пульт' { Restart-PanelAfterUpdate }
 $restartButton.Visible = $false
+$programCard.Controls.Add($updateButton, 0, 2)
+$programCard.Controls.Add($restartButton, 2, 2)
+$diagnosticLink = New-PanelLink 'diagnosticLink' 'Диагностика →'
+$diagnosticLink.Add_LinkClicked({ & $panelNavigation.OpenDiagnostics; [void]$diagnosticBack.Focus() })
+$stateLayout.Controls.Add($exchangeCard, 0, 0)
+$stateLayout.Controls.Add($programCard, 0, 2)
+$stateLayout.Controls.Add($diagnosticLink, 0, 4)
+
 $clearProjects = New-PanelButton 'Очистить список проектов' {
     try {
         if (Test-Path -LiteralPath $settingsFile -PathType Leaf) {
@@ -2173,12 +2543,7 @@ $clearProjects = New-PanelButton 'Очистить список проектов
         [void][System.Windows.Forms.MessageBox]::Show($form, $_.Exception.Message, 'Hermes TIIT')
     }
 }
-$serviceActionGrid.Controls.Add($updateButton, 0, 0)
-$serviceActionGrid.Controls.Add($experienceButton, 2, 0)
-$serviceActionGrid.Controls.Add($experienceArchiveButton, 4, 0)
-$serviceActionGrid.Controls.Add($clearProjects, 0, 1)
-$serviceActionGrid.Controls.Add($restartButton, 2, 1)
-$stateLayout.Controls.Add($serviceActionGrid, 0, 0)
+$recentCard.Controls.Add($clearProjects, 0, 1)
 
 $panelMessage = New-PanelLabel 'Ожидание проверки обновлений…'
 $panelMessage.Name = 'panelMessage'
@@ -2188,17 +2553,28 @@ $experienceMessage = New-PanelLabel 'Ожидание синхронизации
 $experienceMessage.Name = 'experienceMessage'
 $experienceMessage.Margin = [System.Windows.Forms.Padding]::new(8, 0, 10, 0)
 $experienceMessage.AutoEllipsis = $true
-$panelHints = New-Object System.Windows.Forms.ToolTip
 $panelHints.SetToolTip($prepareButton, $prepareButton.AccessibleDescription)
-$panelHints.SetToolTip($enableAllToolsButton, $enableAllToolsButton.AccessibleDescription)
-$panelHints.SetToolTip($manualToolsButton, $manualToolsButton.AccessibleDescription)
+$experienceMessage.Add_TextChanged({
+    $exchangeStatus.Text = $experienceMessage.Text
+    $panelHints.SetToolTip($exchangeStatus, $exchangeStatus.Text)
+})
+$panelHints.SetToolTip($workMessage, $workMessage.Text)
+$workMessage.Add_TextChanged({ $panelHints.SetToolTip($workMessage, $workMessage.Text) })
+$panelNavigation.Targets = @{
+    Preparation = @{ Page = 'Settings'; Card = $prepareCard; Control = $prepareButton }
+    Model = @{ Page = 'Settings'; Card = $modelConnectCard; Control = $modelWizard }
+    Accounts = @{ Page = 'Settings'; Card = $accountsCard; Control = $connect }
+    Sync = @{ Page = 'State'; Card = $exchangeCard; Control = $experienceButton }
+    Update = @{ Page = 'State'; Card = $programCard; Control = $updateButton }
+    Restart = @{ Page = 'State'; Card = $programCard; Control = $restartButton }
+}
 $messageGrid = New-PanelGrid @(-50, -50) @(-100)
 $messageGrid.Name = 'globalMessageBar'
 $messageGrid.Margin = [System.Windows.Forms.Padding]::new(0, 4, 0, 4)
 $messageGrid.BackColor = [System.Drawing.Color]::FromArgb(228, 235, 244)
 $messageGrid.Controls.Add($panelMessage, 0, 0)
 $messageGrid.Controls.Add($experienceMessage, 1, 0)
-$contentHost.Controls.Add($messageGrid, 0, 2)
+$contentHost.Controls.Add($messageGrid, 0, 3)
 $prepareState.Watch = New-Object System.Windows.Forms.Timer
 $prepareState.Watch.Interval = 200
 $prepareState.Watch.Add_Tick({
@@ -2216,7 +2592,12 @@ $prepareState.Watch.Add_Tick({
     } finally {
         Finish-PanelPreparation
     }
-    Request-PanelAccounts
+    if ($response -and $response.ok -eq $true -and $response.ready -eq $true -and $accountState.Refresh) {
+        & $accountState.Refresh
+    } else {
+        Request-PanelAccounts
+    }
+    if ($diagnosticLayout.Visible -and $updateState.StatusRefresh) { & $updateState.StatusRefresh 'Details' }
 })
 $updateState.Watch = New-Object System.Windows.Forms.Timer
 $updateState.Watch.Interval = 250
@@ -2264,7 +2645,9 @@ $updateState.Watch.Add_Tick({
         $updateState.Errors = $null
         $process.Dispose()
         $updateButton.Text = 'Проверить обновления'
-        Start-ExperienceSync -Automatic
+        $programStatus.Text = if ($updateState.RestartRequired) { 'Обновление установлено. Перезапустите пульт.' } else { $panelMessage.Text }
+        $panelHints.SetToolTip($programStatus, $programStatus.Text)
+        if ($updateState.StartupRun -or $experienceState.Queued) { Start-ExperienceSync -Automatic }
         if ($updateState.StatusRefresh) { & $updateState.StatusRefresh }
     }
 })
@@ -2276,12 +2659,15 @@ $experienceState.Watch.Add_Tick({
     $experienceState.Watch.Stop()
     $response = $null
     $detail = ''
+    $succeeded = $false
     try {
         $raw = $experienceState.Output.Result.Trim()
         $stderr = $experienceState.Errors.Result.Trim()
         if ($raw) { $response = ConvertFrom-Json -InputObject $raw -ErrorAction Stop }
         if ($process.ExitCode -eq 0 -and $response -and $response.ok) {
-            $experienceState.RetryDelaySeconds = 60
+            $succeeded = $true
+            $experienceState.LastSuccess = Get-Date
+            $experienceButton.Text = 'Синхронизировать с GitHub'
             $detail = [string]$response.message
             if (!$detail) { $detail = 'Синхронизация завершена.' }
             $experienceMessage.Text = $detail
@@ -2290,7 +2676,9 @@ $experienceState.Watch.Add_Tick({
             if ($response -and $response.message) { $detail = [string]$response.message }
             if ($stderr) { $detail = (@($detail, $stderr) | Where-Object { $_ }) -join "`r`n" }
             if (!$detail) { $detail = 'Не удалось синхронизировать опыт.' }
-            $experienceMessage.Text = ($detail -split '\r?\n', 2)[0]
+            $experienceMessage.Text = if ($stderr -match '(?m)^experience\.ps1: remote-auth\s*$') {
+                'Войдите в GitHub, затем нажмите «Повторить обмен».'
+            } else { ($detail -split '\r?\n', 2)[0] }
             $panelHints.SetToolTip($experienceMessage, $detail)
         }
     } catch {
@@ -2301,9 +2689,14 @@ $experienceState.Watch.Add_Tick({
         $experienceMessage.Text = 'Не удалось прочитать результат синхронизации.'
         $panelHints.SetToolTip($experienceMessage, $detail)
     } finally {
-        $experienceState.RetryAfter = [DateTime]::UtcNow.AddSeconds($experienceState.RetryDelaySeconds)
-        if ($process.ExitCode -ne 0 -or !$response -or !$response.ok) {
-            $experienceState.RetryDelaySeconds = [Math]::Min($experienceState.RetryDelaySeconds * 2, 900)
+        if (!$succeeded) {
+            $experienceButton.Text = 'Повторить обмен'
+            $exchangeStatus.Text = $experienceMessage.Text
+        }
+        Set-PanelExperienceSchedule $succeeded
+        if ($succeeded -and $skillsPanelAvailable) {
+            $skillCatalogState.RefreshAfter = [DateTime]::MinValue
+            Start-TiitSkillCatalog -Force
         }
         $experienceState.Running = $false
         $experienceState.Process = $null
@@ -2311,18 +2704,13 @@ $experienceState.Watch.Add_Tick({
         $experienceState.Errors = $null
         $process.Dispose()
         $experienceButton.Enabled = !$updateState.Running
+        if ($skillSyncButton) { $skillSyncButton.Enabled = $experienceButton.Enabled }
         Update-ExperienceArchiveControl
     }
 })
 $experienceState.RetryWatch = New-Object System.Windows.Forms.Timer
 $experienceState.RetryWatch.Interval = 60000
-$experienceState.RetryWatch.Add_Tick({
-    if (!$updateState.Running -and !$experienceState.Running -and
-        [DateTime]::UtcNow -ge $experienceState.RetryAfter -and
-        (Test-Path -LiteralPath $experienceState.PendingPath -PathType Leaf -ErrorAction SilentlyContinue)) {
-        Start-ExperienceSync -Automatic
-    }
-})
+$experienceState.RetryWatch.Add_Tick({ Invoke-PanelExperienceTick })
 $experienceState.RetryWatch.Start()
 Update-ExperienceArchiveControl
 $lastChoice = Read-ModelChoice
@@ -2336,9 +2724,16 @@ if ($lastChoice) {
         }
     }
 }
-$projectPicker.Add_TextChanged({ Stop-PanelWork })
-$providerPicker.Add_SelectedIndexChanged({ if (!$accountState.FillingDefaults) { Stop-PanelWork } })
-$modelId.Add_TextChanged({ if (!$accountState.FillingDefaults) { Stop-PanelWork }; Update-AccountControls })
+$projectPicker.Add_TextChanged({
+    Stop-PanelWork
+    $workState.OfferRetry = $false
+    $unattended.Checked = $false
+    Set-PanelActionLink $workIssueLink '' ''
+    Set-PanelActionLink $studyIssueLink '' ''
+    $studyFeedback.Text = ''
+})
+$providerPicker.Add_SelectedIndexChanged({ if (!$accountState.FillingDefaults) { Stop-PanelWork; $workState.OfferRetry = $false } })
+$modelId.Add_TextChanged({ if (!$accountState.FillingDefaults) { Stop-PanelWork; $workState.OfferRetry = $false }; Update-AccountControls })
 Update-AccountControls
 Add-PanelStatus
 Set-PanelPage 'Project'
@@ -2384,6 +2779,9 @@ try {
     $studyState.Watch.Stop()
     $studyState.Watch.Dispose()
     if ($studyState.Process) { $studyState.Process.Dispose() }
+    $auditState.Watch.Stop()
+    $auditState.Watch.Dispose()
+    if ($auditState.Process) { $auditState.Process.Dispose() }
     if ($accountList.Process) { $accountList.Process.Dispose() }
     $prepareState.Watch.Stop()
     $prepareState.Watch.Dispose()

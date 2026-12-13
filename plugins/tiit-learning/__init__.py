@@ -20,6 +20,7 @@ LOG = logging.getLogger(__name__)
 SKILL_MARKER = "<!-- tiit-learning:v1 -->"
 PURPOSE = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 SKILL_NAME = re.compile(r"tiit-learned-([a-f0-9]{12})-([a-z0-9]+(?:-[a-z0-9]+)*)")
+AUDIT_WORKSPACE = re.compile(r"tiit-audit-[a-f0-9]{32}")
 DEFAULT_CATEGORY = "Работа с программными проектами"
 EXPERIENCE_POINTER = ".tiit-experience-launch.json"
 TURN_CLAIMS = ".tiit-learning-turns.sqlite3"
@@ -198,9 +199,12 @@ def project_prefix(cwd):
     identity = root.name.casefold()
     if (root / ".git").exists():
         try:
+            env = os.environ.copy()
+            for key in ("GIT_CONFIG", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS", "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR"):
+                env.pop(key, None)
             git = subprocess.run(
-                ["git", "-C", str(root), "config", "--local", "--get", "remote.origin.url"],
-                capture_output=True, text=True, timeout=2, check=False,
+                ["git", "-C", str(root), "config", "--local", "--no-includes", "--get", "remote.origin.url"],
+                capture_output=True, text=True, timeout=2, check=False, env=env,
             )
             remote = git.stdout.strip()
             if "://" in remote:
@@ -587,6 +591,8 @@ def _queue_sync(profile):
 
 
 def register(ctx):
+    if os.environ.get("TIIT_LEARNING_OFF") == "1":
+        return
     profile = Path(__file__).absolute().parents[2]
     skills = profile / "skills"
     local_claims = {}
@@ -617,7 +623,12 @@ def register(ctx):
         # belongs to Hermes, so only the session's bound working directory counts.
         cwd = getattr(ctx, "session_cwd", lambda: str(Path.cwd()))()
         candidate = Path(cwd) if cwd else None
-        return candidate if candidate and candidate.is_absolute() and candidate.is_dir() else None
+        if not candidate or not candidate.is_absolute() or not candidate.is_dir():
+            return None
+        # A gateway may predate the launching shell, so also recognize this session's workspace.
+        if AUDIT_WORKSPACE.fullmatch(candidate.name) and (candidate / "review.md").is_file():
+            return None
+        return candidate
 
     def select_skills(*, user_message, platform=None, **_):
         if not isinstance(user_message, str) or not _safe_path(skills):

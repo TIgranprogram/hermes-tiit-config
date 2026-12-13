@@ -207,6 +207,96 @@ class ExperienceDataTests(unittest.TestCase):
         self.assertTrue((self.store / "skills/made-by-hermes/SKILL.md").exists())
         self.assertFalse((self.store / "skills/unknown-default/SKILL.md").exists())
 
+    def test_existing_skill_scripts_transfer_update_conflict_and_stay_inert(self):
+        import hashlib
+
+        self.profile_with_skills_manifest(self.profile_a, "project-start", "standard")
+        self.profile_with_skills_manifest(self.profile_b, "project-start", "standard")
+        skill_a = self.profile_a / "skills/Проверки/Сборка"
+        skill_b = self.profile_b / "skills/Проверки/Сборка"
+        self.write(skill_a / "SKILL.md", "# Build checks\n")
+
+        # Establish the baseline before either script exists. This is the regression
+        # case: future syncs must discover and reconcile additions to an old skill.
+        self.assertEqual(self.run_sync(self.profile_a, self.state_a)[0], 0)
+        self.assertEqual(self.run_sync(self.profile_b, self.state_b)[0], 0)
+        baseline = json.loads((self.state_a / "baseline.json").read_text(encoding="utf-8"))["files"]
+        self.assertNotIn("skills/Проверки/Сборка/scripts/check.py", baseline)
+
+        marker = self.root / "must-not-run.marker"
+        script_a = (
+            "from pathlib import Path\n"
+            f"Path({str(marker)!r}).write_text('ran')\n"
+            "print('synthetic check')\n"
+        )
+        self.write(skill_a / "scripts/check.py", script_a)
+        self.write(skill_a / "scripts/verify.ps1", "Set-Content -LiteralPath 'must-not-run.marker' -Value ran\n")
+        self.write(skill_a / "references/usage.txt", "Run explicitly after reviewing the parameters.\n")
+        self.write(skill_a / "scripts/credentials.json", '{"token":"synthetic-sensitive-value"}\n')
+        self.write(skill_a / "scripts/leak.py", "api_key=synthetic-secret-value\n")
+
+        # Personal scripts outside a skill and unmanifested store content are not
+        # payloads. Neither local nor received scripts are executed by reconciliation.
+        personal_script = self.profile_a / "scripts/personal.py"
+        self.write(personal_script, script_a)
+        self.write(self.store / "skills/unrelated/scripts/foreign.py", script_a)
+        code, result = self.run_sync(self.profile_a, self.state_a)
+        self.assertEqual((code, result["ok"]), (0, True))
+        script_path = "skills/Проверки/Сборка/scripts/check.py"
+        self.assertIn(script_path, result["preparedPaths"])
+        stored_script = self.store / "skills/Проверки/Сборка/scripts/check.py"
+        self.assertEqual(stored_script.read_text(encoding="utf-8"), script_a)
+        self.assertFalse((self.store / "scripts/personal.py").exists())
+        foreign_script = self.store / "skills/unrelated/scripts/foreign.py"
+        self.assertEqual(foreign_script.read_text(encoding="utf-8"), script_a)
+        manifest = json.loads((self.store / ".experience-manifest.json").read_text(encoding="utf-8"))
+        files = manifest["skills"]["Проверки/Сборка"]["files"]
+        self.assertEqual(files["scripts/check.py"], hashlib.sha256(stored_script.read_bytes()).hexdigest())
+        self.assertNotIn("scripts/credentials.json", files)
+        self.assertNotIn("scripts/leak.py", files)
+        self.assertNotIn("synthetic-sensitive-value", json.dumps(manifest))
+        self.assertNotIn("synthetic-secret-value", json.dumps(manifest))
+
+        code, result = self.run_sync(self.profile_b, self.state_b)
+        self.assertEqual((code, result["ok"]), (0, True))
+        self.assertEqual((skill_b / "scripts/check.py").read_text(encoding="utf-8"), script_a)
+        self.assertEqual((skill_b / "scripts/verify.ps1").read_text(encoding="utf-8"), "Set-Content -LiteralPath 'must-not-run.marker' -Value ran\n")
+        self.assertEqual((skill_b / "references/usage.txt").read_text(encoding="utf-8"), "Run explicitly after reviewing the parameters.\n")
+        self.assertFalse((skill_b / "scripts/credentials.json").exists())
+        self.assertFalse((skill_b / "scripts/leak.py").exists())
+        self.assertEqual(foreign_script.read_text(encoding="utf-8"), script_a)
+        self.assertFalse((self.profile_b / "skills/unrelated/scripts/foreign.py").exists())
+        self.assertFalse(marker.exists())
+
+        # B can update the newly tracked script and deliver it back to A.
+        script_b = script_a.replace("synthetic check", "updated on B")
+        self.write(skill_b / "scripts/check.py", script_b)
+        code, result = self.run_sync(self.profile_b, self.state_b)
+        self.assertEqual((code, result["ok"]), (0, True))
+        code, result = self.run_sync(self.profile_a, self.state_a)
+        self.assertEqual((code, result["ok"]), (0, True))
+        self.assertEqual((skill_a / "scripts/check.py").read_text(encoding="utf-8"), script_b)
+
+        # Concurrent edits preserve A's canonical bytes and B's local copy; retry
+        # must keep reporting the conflict without replacing either version.
+        script_a_conflict = script_b.replace("updated on B", "conflicting A")
+        script_b_conflict = script_b.replace("updated on B", "conflicting B")
+        self.write(skill_a / "scripts/check.py", script_a_conflict)
+        self.write(skill_b / "scripts/check.py", script_b_conflict)
+        self.assertEqual(self.run_sync(self.profile_a, self.state_a)[0], 0)
+        code, result = self.run_sync(self.profile_b, self.state_b)
+        self.assertEqual(code, 0)
+        self.assertEqual(result["conflicts"], 1)
+        self.assertEqual((skill_a / "scripts/check.py").read_text(encoding="utf-8"), script_a_conflict)
+        self.assertEqual((skill_b / "scripts/check.py").read_text(encoding="utf-8"), script_b_conflict)
+        self.assertEqual(stored_script.read_text(encoding="utf-8"), script_a_conflict)
+        self.assertTrue(any((self.store / "conflicts").glob("*.local.*.md")))
+        self.assertTrue(any((self.store / "conflicts").glob("*.remote.*.md")))
+        code, result = self.run_sync(self.profile_b, self.state_b)
+        self.assertEqual((code, result["conflicts"]), (0, 1))
+        self.assertEqual((skill_b / "scripts/check.py").read_text(encoding="utf-8"), script_b_conflict)
+        self.assertFalse(marker.exists())
+
     def test_remote_manifest_rejects_transport_unsafe_and_auth_resource_names(self):
         import hashlib
 
