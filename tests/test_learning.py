@@ -82,6 +82,151 @@ class LearningEvidenceTests(unittest.TestCase):
         path.unlink()
         self.assertIsNone(select(user_message="Проверка парсера"))
 
+    def test_rank_uses_verified_card_and_bounded_instruction_without_prompting_its_text(self):
+        root, hooks, _ = self.local_hooks()
+        skills = root / "skills"
+        folder = skills / "workflow" / "acquire"
+        (folder / "references").mkdir(parents=True)
+        (skills / ".bundled_manifest").write_text("fixture:checksum\n", encoding="utf-8")
+        canonical = ("---\nname: acquire\nscope: portable\ntitle: Контроль журнала\n---\n"
+                     "При загрузке проверь индекс. PRIVATE_BODY_SENTINEL\n"
+                     "Подробности в `src/inventory.index.ts`.\n")
+        path = folder / "SKILL.md"
+        path.write_bytes(b"\xef\xbb\xbf" + canonical.replace("\n", "\r\n").encode())
+        card = dict(sha256=learning._digest(canonical.encode()), title="Остатки партии",
+                    when="Если поменялись прежние итоги", action="Сверяет вчерашние остатки",
+                    result="Выявляет недостачу изделий", idea="В будущем подключить складскую логистику")
+        sidecar = folder / "references" / "tiit-card.ru.json"
+        sidecar.write_text(json.dumps(card), encoding="utf-8")
+        select = hooks["pre_llm_call"]
+        query = "Сохранятся ли прежние итоги при загрузке?"
+        for message in (query, "Что с inventory.index.ts?", "Проверь `src/inventory.index.ts`."):
+            hint = select(user_message=message)["context"]
+            self.assertIn("workflow/acquire", hint)
+            for hidden in ("PRIVATE_BODY_SENTINEL", "inventory.index", "прежние", "итоги", "Остатки"):
+                self.assertNotIn(hidden, hint)
+        self.assertIsNone(select(user_message="Как подключить складскую логистику?"))
+        self.assertIsNone(select(user_message="Что с other-inventory.index.ts?"))
+        self.assertIsNone(select(user_message="Изменились ли прежние условия?"))
+        for replacement in (dict(card, sha256="0" * 64), dict(card, action="Токен: fixture"),
+                            dict(card, when="broken"), {"when": card["when"]}):
+            sidecar.write_text(json.dumps(replacement), encoding="utf-8")
+            self.assertIsNone(select(user_message=query))
+        sidecar.write_text(json.dumps(card), encoding="utf-8")
+        path.write_bytes(canonical.encode() + b"x" * 33000)
+        self.assertIsNone(select(user_message=query))
+        self.assertIn("workflow/acquire", select(user_message="Что с inventory.index.ts?")["context"])
+
+    def test_product_only_and_other_projects_do_not_win_over_specific_card_terms(self):
+        root, hooks, _ = self.local_hooks()
+        skills = root / "skills"
+        project = learning.project_prefix(root)[13:-1]
+        other = "ffffffffffff" if project != "ffffffffffff" else "000000000000"
+        for name, owner in (("design", project), ("not-this-project", other)):
+            folder = skills / name
+            folder.mkdir(parents=True)
+            (folder / "SKILL.md").write_text(
+                f"---\nname: {name}\nscope: project\nproject_id: {owner}\ntitle: Компоновка Inventor\n"
+                "card_when: При раскладке заготовок\ncard_action: Измеряет отступы панели\n---\n"
+                "Построить эскиз с помощью layout_probe.py\n", encoding="utf-8")
+        (skills / ".bundled_manifest").write_text("fixture:checksum\n", encoding="utf-8")
+        select = hooks["pre_llm_call"]
+        for message in ("Как устроено приложение Agent Inventor?", "Inventor", "Зачем нужен проект?",
+                        "Как проверить раскладку заготовок в AutoCAD?"):
+            self.assertIsNone(select(user_message=message), message)
+        for message in ("Как измерить отступы на панели?", "Как разложить заготовки и построить эскиз?",
+                        "Раскладка заготовок", "Что делает layout_probe.py?"):
+            hint = select(user_message=message)["context"]
+            self.assertIn("design", hint)
+            self.assertNotIn("not-this-project", hint)
+
+    def test_review_keeps_viewed_skill_for_a_short_confirmation(self):
+        root, _, _ = self.local_hooks()
+        prefix = learning.project_prefix(root)
+        name, _, body, _ = learning._build_skill(answer(0), prefix, {0: "ok"})
+        path = root / "skills" / name / "SKILL.md"
+        path.parent.mkdir(parents=True)
+        path.write_bytes(body.encode())
+        prompt = learning._review_context(learning._library(root / "skills"), [], prefix,
+                                          {0: "ok"}, "Да", {name})
+        self.assertIn("source=" + name, prompt)
+
+    def test_no_tool_request_only_passes_existing_verification_information(self):
+        root, _, _ = self.local_hooks()
+        hooks, ctx = {}, Mock()
+        ctx.session_cwd.return_value = str(root)
+        ctx.register_hook.side_effect = hooks.__setitem__
+        name, _, body, _ = learning._build_skill(answer(0), learning.project_prefix(root), {0: "ok"})
+        path = root / "skills" / name / "SKILL.md"
+        path.parent.mkdir(parents=True)
+        path.write_bytes(body.encode())
+        message = "Проверка парсера. Что уже проверено? "
+        reminder = "Последняя проверка прошла, файл изменился."
+        recall = Mock(return_value=reminder)
+        with patch.object(learning, "__file__", str(root / "plugins/tiit-learning/__init__.py")), \
+                patch.object(learning, "_history_helper", return_value={"recall": recall}):
+            learning.register(ctx)
+            select = hooks["pre_llm_call"]
+            with patch.object(learning, "_sync_graph") as sync:
+                for restriction in ("Не ищи в истории, не вызывай инструменты, не меняй файлы.",
+                                    "Без вызова инструментов.", "Не используй никаких инструментов.",
+                                    "Без инструментов", "Не открывай навыки.", "Не вызывай skill_view.",
+                                    "No tool calls.", "Don't use any tools.", "Without calling tools."):
+                    self.assertEqual(select(user_message=message + restriction), {"context": reminder}, restriction)
+                recall.return_value = ""
+                self.assertIsNone(select(user_message=message + "Никаких инструментов."))
+                sync.assert_not_called()
+            normal = select(user_message=message + "Не меняй файлы.")["context"]
+            self.assertIn(name, normal)
+            self.assertIn("Если пользователь допускает", normal)
+
+    def test_verification_hooks_load_only_installed_helper_and_record_failed_turns(self):
+        root, _, _ = self.local_hooks()
+        hooks, ctx = {}, Mock()
+        ctx.session_cwd.return_value = str(root)
+        ctx.register_hook.side_effect = hooks.__setitem__
+        module = root / "plugins/tiit-learning/__init__.py"
+        module.parent.mkdir(parents=True)
+        sibling = module.with_name("check_history.py")
+        sibling.write_text("def recall(*args): return ''\ndef record(*args): pass\n", encoding="utf-8")
+        name, _, body, _ = learning._build_skill(answer(0), learning.project_prefix(root), {0: "ok"})
+        path = root / "skills" / name / "SKILL.md"
+        path.parent.mkdir(parents=True)
+        path.write_bytes(body.encode())
+        recall, record = Mock(return_value="Напоминание о проверке."), Mock()
+        with patch.object(learning, "__file__", str(module)), patch.object(
+                learning.runpy, "run_path", return_value={"record": record, "recall": recall}) as loader:
+            learning.register(ctx)
+            select, review = hooks["pre_llm_call"], hooks["post_llm_call"]
+            self.assertIsNone(select(user_message="Геометрия станка"))
+            recall.assert_not_called()
+            self.assertIn("Напоминание", select(user_message="Проверка парсера")["context"])
+            args = recall.call_args.args
+            self.assertEqual(args[:3], (root, root, learning.project_prefix(root)[13:-1]))
+            self.assertEqual([s.name for s in args[3]], [name])
+            history = successful_history()
+            history[-1]["content"] = json.dumps({"exit_code": 1})
+            review(side_question_token=None, conversation_history=history, assistant_response="", session_id="case")
+            self.assertEqual(record.call_args.args, (*args, history, "case"))
+            ctx.side_question.assert_not_called()
+            recall.side_effect = RuntimeError("private")
+            record.side_effect = RuntimeError("private")
+            with self.assertLogs(learning.LOG, level="WARNING") as logs:
+                self.assertIn(name, select(user_message="Проверка парсера")["context"])
+                ctx.side_question.return_value = "null"
+                review(side_question_token="ok", conversation_history=successful_history(), assistant_response="done")
+            self.assertNotIn("private", str(logs.output))
+            ctx.side_question.assert_called_once()
+            loader.assert_called_once_with(str(sibling))
+        sibling.unlink()
+        # A hard link to an arbitrary workspace script is not an installed helper.
+        candidate = root / "check_history.py"
+        candidate.write_text("raise RuntimeError('must not be loaded')\n", encoding="utf-8")
+        sibling.hardlink_to(candidate)
+        with patch.object(learning, "__file__", str(module)), patch.object(learning.runpy, "run_path") as loader:
+            self.assertIsNone(learning._history_helper())
+            loader.assert_not_called()
+
     def test_automatic_skill_card_uses_safe_russian_fields_or_existing_summary(self):
         prefix = "tiit-learned-0123456789ab-"
         proposal = json.loads(answer(0))

@@ -238,6 +238,42 @@ try {
         New-Item -ItemType Directory -Path $directory -Force | Out-Null
     }
     $setupSource = [IO.File]::ReadAllText((Join-Path $repoRoot 'setup.ps1'))
+    # Exercise both the current and pre-0.10.0 recovery layouts. Extract
+    # only snapshot functions, never run installation against the real profile.
+    & {
+        $snapshotRoot = Join-Path $testRoot 'snapshot-fixture'
+        $testProfile = Join-Path $snapshotRoot 'tiit'
+        $journal = Join-Path $snapshotRoot '.tiit-update-pending'
+        $modulePath = Join-Path $testProfile 'plugins\tiit-learning\check_history.py'
+        [void][IO.Directory]::CreateDirectory((Split-Path -Parent $modulePath))
+        $snapshotScript = Join-Path $snapshotRoot 'snapshot.ps1'
+        $start = $setupSource.IndexOf('function Get-TiitUpdatePaths')
+        $end = $setupSource.IndexOf('function Update-TiitOwnedProfile')
+        [IO.File]::WriteAllText($snapshotScript, $setupSource.Substring($start, $end - $start), $utf8)
+        . $snapshotScript
+        Assert-True (@(Get-TiitUpdatePaths)[-1] -eq 'plugins\tiit-learning\check_history.py') 'Missing history rollback slot.'
+        New-TiitUpdateSnapshot $testProfile $journal
+        [IO.File]::WriteAllText($modulePath, 'partial install')
+        Restore-TiitUpdateSnapshot $testProfile $journal
+        Assert-True (!(Test-Path -LiteralPath $modulePath)) 'An interrupted installation left an untracked module.'
+        [IO.File]::WriteAllText($modulePath, 'original')
+        New-TiitUpdateSnapshot $testProfile $journal
+        [IO.File]::WriteAllText($modulePath, 'replacement')
+        Restore-TiitUpdateSnapshot $testProfile $journal
+        Assert-True ([IO.File]::ReadAllText($modulePath) -eq 'original') 'An update lost the prior history helper.'
+        $oldSoul = Join-Path $testProfile 'SOUL.md'
+        [IO.File]::WriteAllText($oldSoul, 'old')
+        New-TiitUpdateSnapshot $testProfile $journal
+        $receiptPath = Join-Path $journal 'receipt.json'
+        $receipt = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($receiptPath))
+        $receipt.PSObject.Properties.Remove('layout')
+        $receipt.files = @($receipt.files[0..8])
+        Remove-Item -LiteralPath (Join-Path $journal '9') -Force
+        [IO.File]::WriteAllText($receiptPath, ($receipt | ConvertTo-Json -Compress))
+        [IO.File]::WriteAllText($oldSoul, 'partial')
+        Restore-TiitUpdateSnapshot $testProfile $journal
+        Assert-True ([IO.File]::ReadAllText($oldSoul) -eq 'old' -and [IO.File]::ReadAllText($modulePath) -eq 'original') 'Legacy snapshot was not restored safely.'
+    }
     $isolationCheck = @'
 $fixtureCommand = (Get-Command hermes -CommandType Application | Select-Object -First 1).Source
 if ($fixtureCommand -ine (Join-Path (Split-Path -Parent $PSScriptRoot) 'fixture bin\hermes.cmd')) { throw "Fixture Hermes was not selected: $fixtureCommand" }

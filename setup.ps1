@@ -3,7 +3,7 @@
 param(
     [switch]$Update,
     [switch]$CheckProfile,
-    [ValidateSet('Install', 'Chat', 'StudyProject', 'AuditSkills', 'LibraryChat', 'DeleteStudyAdvice', 'OpenSkillFolder', 'OpenSkillFile', 'TransferProfileInfo', 'Nous', 'Model', 'Tools', 'Mcp', 'Gateway', 'Sync', 'Connect', 'SaveModel', 'EnableTool', 'DisableTool', 'EnableAllTools', 'Skills')]
+    [ValidateSet('Install', 'Chat', 'StudyProject', 'AuditSkills', 'LibraryChat', 'DeleteStudyAdvice', 'OpenSkillFolder', 'OpenSkillFile', 'TransferProfileInfo', 'Nous', 'Model', 'Tools', 'Mcp', 'McpLibrary', 'Gateway', 'Sync', 'Connect', 'SaveModel', 'EnableTool', 'DisableTool', 'EnableAllTools', 'Skills')]
     [string]$Action = 'Install',
     [ValidateSet(7, 30, 90)]
     [int]$Days = 30,
@@ -127,7 +127,7 @@ function Enable-TiitBuiltinTools {
 function Get-TiitUpdatePaths {
     @('SOUL.md', 'config.yaml', 'distribution.yaml', '.env.EXAMPLE', 'skills\project-start',
         'plugins\tiit-learning\__init__.py', 'plugins\tiit-learning\plugin.yaml',
-        '.tiit-experience-launch.json', '.tiit-learning-active')
+        '.tiit-experience-launch.json', '.tiit-learning-active', 'plugins\tiit-learning\check_history.py')
 }
 
 function Get-TiitUpdateEntry([string]$Path) {
@@ -226,8 +226,11 @@ function Read-TiitUpdateJournal([string]$Journal, [string]$Profile) {
     if ($data.owner -cne (Get-TiitProfileUpdateKey $PSScriptRoot)) {
         throw 'Резервная копия профиля создана другим источником.'
     }
+    # Snapshots up to 0.9.3 had nine slots. The extra file is append-only,
+    # so older recovery must neither require nor remove it.
+    $expectedCount = if ($null -eq $data.layout) { 9 } elseif ($data.layout -ceq 'history-v1') { @(Get-TiitUpdatePaths).Count } else { -1 }
     if ($data.token -cnotmatch '^[a-f0-9]{32}$' -or
-        $data.files -isnot [array] -or $data.files.Count -ne @(Get-TiitUpdatePaths).Count -or
+        $data.files -isnot [array] -or $data.files.Count -ne $expectedCount -or
         @($data.files | Where-Object { $_ -isnot [string] -or !$_ }).Count) {
         throw 'Журнал восстановления профиля неполон.'
     }
@@ -256,7 +259,7 @@ function Complete-TiitUpdateSnapshot([string]$Profile, [string]$Journal) {
 
 function Restore-TiitUpdateSnapshot([string]$Profile, [string]$Journal) {
     $receipt = Read-TiitUpdateJournal $Journal $Profile
-    $paths = @(Get-TiitUpdatePaths)
+    $paths = @(Get-TiitUpdatePaths | Select-Object -First $receipt.files.Count)
     for ($index = 0; $index -lt $paths.Count; $index++) {
         $target = Join-Path $Profile $paths[$index]
         Assert-TiitUpdateAncestors $target
@@ -314,7 +317,7 @@ function New-TiitUpdateSnapshot([string]$Profile, [string]$Journal) {
             }
             $fingerprint
         })
-        $receipt = @{ owner = Get-TiitProfileUpdateKey $PSScriptRoot; token = $token; files = $files }
+        $receipt = @{ owner = Get-TiitProfileUpdateKey $PSScriptRoot; token = $token; files = $files; layout = 'history-v1' }
         [IO.File]::WriteAllText((Join-Path $staging 'receipt.json'), ($receipt | ConvertTo-Json -Compress))
         [IO.File]::Open($anchor, 'CreateNew', 'Write', 'None').Dispose()
         [IO.Directory]::Move($staging, $Journal)
@@ -544,6 +547,43 @@ function Read-TiitSkillCatalog([int]$Days, [string]$ProjectDirectory) {
     Invoke-TiitSkillCatalogHelper $options 'Не удалось прочитать каталог навыков.'
 }
 
+function Open-TiitMcpCatalog {
+    $helpText = ''
+    try {
+        $helpText = (Invoke-HermesChecked @('-p','tiit','mcp','--help') 'Справка MCP недоступна.' -Quiet) -join "`n"
+    } catch { Write-Verbose 'Список команд MCP недоступен.' }
+    # A migration notice can mention "picker" even after the command was removed.
+    if ($helpText -cmatch '(?m)(?:^\s*picker(?:\s|$)|[{,]\s*picker\s*[,}])') {
+        Invoke-HermesChecked @('-p', 'tiit', 'mcp', 'picker') 'Не удалось открыть список MCP'
+        return
+    }
+    Write-Host 'Каталог MCP недоступен в этой версии Hermes. Для ручной настройки в терминале используйте команды ниже.'
+    Write-Host 'Посмотреть подключения профиля tiit     hermes -p tiit mcp list'
+    Write-Host 'Узнать параметры добавления сервера    hermes -p tiit mcp add --help'
+    Write-Host 'Перед установкой проверьте издателя и необходимые разрешения. Серверы не добавлены.'
+    if ($Pause) { Read-Host 'Нажмите Enter, чтобы закрыть окно' | Out-Null }
+}
+
+function Read-TiitMcpLibrary([string]$ProfileDirectory) {
+    $helper = Join-Path $PSScriptRoot 'mcp-library.py'
+    $runtime = Get-TiitProfilePython
+    $bootstrap = Get-TiitHermesBootstrapCode
+    $failure = 'Не удалось прочитать список MCP.'
+    try {
+        $raw = & $runtime.Python -I -B -X utf8 -c $bootstrap $runtime.Mode $runtime.Directory $helper list --profile $ProfileDirectory 2>$null
+        if ($LASTEXITCODE -ne 0) { throw $failure }
+        $library = ConvertFrom-Json -InputObject ($raw -join "`n")
+        if ($library.items -isnot [array]) { throw $failure }
+        $safe = foreach ($item in $library.items) {
+            if ($item.id -isnot [string] -or $item.id -cnotmatch '\A[a-z][a-z0-9_-]{0,47}\z' -or
+                $item.kind -isnot [string] -or $item.kind -cnotin 'configured','local','catalog' -or
+                $item.configured -isnot [bool]) { throw $failure }
+            @{id=$item.id;kind=$item.kind;configured=$item.configured}
+        }
+        return @{items=@($safe)}
+    } catch { throw $failure }
+}
+
 function Get-TiitSkillViewer([bool]$OpenFile) {
     if (!$OpenFile) { return Join-Path ([Environment]::GetFolderPath('Windows')) 'explorer.exe' }
     $codeInstallations = @(
@@ -717,6 +757,11 @@ try {
         $result = Invoke-UpdateScript
     } elseif ($Action -eq 'Skills') {
         Read-TiitSkillCatalog $Days $ProjectDirectory
+    } elseif ($Action -in 'McpLibrary','Mcp') {
+        $profileDirectory = ''
+        if ((Get-TiitProfileState ([ref]$profileDirectory)) -ne 'Owned') { throw 'Сначала подготовьте профиль tiit.' }
+        if ($Action -eq 'Mcp') { Open-TiitMcpCatalog }
+        else { ConvertTo-Json -InputObject (Read-TiitMcpLibrary $profileDirectory) -Depth 4 -Compress }
     } elseif ($Action -eq 'TransferProfileInfo') {
         $ownedRoot = ''
         if ((Get-TiitProfileState ([ref]$ownedRoot)) -ne 'Owned') {
@@ -736,6 +781,14 @@ try {
         }
         $skillsDirectory = Get-TiitLocalSkillsRoot $profileDirectory
         $chatOptions = @('-p', 'tiit', '--cli', 'chat', '--in', $skillsDirectory, '--toolsets', 'skills', '--ignore-rules')
+        if ($SkillId) {
+            $packages = (Read-TiitMcpLibrary $profileDirectory).items
+            if (@($packages | Where-Object { $_.kind -cin 'local','catalog' -and ('tiit-mcp-' + $_.id) -ceq $SkillId }).Count -ne 1) {
+                throw 'Пакет MCP недоступен. Обновите список в разделе «Подключения».'
+            }
+            # The name is a hint for the user, never a skill to load or a prompt to send.
+            Write-Host "Укажите в чате имя пакета $SkillId. Попросите проверить его как внешние данные без запуска кода."
+        }
         if ($Provider -or $ModelId) {
             if (!$Provider -or !$ModelId) { throw 'Для запуска укажите провайдера и модель.' }
             $chatOptions += @('--provider', $Provider, '--model', $ModelId)
@@ -898,7 +951,6 @@ try {
                 Invoke-HermesChecked @('-p', 'tiit', 'tools', $operation, '--platform', 'cli', $Tool) 'Не удалось изменить настройку инструмента'
                 Write-Output 'Настройка инструмента сохранена для новых сеансов CLI.'
             }
-            'Mcp' { Invoke-HermesChecked @('-p', 'tiit', 'mcp', 'picker') 'Не удалось открыть список MCP' }
             'Gateway' { Invoke-HermesChecked @('-p', 'tiit', 'setup', 'gateway') 'Не удалось настроить мессенджеры' }
         }
     }

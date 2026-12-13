@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import re
+import runpy
 import sqlite3
 import subprocess
 import tempfile
@@ -44,8 +45,24 @@ GRAPH_SCHEMA = (
     "CREATE TABLE IF NOT EXISTS graph_verified (project_id TEXT, skill_key TEXT REFERENCES graph_skills ON DELETE CASCADE, "
     "revision TEXT NOT NULL, check_key TEXT, PRIMARY KEY (project_id, skill_key, check_key))",
 )
-SEARCH_STOP = {"прове", "проек", "работ", "нужно", "созда", "измени", "найти", "using", "proje", "check", "verif"}
+SEARCH_STOP = {
+    "прове", "проек", "работ", "нужно", "нужен", "нужна", "нужны", "созда", "измен", "найти",
+    "когда", "какой", "какие", "какая", "каком", "какую", "котор", "после", "будет", "если",
+    "чтобы", "можно", "может", "меня", "один", "одна", "такой", "этого", "сдела", "пожал",
+    "хочу", "есть", "новый", "новую", "новые", "новог", "agent", "агент",
+    "using", "proje", "check", "verif", "when", "this", "that", "with", "from", "what", "have",
+}
 PRODUCT_TERMS = {"@inventor", "@autocad"}
+NO_TOOL_REQUEST = re.compile(
+    r"\b(?:не\s+(?:вызыва\w*|использу\w*|запуска\w*|применя\w*|открыва\w*|чита\w*)"
+    r"|без(?:\s+(?:вызов\w*|использования))?|никаких)"
+    r"\s+(?:(?:никаки\w*|люб\w*|внешн\w*|дополнительн\w*|други\w*)\s+)?"
+    r"(?:инструмент\w*|навык\w*|skill_view|tools?)\b"
+    r"|\b(?:no|without|(?:(?:do\s+not|don['’]t|never)\s+(?:use|call|invoke|run)))"
+    r"\s+(?:(?:using|calling|invoking)\s+)?(?:(?:any|external)\s+)?(?:tools?|skill_view)\b",
+    re.I,
+)
+FILE_REFERENCE = re.compile(r"(?<![\w.-])[\w.-]{1,140}\.[a-z][a-z0-9]{0,9}(?![\w-]|\.[\w-])", re.I)
 CHECK_COMMAND = re.compile(
     r"^(?:(?:py|python3?|uv\s+run\s+python)\s+-m\s+(?:pytest|unittest)\b|"
     r"(?:uv\s+run\s+)?pytest\b|npm\s+(?:run\s+)?test\b|"
@@ -127,6 +144,10 @@ class Skill:
     scope: str
     revision: str
     content: str
+    card_terms: frozenset = frozenset()
+    condition_terms: frozenset = frozenset()
+    instruction_terms: frozenset = frozenset()
+    filenames: frozenset = frozenset()
 
 
 def _digest(data):
@@ -368,7 +389,8 @@ def _library(skills):
         title = _safe_text(fields.get("title"), 90) or description[:80]
         category = _safe_text(fields.get("category"), 90) or DEFAULT_CATEGORY
         scope = "portable" if fields.get("scope") == "portable" else "project"
-        result.append(Skill(name, match[1], match[2], title, category, description, scope, _digest(data), data.decode("utf-8")))
+        result.append(Skill(name, match[1], match[2], title, category, description, scope, _digest(data), data.decode("utf-8"),
+                            *_search_features(root, data, fields)))
     return result
 
 
@@ -412,7 +434,8 @@ def _personal_library(skills, managed):
         title = _safe_text(fields.get("title") or fields.get("name"), 90) or root.name.replace("-", " ")
         category = _safe_text(fields.get("category"), 90) or " ".join(relative.parts[:-1]).replace("-", " ")
         description = _safe_text(fields.get("description"), 180) or ""
-        result.append(Skill(locator, project_id, root.name, title, category, description, scope, _digest(data), ""))
+        result.append(Skill(locator, project_id, root.name, title, category, description, scope, _digest(data), "",
+                            *_search_features(root, data, fields)))
     return result
 
 
@@ -552,7 +575,7 @@ def _graph_weights(profile, project_id):
 
 
 def _terms(text):
-    words = re.findall(r"[^\W\d_]{3,}", text.casefold())
+    words = re.findall(r"[^\W\d_]{3,}", text.casefold().replace("ё", "е"))
     result = set()
     for word in words:
         if word.startswith(("inventor", "инвентор", "инвэнтор")):
@@ -561,39 +584,78 @@ def _terms(text):
             result.add("@autocad")
         elif word in {"cad", "сапр", "кад"}:
             result.add("@cad")
-        elif len(word) >= 4:
+        elif word.startswith(("файл", "счет", "чаты", "чатов", "чату")):
+            result.add(word[:3] if word.startswith("чат") else word[:4])
+        elif len(word) >= 4 or word in {"pdf", "ssh", "max", "sql", "чат"}:
             result.add(word[:5])
     return result - SEARCH_STOP
 
 
+def _filenames(text):
+    for match in FILE_REFERENCE.finditer(text):
+        name = match[0].casefold()
+        if name not in ("skill.md", "readme.md", "agents.md") and not OPAQUE.search(name):
+            yield name
+
+
+def _search_features(root, data, fields):
+    """Local search only. Never put card prose, file names or ordinary skill bodies into prompts."""
+    normalized = data.removeprefix(b"\xef\xbb\xbf").replace(b"\r\n", b"\n")
+    texts = [_card_text(fields.get("card_" + key)) for key in ("when", "action", "result")]
+    conditions = texts[0] or ""
+    # A partial prefix of a large instruction is never authoritative for a card hash.
+    if len(data) <= 32768:
+        card = _json(_local_bytes(root / "references" / "tiit-card.ru.json", 8192))
+        if isinstance(card, dict) and card.get("sha256") == _digest(normalized):
+            values = [_card_text(card.get(key)) for key in ("title", "when", "action", "result")]
+            if all(values) and len(values[0]) <= 90:
+                texts = values
+                conditions = " ".join(values[:2])
+    card_terms = _terms(" ".join(value for value in texts if value))
+    body = normalized.partition(b"\n---\n")[2].decode("utf-8", errors="ignore")
+    safe = "\n".join(OPAQUE.sub(" ", PRIVATE.sub(" ", line)) for line in body.splitlines()
+                     if len(line) <= 2048 and not RAW_LOG.search(line))
+    return (frozenset(card_terms), frozenset(_terms(conditions)), frozenset(_terms(safe)),
+            frozenset(_filenames(safe)))
+
+
 def _rank(library, text):
     query = _terms(text)
-    if not query:
+    files = set(_filenames(text))
+    if not query and not files:
         return []
     features = [
-        (_terms(skill.category), _terms(f"{skill.title} {skill.purpose} {skill.description}"))
+        (_terms(skill.category) | _terms(f"{skill.title} {skill.purpose} {skill.description}"),
+         skill.card_terms, skill.instruction_terms)
         for skill in library
     ]
     frequency = {
-        word: sum(word in category or word in details for category, details in features)
+        word: sum(word in primary or word in card or word in body for primary, card, body in features)
         for word in query
     }
+    # Common names of the project or product help disambiguate, but are not a task.
+    common = {word for word, count in frequency.items() if len(library) >= 4 and count >= len(library) * 0.65}
+    meaningful = query - PRODUCT_TERMS - common
+    unique_files = {name for name in files if sum(name in skill.filenames for skill in library) == 1}
     ranked = []
-    for skill, (category, details) in zip(library, features):
+    for skill, (primary, card, body) in zip(library, features):
         requested_products = query & PRODUCT_TERMS
-        skill_products = (category | details) & PRODUCT_TERMS
+        skill_products = (primary | card) & PRODUCT_TERMS
         if requested_products and skill_products and not requested_products & skill_products:
             continue
-        hits = query & (category | details)
-        # Ordinary descriptions are broad. A shared isolated word is weak evidence
-        # unless the user names a short skill title or its identifier directly.
-        exact = not skill.content and query in (_terms(skill.title), _terms(skill.purpose))
-        if not skill.content and len(hits) < 2 and not exact:
+        direct = bool(unique_files & skill.filenames)
+        hits = meaningful & (primary | card | body)
+        exact = bool(meaningful) and query in (_terms(skill.title), _terms(skill.purpose))
+        # Instructions corroborate a match. An incidental word deep in the body is insufficient.
+        if not direct and not exact and not (skill.content and hits & primary) and (
+                len(hits) < 2 or not (hits & primary or hits & skill.condition_terms or len(hits & card) >= 2)):
             continue
-        score = sum(
-            4 if word in PRODUCT_TERMS else (3 if word in category else 2) / frequency[word]
-            for word in hits
-        )
+        score = sum((3 if word in primary else 3.5 if word in skill.condition_terms else 1.6 if word in card else 1)
+                    / frequency[word] ** 0.5 for word in hits)
+        if requested_products & skill_products:
+            score += 0.5
+        if direct:
+            score += 12
         ranked.append((max(score, 2) if exact else score, skill))
     return sorted(ranked, key=lambda row: (-row[0], row[1].name))
 
@@ -724,6 +786,9 @@ def _review_context(library, personal_skills, prefix, evidence, query_text, view
     labels = "\nПредметные категории: " + (", ".join(categories) or "нет")[:320]
     prompt = base + allowed + labels + readonly + (", ".join(other) or "нет")[:130] + personal
     ranked = [skill for _, skill in _rank(applicable, query_text)]
+    # The user may have named a skill explicitly and then replied with only a confirmation.
+    matched = {skill.name for skill in ranked}
+    ranked.extend(skill for skill in applicable if skill.name in viewed and skill.name not in matched)
     ranked.sort(key=lambda skill: skill.name not in viewed)
     remaining = 3970 - len(prompt)
     for skill in ranked:
@@ -991,11 +1056,26 @@ def _queue_sync(profile):
         LOG.warning("TIIT could not queue private experience sync.")
 
 
+def _history_helper():
+    """Load only the adjacent installed helper, once per registration, never from the workspace."""
+    path = Path(__file__).absolute().with_name("check_history.py")
+    try:
+        if not _safe_path(path) or not path.is_file() or path.stat().st_nlink != 1:
+            return None
+        module = runpy.run_path(str(path))
+        if callable(module.get("recall")) and callable(module.get("record")):
+            return module
+    except Exception:
+        LOG.warning("TIIT verification history unavailable.")
+    return None
+
+
 def register(ctx):
     if os.environ.get("TIIT_LEARNING_OFF") == "1":
         return
     profile = Path(__file__).absolute().parents[2]
     skills = profile / "skills"
+    history_helper = _history_helper()
     local_claims = {}
     claim_lock = Lock()
 
@@ -1045,33 +1125,42 @@ def register(ctx):
         except (OSError, ValueError):
             LOG.warning("TIIT skipped skill selection because the local library could not be read.")
             return
+        no_tools = NO_TOOL_REQUEST.search(user_message)
         weights = {}
+        project_id = prefix.removeprefix("tiit-learned-").removesuffix("-")
         try:
-            if _sync_graph(profile, library) and matches:
-                project_id = prefix.removeprefix("tiit-learned-").removesuffix("-")
+            if (no_tools or _sync_graph(profile, library)) and matches:
                 weights = _graph_weights(profile, project_id)
         except (OSError, ValueError, sqlite3.Error):
             pass
         if not matches or matches[0][0] < 2:
             return
-        cutoff = max(2, matches[0][0] * 0.65)
+        cutoff = max(2, matches[0][0] * 0.75)
         eligible = [(score, skill) for score, skill in matches if score >= cutoff]
         eligible.sort(key=lambda row: -(row[0] + weights.get(_graph_key(row[1].name), 0)))
+        selected = [skill for _, skill in eligible[:2]]
         names = [
             f"{skill.name} (ревизия {skill.revision[:12]})" if skill.content else skill.name
-            for _, skill in eligible[:2]
+            for skill in selected
         ]
-        return {
-            "context": "Возможные навыки TIIT: " + ", ".join(names)
-            + ". Прочитай подходящий через skill_view, передав указанный идентификатор без ревизии. Проверь применимость к текущей задаче."
-        }
+        hints = []
+        if not no_tools:
+            hints.append(
+                "Возможные навыки TIIT: " + ", ".join(names)
+                + ". Если пользователь допускает вызовы инструментов и нужен текст навыка, "
+                "его можно прочитать через skill_view по идентификатору без ревизии."
+            )
+        if history_helper:
+            try:
+                reminder = history_helper["recall"](profile, cwd, project_id, selected)
+                if isinstance(reminder, str) and reminder:
+                    hints.append(reminder[:1200])
+            except Exception:
+                LOG.warning("TIIT skipped the verification reminder.")
+        return {"context": "\n".join(hints)} if hints else None
 
     def review_turn(*, side_question_token, conversation_history, assistant_response, platform=None,
                     session_id=None, turn_id=None, **_):
-        if not assistant_response:
-            return
-        items = list(current_evidence(conversation_history).items())[-5:]
-        evidence = {n: description for n, (_, description) in enumerate(items)}
         if not _safe_path(skills):
             LOG.info("TIIT learning skipped: unsafe skill root.")
             return
@@ -1081,6 +1170,18 @@ def register(ctx):
                 LOG.info("TIIT learning skipped: no lease or local session workspace.")
                 return
             prefix = project_prefix(cwd)
+            if history_helper:
+                try:
+                    project_id = prefix.removeprefix("tiit-learned-").removesuffix("-")
+                    managed = _library(skills)
+                    applicable = _applicable(managed + _personal_library(skills, managed), prefix)
+                    history_helper["record"](profile, cwd, project_id, applicable, conversation_history, session_id)
+                except Exception:
+                    LOG.warning("TIIT skipped recording verification history.")
+            if not assistant_response:
+                return
+            items = list(current_evidence(conversation_history).items())[-5:]
+            evidence = {n: description for n, (_, description) in enumerate(items)}
             try:
                 _graph_applications(profile, prefix, conversation_history, items, assistant_response, session_id)
             except (OSError, ValueError, sqlite3.Error):

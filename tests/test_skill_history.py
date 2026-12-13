@@ -93,7 +93,9 @@ class SkillHistoryTests(unittest.TestCase):
         self.assertEqual([event["after_write"] for event in activity["skill_reads"]], [False, True, False])
         self.assertIsNone(activity["skill_reads"][2]["title"])
         self.assertEqual(activity["skill_reads"][0]["title"], "Проверка сборки")
-        self.assertEqual(activity["checks"], [{"kind": "javascript-syntax", "count": 2}])
+        # Quality is session-wide, even for the initial command before skill_view.
+        self.assertEqual(activity["checks"], [{"kind": "javascript-syntax", "count": 3}])
+        self.assertEqual(activity["unconfirmed_checks"], [{"kind": "test", "count": 1}])
         self.assertEqual(activity["git_status_reads"], 1)
         serialized = json.dumps(data, ensure_ascii=False)
         for forbidden in (CANARY, str(self.project), "first.js", "check.py", "another-project", "call_", "uid_", "selected"):
@@ -121,6 +123,7 @@ class SkillHistoryTests(unittest.TestCase):
         self.action("skill_manage", {"action": "patch", "name": "assembly"}, {"success": True})
         activity, = self.read()["sessions"]
         self.assertEqual(activity["checks"], [])
+        self.assertEqual(activity["failed_checks"], [{"kind": "test", "count": 2}])
         self.assertEqual(activity["git_status_reads"], 0)
         self.assertEqual(activity["writes"], [{"title": "Проверка сборки", "action": "updated"}])
 
@@ -140,7 +143,7 @@ class SkillHistoryTests(unittest.TestCase):
         self.conn.commit()
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.execute("PRAGMA wal_autocheckpoint=0")
-        self.action("terminal", {"command": "pytest"}, {"exit_code": 0}, session="ordinary")
+        self.action("terminal", {"command": "pytest"}, {"exit_code": 0, "output": "3 passed"}, session="ordinary")
         self.conn.commit()
         wal = self.db.with_name("state.db-wal")
         before = {path: path.read_bytes() for path in (self.db, wal)}
@@ -148,6 +151,81 @@ class SkillHistoryTests(unittest.TestCase):
         self.assertEqual(activity["checks"], [{"kind": "test", "count": 1}])
         self.assertEqual(len(activity["skill_reads"]), 1)
         self.assertEqual(before, {path: path.read_bytes() for path in before})
+
+    def test_latest_meaningful_session_needs_no_skill_and_no_raw_logs(self):
+        self.view()
+        for session in ("t-checks", "u-status", "v-empty"):
+            self.add_session(session, self.project)
+        self.action("terminal", {"command": "git status --short"}, {"exit_code": 0}, session="u-status")
+        for command, output in (
+            ("pytest", "2 passed in 0.20s"),
+            ("python -m unittest discover", "Ran 2 tests in 0.3s\n\nOK"),
+            ("pytest", "1 failed, 2 passed"),
+            ("pytest", "no tests ran"),
+            ("pytest", ""),
+            ("python -m unittest discover", "Ran 0 tests in 0.1s\n\nOK"),
+            ("python -m py_compile example.py", ""),
+            ("node --check example.js", ""),
+            ("pytest --collect-only", "2 passed"),
+        ):
+            self.action("terminal", {"command": command}, {"exit_code": 0, "output": CANARY + "\n" + output}, session="t-checks")
+        recent, older = self.read()["sessions"]
+        self.assertTrue(older["skill_reads"])
+        self.assertEqual(recent["checks"], [
+            {"kind": "javascript-syntax", "count": 1}, {"kind": "python-syntax", "count": 1},
+            {"kind": "test", "count": 2}])
+        self.assertEqual(recent["failed_checks"], [{"kind": "test", "count": 1}])
+        self.assertEqual(recent["unconfirmed_checks"], [{"kind": "test", "count": 3}])
+        for value in (CANARY, "example", "pytest", "passed", "unittest"):
+            self.assertNotIn(value, json.dumps(recent))
+
+    def test_history_requires_paired_project_bound_receipts(self):
+        passed = {"exit_code": 0, "output": "3 passed"}
+        self.action("terminal", {"command": "pytest"}, passed, wrong_uid=True)
+        self.action("terminal", {"command": "pytest", "workdir": str(self.profile)}, passed)
+        self.action("terminal", {"command": "pytest", "background": True}, passed)
+        self.action("terminal", {"command": "node --check ../other.js"}, passed)
+        for extra in ({"timed_out": True}, {"cwd_fallback": True}, {"exit_code": False}, {"status": "running"}):
+            self.action("terminal", {"command": "pytest"}, passed | extra)
+        native = {"kind": "verify", "status": "passed", "canonical_command": "make verify"}
+        self.action("terminal", {"command": "echo example"}, passed | {"verification_evidence": native})
+        self.action("read_file", {"path": str(self.profile / CANARY)}, {"content": CANARY, "total_lines": 1})
+        self.assertEqual(self.read()["status"], "empty")
+        self.action("terminal", {"command": "make verify"}, {"exit_code": 0, "verification_evidence": native})
+        self.action("terminal", {"command": "pytest && pytest"}, passed)
+        self.action("terminal", {"command": "pytest && git status"}, passed | {"exit_code": 1})
+        row, = self.read()["sessions"]
+        self.assertEqual(row["checks"], [{"kind": "verification", "count": 1}])
+        self.assertEqual(row["failed_checks"], [{"kind": "chain", "count": 1}])
+        self.assertEqual(row["unconfirmed_checks"], [{"kind": "chain", "count": 1}])
+
+    def test_only_checks_started_after_confirmed_project_edits_are_current(self):
+        change = {"files_modified": [str(self.project / CANARY)], "success": True}
+        self.action("terminal", {"command": "pytest"}, {"exit_code": 0, "output": "3 passed"})
+        for extra in ({"success": False}, {"no_change": True}, {"staged": True},
+                      {"files_modified": [str(self.profile / CANARY)]}):
+            self.action("patch", {}, change | extra)
+        row, = self.read()["sessions"]
+        self.assertEqual((row["files_changed"], row["checks_since_edit"]), (0, ["test"]))
+        self.action("write_file", {}, change | {"bytes_written": 10})
+        self.action("patch", {}, change | {"files_created": [str(self.project / "more.txt")]})
+        self.action("terminal", {"command": "pytest"}, {"exit_code": 0, "output": "2 passed"})
+        # Start the test before the patch finishes, then receive the test result.
+        self.conn.execute("UPDATE messages SET id=100 WHERE id=(SELECT max(id)-2 FROM messages)")
+        self.conn.execute("UPDATE messages SET id=101 WHERE id=(SELECT max(id) FROM messages WHERE id<100)")
+        row, = self.read()["sessions"]
+        self.assertEqual((row["files_changed"], row["checks_since_edit"]), (2, []))
+        self.action("terminal", {"command": "node --check file.js"}, {"exit_code": 0})
+        row, = self.read()["sessions"]
+        self.assertEqual(row["checks_since_edit"], ["javascript-syntax"])
+        self.assertNotIn(CANARY, json.dumps(row))
+
+    def test_long_history_inspects_the_latest_results(self):
+        self.conn.executemany("INSERT INTO messages(session_id,role,tool_calls) VALUES ('selected','assistant',?)",
+                              [("[]",)] * 2401)
+        self.action("terminal", {"command": "pytest"}, {"exit_code": 1})
+        row, = self.read()["sessions"]
+        self.assertEqual(row["failed_checks"], [{"kind": "test", "count": 1}])
 
     def test_missing_project_and_legacy_database_are_distinct(self):
         self.assertEqual(READ_HISTORY(self.profile, None, None, [])["status"], "no-project")

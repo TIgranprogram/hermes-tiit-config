@@ -2505,20 +2505,192 @@ $form.Add_FormClosing({
     }
 })
 
-$connectionsLayout = New-PanelGrid @(-100) @(99, 10, 99, 10, 109)
+function Show-PanelMcpList($Library) {
+    $mcpChoice.Items.Clear()
+    $mcpChoice.Enabled = $false
+    $mcpDiscuss.Enabled = $false
+    $mcpNote.Text = 'Не удалось прочитать список. Проверьте подготовку профиля в настройках.'
+    if ($Library.items -isnot [array]) { return }
+    $rows = foreach ($entry in $Library.items) {
+        if ($entry.id -isnot [string] -or $entry.id -cnotmatch '\A[a-z][a-z0-9_-]{0,47}\z' -or
+            $entry.configured -isnot [bool] -or $entry.kind -isnot [string] -or
+            $entry.kind -cnotin 'configured','local','catalog') { return }
+        $state = if ($entry.configured) { 'в настройках' } else { 'нет в настройках' }
+        [pscustomobject]@{Label=($entry.id + ' · ' + $state);Id=$entry.id;Kind=$entry.kind;Configured=$entry.configured}
+    }
+    if (!$rows) {
+        $mcpNote.Text = 'Записей и пакетов пока нет. Откройте каталог MCP или синхронизируйте опыт.'
+        return
+    }
+    $mcpChoice.Items.AddRange(@($rows))
+    $mcpChoice.Enabled = $true
+    $mcpChoice.SelectedIndex = 0
+}
+
+function Start-PanelMcpList {
+    if ($mcpState.Process) { return }
+    Show-PanelMcpList $null
+    if ($transferState.Busy -or $prepareState.Process -or $updateState.Running) {
+        $mcpNote.Text = 'Дождитесь окончания переноса, подготовки или обновления профиля.'
+        return
+    }
+    try {
+        $info = New-Object Diagnostics.ProcessStartInfo
+        $info.FileName = Get-PanelPowerShellPath
+        $info.Arguments = ConvertTo-PanelCommandLine @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+            '-File', $setupScriptPath, '-Action', 'McpLibrary')
+        $info.WorkingDirectory = $panelDirectory
+        $info.UseShellExecute = $false
+        $info.CreateNoWindow = $true
+        $info.RedirectStandardOutput = $true
+        $info.RedirectStandardError = $true
+        $info.StandardOutputEncoding = $utf8
+        $mcpState.Process = [Diagnostics.Process]::Start($info)
+        $mcpState.Output = $mcpState.Process.StandardOutput.ReadToEndAsync()
+        $mcpState.Errors = $mcpState.Process.StandardError.ReadToEndAsync()
+        $mcpState.Started = [DateTime]::UtcNow
+        $mcpRefresh.Enabled = $false
+        $mcpNote.Text = 'Читаю настройки и пакеты на этом ПК…'
+        $mcpState.Watch.Start()
+    } catch {
+        if ($mcpState.Process) { $mcpState.Process.Dispose(); $mcpState.Process = $null }
+        $mcpRefresh.Enabled = $true
+        Show-PanelMcpList $null
+    }
+}
+
+$mcpState = @{Watch=(New-Object Windows.Forms.Timer);Process=$null}
+$mcpState.Watch.Interval = 200
+$mcpState.Watch.Add_Tick({
+    $process = $mcpState.Process
+    if (!$process) { return }
+    $ready = $process.HasExited -and $mcpState.Output.IsCompleted -and $mcpState.Errors.IsCompleted
+    if (!$ready -and ([DateTime]::UtcNow - $mcpState.Started).TotalSeconds -lt 45) { return }
+    $mcpState.Watch.Stop()
+    try {
+        if (!$ready) { if (!$process.HasExited) { $process.Kill() }; Show-PanelMcpList $null }
+        elseif ($process.ExitCode -eq 0) { Show-PanelMcpList (ConvertFrom-Json -InputObject $mcpState.Output.Result -ErrorAction Stop) }
+        else { Show-PanelMcpList $null }
+    } catch { Show-PanelMcpList $null }
+    finally {
+        $process.Dispose()
+        $mcpState.Process = $mcpState.Output = $mcpState.Errors = $null
+        $mcpRefresh.Enabled = $true
+    }
+})
+
+$webSitesFile = Join-Path $localAppData 'Hermes-TIIT\web-sites.json'
+
+function Get-PanelWebOrigin([string]$Address) {
+    $value = $Address.Trim().ToLowerInvariant()
+    if ($value.Length -gt 262 -or $value -cnotmatch '\Ahttps://(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,61}[a-z0-9]/?\z') { return }
+    $uri = [uri]$value
+    if ($uri.HostNameType -eq 'Dns' -and !$uri.IsLoopback -and $uri.Host.Length -le 253) {
+        return 'https://' + $uri.Host
+    }
+}
+
+function Read-PanelWebSites {
+    $directory = [IO.DirectoryInfo]::new([IO.Path]::GetDirectoryName($webSitesFile))
+    if (!$directory.Exists) { return }
+    if ($directory.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Invalid folder.' }
+    if (![IO.File]::Exists($webSitesFile)) { return }
+    $file = Get-Item -LiteralPath $webSitesFile -Force -ErrorAction Stop
+    if ($file.Length -gt 131072 -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Invalid file.' }
+    $text = [IO.File]::ReadAllText($webSitesFile).Trim()
+    if (!$text.StartsWith('[') -or !$text.EndsWith(']')) { throw 'Invalid list.' }
+    $seen = @{}
+    foreach ($row in (ConvertFrom-Json -InputObject $text -ErrorAction Stop)) {
+        if ($row.origin -isnot [string] -or (Get-PanelWebOrigin $row.origin) -cne $row.origin -or $seen[$row.origin]) {
+            throw 'Invalid site.'
+        }
+        $seen[$row.origin] = $true
+        $date = $row.verified
+        if ($date -is [datetime]) { $date = $date.ToUniversalTime().ToString('o') }
+        if ($date -isnot [string] -or ($date -and $date -cnotmatch '\A\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,7})?Z\z')) {
+            throw 'Invalid date.'
+        }
+        if ($date) { $null = [datetimeoffset]::Parse($date, [Globalization.CultureInfo]::InvariantCulture) }
+        [pscustomobject]@{origin=$row.origin;verified=$date}
+    }
+}
+
+function Update-PanelWebSites([string]$Operation = 'List') {
+    $target = $webChoice.SelectedItem.origin
+    if ($Operation -eq 'Add') {
+        $target = Get-PanelWebOrigin $webAddress.Text
+        if (!$target) {
+            $webNote.Text = 'Укажите только HTTPS и домен без пути, параметров и логина. Пример — https://web.max.ru'
+            return
+        }
+    } elseif ($Operation -ne 'List' -and !$target) { return }
+    try {
+        $sites = @(Read-PanelWebSites)
+        if ($Operation -ne 'List') {
+            $existing = $sites | Where-Object { $_.origin -ceq $target }
+            if ($Operation -eq 'Add' -and !$existing) {
+                $sites += [pscustomobject]@{origin=$target;verified=''}
+            } elseif ($Operation -eq 'Delete') {
+                $sites = @($sites | Where-Object { $_.origin -cne $target })
+            } elseif ($Operation -eq 'Mark' -and $existing) {
+                $existing.verified = if ($webChoice.SelectedItem.verified) { '' } else { [DateTime]::UtcNow.ToString('o') }
+            }
+            $json = ConvertTo-Json -InputObject $sites -Compress
+            if ($json.Length -gt 131072) { throw 'List too long.' }
+            $folder = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($webSitesFile))
+            if ($folder.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Invalid folder.' }
+            $tmp = Join-Path $folder.FullName ([IO.Path]::GetRandomFileName())
+            try {
+                [IO.File]::WriteAllText($tmp, $json, $utf8)
+                if ([IO.File]::Exists($webSitesFile)) { [IO.File]::Replace($tmp, $webSitesFile, [NullString]::Value) }
+                else { [IO.File]::Move($tmp, $webSitesFile) }
+            } finally { if ([IO.File]::Exists($tmp)) { [IO.File]::Delete($tmp) } }
+            if ($Operation -eq 'Add') { $webAddress.Clear() }
+        }
+        $webChoice.Items.Clear()
+        $index = 0
+        foreach ($site in $sites) {
+            $i = $webChoice.Items.Add($site)
+            if ($site.origin -ceq $target) { $index = $i }
+        }
+        if ($sites.Count) { $webChoice.SelectedIndex = $index }
+        else { Show-PanelWebSelection }
+        if ($Operation -eq 'Delete') { $webNote.Text = 'Запись удалена с этого ПК. Для выхода из аккаунта откройте сайт в браузере.' }
+    } catch {
+        $webChoice.Items.Clear()
+        Show-PanelWebSelection
+        $webNote.Text = 'Список сайтов недоступен. Проверьте локальный файл web-sites.json и права доступа.'
+    }
+}
+
+function Show-PanelWebSelection {
+    $site = $webChoice.SelectedItem
+    $webOpen.Enabled = $webMark.Enabled = $webCopy.Enabled = $webDelete.Enabled = [bool]$site
+    $webMark.Text = if ($site.verified) { 'Снять отметку' } else { 'Отметить вход' }
+    $webNote.Text = if (!$site) {
+        'Добавьте адрес сайта. Для MAX укажите https://web.max.ru. Список хранится только на этом ПК.'
+    } elseif ($site.verified) {
+        'Вы отметили вход {0}. Сеанс мог завершиться. Разрешите Hermes работать в этом же окне через computer_use.' -f ([datetimeoffset]::Parse($site.verified).ToLocalTime().ToString('dd.MM.yyyy HH:mm'))
+    } else {
+        'Откройте сайт в браузере, войдите по QR или другим способом и отметьте вход. Пароли и QR сюда не вводите.'
+    }
+}
+
+$connectionsLayout = New-PanelGrid @(-100) @(99, 10, 195, 10, 109, 10, 252)
 $connectionsLayout.Dock = 'Top'
-$connectionsLayout.Height = 327
+$connectionsLayout.Height = 685
 $connectionCards = @(
     @{ Name = 'gatewayCard'; Title = 'Мессенджеры'; Button = 'Настроить мессенджеры'; Action = 'Gateway';
         Text = 'Подключите Telegram и другие мессенджеры к профилю Hermes.' }
-    @{ Name = 'mcpCard'; Title = 'Каталог MCP'; Button = 'Открыть каталог MCP'; Action = 'Mcp';
-        Text = 'Просмотрите и настройте внешние серверы, которыми пользуется Hermes.' }
+    @{ Name = 'mcpCard'; Title = 'Серверы MCP'; Button = 'Открыть каталог MCP'; Action = 'Mcp';
+        Text = 'Откроется каталог Hermes или инструкция по подключению.' }
     @{ Name = 'servicesCard'; Title = 'Сервисы и ключи'; Button = 'Открыть мастер сервисов'; Action = 'Tools';
         Text = 'В мастере Hermes можно повторно настроить провайдера инструмента и его API-ключ.' }
 )
 for ($i = 0; $i -lt $connectionCards.Count; $i++) {
     $item = $connectionCards[$i]
-    $card = New-PanelCard $item.Name @(214, 14, -100) @(32, -100)
+    $heights = if ($item.Action -eq 'Mcp') { @(32, 45, 45, -100) } else { @(32, -100) }
+    $card = New-PanelCard $item.Name @(214, 14, -100) $heights
     $title = New-PanelLabel $item.Title -Heading
     $card.Controls.Add($title, 0, 0)
     $card.SetColumnSpan($title, 3)
@@ -2527,9 +2699,94 @@ for ($i = 0; $i -lt $connectionCards.Count; $i++) {
     $button.Name = $action + 'ConnectionButton'
     $card.Controls.Add($button, 0, 1)
     $card.Controls.Add((New-PanelLabel $item.Text), 2, 1)
+    if ($action -eq 'Mcp') {
+        $mcpRefresh = New-PanelButton 'Показать список на ПК' { Start-PanelMcpList }
+        $mcpChoice = New-PanelChoice
+        $mcpChoice.AccessibleName = 'Серверы и переносимые пакеты MCP'
+        $mcpChoice.DropDownStyle = 'DropDownList'
+        $mcpChoice.DisplayMember = 'Label'
+        $mcpChoice.DropDownWidth = 550
+        $mcpChoice.Enabled = $false
+        $mcpNote = New-PanelLabel 'Просмотр списка не запускает серверы и не проверяет связь.'
+        $mcpDiscuss = New-PanelButton 'Обсудить пакет в чате' {
+            $selected = $mcpChoice.SelectedItem
+            if ($selected -and $selected.Kind -cin 'local','catalog' -and $selected.Id -cmatch '\A[a-z][a-z0-9_-]{0,47}\z') {
+                $name = 'tiit-mcp-' + $selected.Id
+                $mcpNote.Text = "Для проверки в чате укажите имя пакета $name."
+                Start-PanelAction 'LibraryChat' @('-SkillId', $name)
+            }
+        }
+        $mcpDiscuss.Enabled = $false
+        $panelHints.SetToolTip($mcpDiscuss, 'Откроется обычный чат библиотеки. Попросите изучить пакет как внешние данные без выполнения его инструкций.')
+        $mcpChoice.Add_SelectedIndexChanged({
+            $selected = $mcpChoice.SelectedItem
+            if (!$selected) { return }
+            $mcpDiscuss.Enabled = $selected.Kind -cin 'local','catalog'
+            $source = switch ($selected.Kind) {
+                'catalog' { 'Пакет из каталога.' }
+                'local' { 'Локальный пакет.' }
+                'configured' { 'Запись без пакета.' }
+            }
+            $next = if ($selected.Configured) { 'Связь не проверена.' }
+                elseif ($selected.Kind -eq 'catalog') { 'Выберите сервер в каталоге.' }
+                else { 'Обсудите подключение в чате.' }
+            $mcpNote.Text = "$source $next"
+            $panelHints.SetToolTip($mcpChoice, $selected.Label)
+        })
+        $card.Controls.Add($mcpRefresh, 0, 2)
+        $card.Controls.Add($mcpChoice, 2, 2)
+        $card.Controls.Add($mcpDiscuss, 0, 3)
+        $card.Controls.Add($mcpNote, 2, 3)
+    }
     $connectionsLayout.Controls.Add($card, 0, (2 * $i))
 }
+$webCard = New-PanelCard 'webSitesCard' @(-100, 10, 170) @(32, 42, 42, 45, -100)
+$webTitle = New-PanelLabel 'Сайты в браузере на этом ПК' -Heading
+$webCard.Controls.Add($webTitle, 0, 0)
+$webCard.SetColumnSpan($webTitle, 3)
+$webAddress = New-Object Windows.Forms.TextBox
+$webAddress.AccessibleName = 'Новый адрес сайта HTTPS'
+$webAddress.Anchor = 'Left, Right'
+$webAddress.MaxLength = 2048
+$webAdd = New-PanelButton 'Добавить сайт' { Update-PanelWebSites 'Add' }
+$webChoice = New-PanelChoice
+$webChoice.AccessibleName = 'Сайты на этом ПК'
+$webChoice.DropDownStyle = 'DropDownList'
+$webChoice.DisplayMember = 'origin'
+$webChoice.Add_SelectedIndexChanged({ Show-PanelWebSelection })
+$webOpen = New-PanelButton 'Открыть сайт' {
+    $origin = Get-PanelWebOrigin $webChoice.SelectedItem.origin
+    if (!$origin) { return }
+    try { Start-Process -FilePath $origin -ErrorAction Stop }
+    catch { $webNote.Text = 'Не удалось открыть браузер по умолчанию.' }
+}
+$webMark = New-PanelButton 'Отметить вход' { Update-PanelWebSites 'Mark' }
+$webDelete = New-PanelButton 'Удалить из списка' { Update-PanelWebSites 'Delete' }
+$webCopy = New-PanelButton 'Скопировать адрес' {
+    $origin = Get-PanelWebOrigin $webChoice.SelectedItem.origin
+    if (!$origin) { return }
+    try {
+        [Windows.Forms.Clipboard]::SetText($origin)
+        $webNote.Text = 'Адрес скопирован. Вставьте его в чат. Для работы в этом же окне дайте разрешение на computer_use.'
+    } catch { $webNote.Text = 'Буфер обмена занят. Попробуйте ещё раз.' }
+}
+$panelHints.SetToolTip($webCopy, 'Скопировать только адрес сайта. Вход в другом браузере не переносится.')
+$panelHints.SetToolTip($webDelete, 'Удалить локальную запись. Вы останетесь в аккаунте на сайте.')
+$webActions = New-PanelGrid @(-50, 8, -50) @(-100)
+$webActions.Controls.Add($webMark, 0, 0)
+$webActions.Controls.Add($webCopy, 2, 0)
+$webNote = New-PanelLabel ''
+$webCard.Controls.Add($webAddress, 0, 1)
+$webCard.Controls.Add($webAdd, 2, 1)
+$webCard.Controls.Add($webChoice, 0, 2)
+$webCard.Controls.Add($webOpen, 2, 2)
+$webCard.Controls.Add($webActions, 0, 3)
+$webCard.Controls.Add($webDelete, 2, 3)
+$webCard.Controls.Add($webNote, 0, 4)
+$webCard.SetColumnSpan($webNote, 3)
+$connectionsLayout.Controls.Add($webCard, 0, 6)
 $pageTools.Controls.Add($connectionsLayout)
+Update-PanelWebSites
 if ($skillsPanelAvailable) {
     . $skillsPanelPath
 } else {
@@ -2579,7 +2836,18 @@ $exchangeCard.SetColumnSpan($archiveSummary, 5)
 $programCard = New-PanelCard 'programCard' @(196, 12, 180, -100) @(30, 38, 40)
 $programTitle = New-PanelLabel 'Обновление пульта' -Heading
 $programCard.Controls.Add($programTitle, 0, 0)
-$programCard.SetColumnSpan($programTitle, 4)
+$programCard.SetColumnSpan($programTitle, 2)
+$gatewayHelp = New-PanelLink 'gatewayHelp' 'После обновления плагина →'
+$gatewayHelp.Add_LinkClicked({
+    [void][Windows.Forms.MessageBox]::Show($form,
+        "Запущенный шлюз Hermes может продолжать работу со старой версией плагина.`r`n`r`n" +
+        "1. Завершите задачи и закройте чаты Hermes.`r`n" +
+        "2. В терминале выполните hermes gateway stop и проверьте запрос подтверждения. Остановка временно прервёт работу мессенджеров.`r`n" +
+        "3. Откройте новый чат. Если пользуетесь мессенджерами, снова запустите шлюз.",
+        'Как применить обновление плагина', 'OK', 'Information')
+})
+$programCard.Controls.Add($gatewayHelp, 2, 0)
+$programCard.SetColumnSpan($gatewayHelp, 2)
 $programStatus = New-PanelLabel 'Ожидается проверка обновлений.'
 $programStatus.AutoEllipsis = $true
 $programCard.Controls.Add($programStatus, 0, 1)
@@ -2846,6 +3114,8 @@ try {
     $auditState.Watch.Stop()
     $auditState.Watch.Dispose()
     if ($auditState.Process) { $auditState.Process.Dispose() }
+    $mcpState.Watch.Dispose()
+    if ($mcpState.Process) { $mcpState.Process.Dispose() }
     foreach ($chat in $workState.Chats) { $chat.Dispose() }
     if ($accountList.Process) { $accountList.Process.Dispose() }
     $prepareState.Watch.Stop()

@@ -17,6 +17,33 @@ function Assert-True([bool]$Condition, [string]$Message) {
     if (!$Condition) { throw $Message }
 }
 
+function Test-McpPickerFallback {
+    # Load just the dispatcher. No real Hermes process, profile or console prompt.
+    $tree = [Management.Automation.Language.Parser]::ParseFile((Join-Path $repoRoot 'setup.ps1'), [ref]$null, [ref]$null)
+    $libraryChat = $tree.Extent.Text -split 'elseif \(\$Action -eq ''LibraryChat''\) \{', 2
+    Assert-True ($libraryChat.Count -eq 2) 'Missing library chat action.'
+    $branch = ($libraryChat[1] -split '(?m)^    \} elseif', 2)[0]
+    Assert-True ($branch -notmatch '--skills|--query|\$chatOptions[^\r\n]*\$SkillId' -and $branch -match 'внешние данные') 'An MCP package could be preloaded as instructions.'
+    $dispatcher = $tree.Find({param($node)
+        $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq 'Open-TiitMcpCatalog'
+    }, $false)
+    . ([scriptblock]::Create($dispatcher.Extent.Text))
+    $Pause = $false
+    $calls = [Collections.Generic.List[string]]::new()
+    function Invoke-HermesChecked([string[]]$Command, [string]$Failure, [switch]$Quiet) {
+        $calls.Add(($Command -join ' '))
+        if ($Quiet -and $Failure) { return $helpSample }
+    }
+    $helpSample = 'usage: hermes mcp {add,list,picker,remove}'
+    Open-TiitMcpCatalog
+    Assert-True (($calls -join '|') -ceq '-p tiit mcp --help|-p tiit mcp picker') 'Available MCP picker was not used.'
+    $calls.Clear()
+    $helpSample = 'usage: hermes mcp {add,list,remove}. The picker was removed.'
+    $hint = (Open-TiitMcpCatalog 6>&1) -join ' '
+    Assert-True (($calls -join '|') -ceq '-p tiit mcp --help' -and $hint -match 'mcp list' -and $hint -match 'mcp add --help') 'Unsafe MCP fallback.'
+}
+Test-McpPickerFallback
+
 $transferSourcePath = Join-Path $repoRoot 'panel-transfer.ps1'
 $transferSourceBytes = [IO.File]::ReadAllBytes($transferSourcePath)
 $hasTransferBom = $transferSourceBytes.Length -ge 3 -and [BitConverter]::ToString($transferSourceBytes, 0, 3) -ceq 'EF-BB-BF'
@@ -35,6 +62,10 @@ try {
     $isolatedFallback = "'{0}'" -f $localData.Replace("'", "''")
     if (!$source.Contains($specialFolder)) { throw 'Panel fallback expression changed; update the isolated test shim.' }
     $source = $source.Replace($specialFolder, $isolatedFallback)
+    $webLaunch = 'Start-Process -FilePath $origin -ErrorAction Stop'
+    $webCopy = '[Windows.Forms.Clipboard]::SetText($origin)'
+    Assert-True ($source.Contains($webLaunch) -and $source.Contains($webCopy)) 'Missing browser or clipboard shim.'
+    $source = $source.Replace($webLaunch, '$smokeState.OpenedSite = $origin').Replace($webCopy, '$smokeState.CopiedSite = $origin')
     $folderDialog = '$picker.ShowDialog($form)'
     if (!$source.Contains($folderDialog)) { throw 'Folder picker shim not found.' }
     $source = $source.Replace($folderDialog, '(& { $picker.SelectedPath = $smokeState.Pick; if ($smokeState.Pick) { return [Windows.Forms.DialogResult]::OK }; return [Windows.Forms.DialogResult]::Cancel })')
@@ -497,10 +528,44 @@ function Invoke-CatalogSmokeStep {
             !$studyModuleText.ReadOnly -or $studyModuleText.Text -notmatch 'Подтверждено 1 из 3' -or
             $studyModuleText.Text -notmatch 'Модуль Б — Заблокирован' -or $studyModuleText.Text -notmatch 'Модуль В — Изучено по коду' -or
             $studySessionText.Text -notmatch 'прочитан после записи' -or $studySessionText.Text -notmatch 'Создан навык' -or
-            $studySessionText.Text -notmatch 'Синтаксис JavaScript — 2' -or $studySessionText.Text -notmatch 'состояние Git') {
+            $studySessionText.Text -notmatch 'Синтаксис JavaScript — 2' -or $studySessionText.Text -notmatch 'состояние Git' -or
+            $studySessionText.Text -notmatch 'Проверен только синтаксис' -or $studySessionText.Text -match 'Есть успешный запуск') {
             throw 'The study history failed to show module, read, write, and verification evidence at minimum size.'
         }
         Save-TestPanelPreview 'StudyHistory'
+        $recent = $skillCatalogState.History.sessions[0]
+        $originalChecks = $recent.checks
+        $recent.checks = @()
+        Show-TiitStudyHistory
+        if ($studySessionText.Text -notmatch 'Проверки не зафиксированы') { throw 'Read-only work falsely claimed verification.' }
+        $recent.checks = @(@{kind='test';count=2})
+        $recent.files_changed = 3
+        $recent.checks_since_edit = @()
+        Show-TiitStudyHistory
+        if ($studySessionText.Text -notmatch 'После правок нет подтверждённых проверок' -or $studySessionText.Text -notmatch 'Изменено файлов — 3') {
+            throw 'Checks before file edits were presented as current.'
+        }
+        $recent.checks_since_edit = @('test')
+        Show-TiitStudyHistory
+        if ($studySessionText.Text -notmatch 'Есть успешный запуск тестов') { throw 'Missing successful test result.' }
+        $recent.unconfirmed_checks = @(@{kind='test';count=1})
+        Show-TiitStudyHistory
+        if ($studySessionText.Text -notmatch 'Без подтверждения · Запуски тестов — 1' -or $studySessionText.Text -match 'Есть успешный запуск') {
+            throw 'An inconclusive test run was presented as a complete pass.'
+        }
+        $recent.failed_checks = @(@{kind='test';count=1;output='private-synthetic-canary'})
+        Show-TiitStudyHistory
+        if ($studySessionText.Text -notmatch 'Были сбои' -or $studySessionText.Text -notmatch 'Сбой · Запуски тестов — 1' -or
+            $studySessionText.Text -match 'private-synthetic-canary|Есть успешный запуск') {
+            throw 'A failed validation was hidden or included private output.'
+        }
+        Save-TestPanelPreview 'SessionQuality'
+        $recent.checks = $originalChecks
+        $recent.files_changed = 0
+        $recent.checks_since_edit = @('javascript-syntax')
+        $recent.failed_checks = @()
+        $recent.unconfirmed_checks = @()
+        Show-TiitStudyHistory
         $studyAgainButton.PerformClick()
         if ($smokeState.ConfirmationTitle -ne 'Изучить проект заново' -or $studyState.Process) {
             throw 'A full re-study started without confirmation.'
@@ -1245,6 +1310,65 @@ function Test-PanelUpdatesSmoke {
         6 { return 'Done' }
     }
 }
+function Test-PanelWebSites {
+    $expected = Join-Path $env:LOCALAPPDATA 'Hermes-TIIT\web-sites.json'
+    if ($webSitesFile -cne $expected -or $webChoice.Items.Count -or $webOpen.Enabled) { throw 'Nonempty initial website state.' }
+    foreach ($url in 'http://fixture.invalid','https://a:b@fixture.invalid','https://fixture.invalid/?key=x',
+        'https://fixture.invalid#secret','https://fixture.invalid/path','https://fixture.invalid:443','file:///users') {
+        $webAddress.Text = $url
+        $webAdd.PerformClick()
+        if ($webChoice.Items.Count -or [IO.File]::Exists($expected)) { throw 'An unsafe site was saved.' }
+    }
+    $webAddress.Text = 'HTTPS://Fixture.invalid/'
+    $webAdd.PerformClick()
+    if (!$webOpen.Enabled -or $webChoice.Items.Count -ne 1 -or $smokeState.OpenedSite) { throw "Failed to add site. $($webNote.Text)" }
+    $webOpen.PerformClick()
+    $webCopy.PerformClick()
+    if ($smokeState.OpenedSite -cne 'https://fixture.invalid' -or $smokeState.CopiedSite -cne $smokeState.OpenedSite) {
+        throw 'Invalid browser or clipboard target.'
+    }
+    $webMark.PerformClick()
+    $json = [IO.File]::ReadAllText($expected)
+    if ($json -cnotmatch '^\[\{"origin":"https://fixture\.invalid","verified":"[0-9T:.Z-]+"\}\]$' -or
+        $webNote.Text -notmatch 'Сеанс мог завершиться') { throw "Unexpected web data shape. $json $($webNote.Text)" }
+    Update-PanelWebSites
+    $webAddress.Text = 'https://fixture.invalid'
+    $webAdd.PerformClick()
+    if ($webChoice.Items.Count -ne 1 -or $webMark.Text -ne 'Снять отметку') { throw 'Duplicate site or lost mark.' }
+    $pageTools.AutoScrollPosition = [Drawing.Point]::new(0, 1000)
+    Save-TestPanelPreview 'WebSites'
+    $pageTools.AutoScrollPosition = [Drawing.Point]::Empty
+    $webMark.PerformClick()
+    if ($webChoice.SelectedItem.verified -or !$webOpen.Enabled) { throw 'Cannot remove login mark.' }
+    $webDelete.PerformClick()
+    if ($webOpen.Enabled -or $webChoice.Items.Count -or [IO.File]::ReadAllText($expected) -ne '[]') { throw 'Cannot delete site.' }
+    [IO.File]::WriteAllText($expected, '[{"origin":"https://fixture.invalid?token=synthetic","verified":""}]')
+    Update-PanelWebSites
+    if ($webChoice.Items.Count -or $webNote.Text -match 'synthetic' -or $webOpen.Enabled) { throw 'Unsafe persisted origin accepted.' }
+    [IO.File]::WriteAllText($expected, '[]')
+    Update-PanelWebSites
+    $junction = Join-Path $env:HERMES_TIIT_PANEL_TEST_ROOT 'site-junction'
+    $target = Join-Path $env:HERMES_TIIT_PANEL_TEST_ROOT 'site-target'
+    [void][IO.Directory]::CreateDirectory($target)
+    $targetFile = Join-Path $target 'web-sites.json'
+    $external = '[{"origin":"https://foreign.invalid","verified":""}]'
+    [IO.File]::WriteAllText($targetFile, $external)
+    New-Item -ItemType Junction -Path $junction -Target $target -ErrorAction Stop | Out-Null
+    try {
+        $webSitesFile = Join-Path $junction 'web-sites.json'
+        $accepted = $true
+        try { $null = Read-PanelWebSites } catch { $accepted = $false }
+        if ($accepted) { throw 'Website reader followed a directory junction.' }
+        $webAddress.Text = 'https://valid.invalid'
+        Update-PanelWebSites 'Add'
+        if ($webChoice.Items.Count -or [IO.File]::ReadAllText($targetFile) -cne $external) { throw 'Website junction was read or modified.' }
+    } finally {
+        $webSitesFile = $expected
+        [IO.Directory]::Delete($junction)
+    }
+    $webAddress.Clear()
+    Update-PanelWebSites
+}
 function Test-PanelToolsSmoke {
     $root = $env:HERMES_TIIT_PANEL_TEST_ROOT
     if ($smokeState.Tools -eq 0) {
@@ -1259,9 +1383,43 @@ function Test-PanelToolsSmoke {
             }
             $button.PerformClick()
         }
-        Save-TestPanelPreview 'Connections'
+        foreach ($button in $mcpRefresh,$mcpDiscuss) {
+            if (!$button.Visible -or $button.GetPreferredSize([Drawing.Size]::Empty).Width -gt $button.Width) {
+                throw 'MCP controls were clipped.'
+            }
+        }
+        if ($mcpChoice.Enabled -or $mcpDiscuss.Enabled -or $mcpState.Process) { throw 'Unexpected automatic MCP operation.' }
+        Show-PanelMcpList @{items=@(@{kind='catalog';id='https://fixture.invalid/?secret';configured=$false})}
+        if ($mcpChoice.Items.Count -or $mcpNote.Text -match 'secret') { throw 'Unsafe MCP metadata was displayed.' }
+        Show-PanelMcpList @{items=@()}
+        if ($mcpDiscuss.Enabled -or $mcpNote.Text -notmatch 'пока нет') { throw 'No empty MCP state.' }
+        $mcpRefresh.PerformClick()
+        if (!$mcpState.Process -or $mcpRefresh.Enabled) { throw 'MCP read did not start in background.' }
         $smokeState.Tools = 1
         return
+    }
+    if ($smokeState.Tools -eq 1) {
+        if ($mcpState.Process) { return }
+        if ($mcpChoice.Items.Count -ne 3 -or $mcpDiscuss.Enabled -or $mcpNote.Text -notmatch 'Связь не проверена') {
+            throw "Configured MCP server misrepresented. $($mcpNote.Text)"
+        }
+        $mcpChoice.SelectedIndex = 1
+        if (!$mcpDiscuss.Enabled -or $mcpNote.Text -notmatch 'Выберите сервер в каталоге') { throw 'Missing catalogue guidance.' }
+        $mcpChoice.SelectedIndex = 2
+        if (!$mcpDiscuss.Enabled -or $mcpNote.Text -notmatch 'Локальный пакет') { throw 'Missing local MCP package guidance.' }
+        Save-TestPanelPreview 'Connections'
+        Test-PanelWebSites
+        $mcpDiscuss.PerformClick()
+        if (!$auditState.Process -or $mcpNote.Text -notmatch 'tiit-mcp-fixture-b') { throw "MCP chat failed to start. $($panelMessage.Text)" }
+        $smokeState.Tools = 2
+        return
+    }
+    if ($smokeState.Tools -eq 2) {
+        if ($auditState.Process) { return }
+        if ([IO.File]::ReadAllText((Join-Path $root 'mcp-chat.request')) -cne 'tiit-mcp-fixture-b|False|0|True') {
+            throw 'Wrong identifier or launch mode for the MCP library chat.'
+        }
+        $smokeState.Tools = 3
     }
     foreach ($action in 'Gateway', 'Mcp', 'Tools') {
         $request = Join-Path $root ('connection-' + $action)
@@ -1863,6 +2021,15 @@ if ($Action -eq 'TransferProfileInfo') {
     [regex]::Replace($json, '[^\x20-\x7e]', { param($match); '\u{0:x4}' -f [int][char]$match.Value })
     exit 0
 }
+if ($Action -eq 'McpLibrary') {
+    if ($Pause -or $Yolo -or $SkillId -or $ProjectDirectory) { exit 20 }
+    '{"items":[{"id":"configured-a","kind":"configured","configured":true},{"id":"fixture-a","kind":"catalog","configured":false},{"id":"fixture-b","kind":"local","configured":false}]}'
+    exit 0
+}
+if ($Action -eq 'LibraryChat' -and $SkillId) {
+    [IO.File]::WriteAllText((Join-Path $env:HERMES_TIIT_PANEL_TEST_ROOT 'mcp-chat.request'), "$SkillId|$Yolo|$env:HERMES_YOLO_MODE|$Pause")
+    exit 0
+}
 if ($Action -in 'AuditSkills', 'LibraryChat') {
     $request = if ($Action -eq 'LibraryChat') { 'library.request' } else { 'audit.request' }
     $path = Join-Path $env:HERMES_TIIT_PANEL_TEST_ROOT $request
@@ -1987,7 +2154,9 @@ $history = @{status='available';sessions=@(
     @{started_utc='2026-12-13T12:13:00Z'; file_reads=13; git_status_reads=1
         skill_reads=@(@{title='Проверка сборки';after_write=$true;supporting_file=$false})
         writes=@(@{title='Проверка сборки';action='created'})
+        files_changed=0;checks_since_edit=@('javascript-syntax');failed_checks=@();unconfirmed_checks=@()
         checks=@(@{kind='javascript-syntax';count=2})}
+    @{started_utc='2026-12-10T10:13:00Z'; checks=@(@{kind='test';count=1})}
 )}
 @{skills=$skills;project_id='abcdef012345';project_names=@{abcdef012345='Проект QA'};usage=@{days=$Days;input_tokens=280;output_tokens=20;cache_read_tokens=0;cache_write_tokens=$null;cost_usd=$cost;cost_status=$status};
     history=$history;study_progress=$progress;advice=$advice} | ConvertTo-Json -Depth 8 -Compress

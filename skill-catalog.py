@@ -705,7 +705,7 @@ def read_usage(profile, days, now=None):
         return result
 
 
-HISTORY_TOOLS = {"skill_view", "skill_manage", "read_file", "terminal"}
+HISTORY_TOOLS = {"skill_view", "skill_manage", "read_file", "write_file", "patch", "terminal"}
 WRITE_ACTIONS = {"create": "created", "patch": "updated", "rewrite": "updated", "edit": "updated",
                  "update": "updated", "write_file": "updated", "remove_file": "updated"}
 HISTORY_SESSION_LIMIT = 8
@@ -719,7 +719,7 @@ def _session_project_matcher(directory):
     target = normalize(root)
 
     @lru_cache(maxsize=512)
-    def matches(cwd, recorded_root):
+    def matches(cwd, recorded_root, file_parent=False):
         if not isinstance(cwd, str) or not os.path.isabs(cwd) or "\x00" in cwd:
             return False
         normalized = normalize(cwd)
@@ -727,7 +727,7 @@ def _session_project_matcher(directory):
             return False
         if normalized == target:
             return True
-        if not git_root or not Path(normalized).is_relative_to(target):
+        if not (git_root or file_parent) or not Path(normalized).is_relative_to(target):
             return False
         # Older sessions only persisted cwd. A nested checkout belongs to its own project.
         path = Path(normalized)
@@ -768,6 +768,29 @@ def _skill_name(value):
     return None
 
 
+def _project_file(value, cwd, project_matches):
+    if not isinstance(value, str) or not value or "\x00" in value:
+        return False
+    resolved = os.path.normpath(os.path.join(cwd, value))
+    return project_matches(os.path.dirname(resolved), None, True)
+
+
+def _changed_files(tool, result, cwd, project_matches):
+    """Use the file tool's receipt, never the paths proposed in an edit request."""
+    if (result.get("no_change") or result.get("staged") or result.get("pending_id")
+            or result.get("success") is False or result.get("verified") is False):
+        return set()
+    if tool == "patch" and result.get("success") is not True:
+        return set()
+    if tool == "write_file" and (type(result.get("bytes_written")) is not int or result["bytes_written"] < 0):
+        return set()
+    return {os.path.normcase(os.path.normpath(path))
+            for field in ("files_modified", "files_created", "files_deleted")
+            if isinstance(result.get(field), list)
+            for path in result[field] if isinstance(path, str) and os.path.isabs(path)
+            and _project_file(path, cwd, project_matches)}
+
+
 def _confirmed_skill_writes(args, result):
     if result.get("success") is not True or any(result.get(key) for key in ("error", "staged", "pending_id")):
         return []
@@ -788,41 +811,74 @@ def _confirmed_skill_writes(args, result):
             and isinstance(action := op.get("action"), str) and action in WRITE_ACTIONS]
 
 
-def _completed_terminal_actions(args, result, project_matches, session_cwd):
-    if (type(result.get("exit_code")) is not int or result["exit_code"] != 0 or args.get("background")
-            or any(result.get(key) for key in ("error", "status", "cwd_fallback", "environment_recreated"))
-            or not project_matches(args.get("workdir") or session_cwd, None)):
+@lru_cache(maxsize=1)
+def _check_helpers():
+    helper = Path(__file__).resolve().parent / "plugins" / "tiit-learning" / "check_history.py"
+    try:
+        return runpy.run_path(str(helper))
+    except (OSError, ImportError):
+        return None
+
+
+def _terminal_actions(args, result, project_matches, session_cwd):
+    """Return fixed categories only. Never run commands or expose their targets."""
+    command = args.get("command")
+    cwd = args.get("workdir") or session_cwd
+    if cwd == ".":
+        cwd = session_cwd
+    if (not isinstance(command, str) or len(command) > 4096 or re.search(r"[;|$%\r\n<>`^]", command)
+            or args.get("background") or any(result.get(key) for key in ("status", "cwd_fallback", "environment_recreated", "timed_out"))
+            or not isinstance(cwd, str) or not project_matches(cwd, None)):
         return []
-    helpers = _learning_helpers()
-    output = result.get("output")
-    if isinstance(output, str) and helpers["SKIPPED_CHECK"].search(output):
+    helpers = _check_helpers()
+    if not helpers or not helpers.get("classify"):
         return []
     native = result.get("verification_evidence")
-    if isinstance(native, dict):
-        if native.get("status") != "passed":
-            return []
-        if native.get("kind") in ("test", "verify", "ad_hoc"):
-            return ["test" if native["kind"] == "test" else "verification"]
-    command = args.get("command")
-    if not isinstance(command, str) or len(command) > 4096 or re.search(r"[;|$%\r\n<>`]", command):
+    code = result.get("exit_code")
+    parts = command.split("&&")
+    if type(code) is not int:
         return []
+    failed = code != 0 or bool(result.get("error")) or result.get("success") is False
+    if isinstance(native, dict) and native.get("status") == "failed":
+        failed = True
+    uncertain = native is not None and (not isinstance(native, dict) or native.get("status") != "passed")
     actions = []
-    # Successful && chains can attest each simple command. A shell script or an
-    # unconditional separator cannot provide those per-command guarantees.
-    for part in command.split("&&"):
+    for part in parts:
         part = part.strip()
-        if not part or "&" in part or helpers["SKIPPED_CHECK"].search(part):
+        if not part or "&" in part:
             return []
-        if re.match(r"(?i)^node(?:\.exe)?\s+--check\s+\S", part):
-            actions.append("javascript-syntax")
-        elif re.match(r"(?i)^(?:py|python3?)(?:\.exe)?\s+-m\s+py_compile\s+\S", part):
-            actions.append("python-syntax")
-        elif re.match(r"(?i)^git(?:\.exe)?\s+status(?:\s|$)", part):
-            actions.append("git-status")
-        elif helpers["_check_command"](part):
-            actions.append("test")
+        if re.fullmatch(r"(?i)git(?:\.exe)?\s+status(?:\s+(?:--short|--branch|-s|-b|--porcelain))*", part):
+            if not failed:
+                actions.append(("git-status", "pass"))
+            continue
+        check = helpers["classify"]({**args, "command": part}, result)
+        if check:
+            category, outcome, target = check
+            if target and not _project_file(target, cwd, project_matches):
+                return []
+            kind = {"node": "javascript-syntax", "python": "python-syntax"}.get(category, "test")
+        elif (len(parts) == 1 and isinstance(native, dict) and native.get("kind") in ("verify", "test")
+              and native.get("canonical_command") == part and re.fullmatch(r"[\w -]+", part)
+              and not helpers["SKIP"].search(part)):
+            # Hermes can attribute a custom verifier to the project. A zero exit
+            # alone never attests to any test actually being run.
+            kind = "test" if native["kind"] == "test" else "verification"
+            output = str(result.get("output") or "")[-8192:]
+            failed = failed or helpers["FAILED"].search(output)
+            outcome = "unknown" if kind == "test" or helpers["SKIP"].search(output) else "pass"
         else:
             return []
+        if failed:
+            outcome = "fail"
+        elif uncertain:
+            outcome = "unknown"
+        actions.append((kind, outcome))
+    # Only one status and one combined output exist for a chain. Do not
+    # attribute a failure to an arbitrary segment or reuse another test's log.
+    if len(parts) > 1 and any(state == "fail" for _, state in actions):
+        return [("chain", "fail")]
+    if sum(kind == "test" for kind, _ in actions) > 1:
+        return [("chain", "unknown")]
     return actions
 
 
@@ -839,18 +895,22 @@ def _session_activity(conn, session, columns, labels, project_matches):
             CASE WHEN role='assistant' AND length(tool_calls)<=1048576 THEN tool_calls END,
             CASE WHEN role='tool' AND length(content)<=1048576 THEN content END
         FROM messages
-        WHERE session_id=? AND (
+        WHERE session_id=? AND id IN (
+            SELECT id FROM messages WHERE session_id=? ORDER BY id DESC LIMIT 2400
+        ) AND (
             (role='assistant' AND tool_calls IS NOT NULL)
-            OR (role='tool' AND tool_name IN ('skill_view','skill_manage','read_file','terminal'))
+            OR (role='tool' AND tool_name IN ('skill_view','skill_manage','read_file','write_file','patch','terminal'))
         ) {' '.join(clauses)}
         ORDER BY id
-        LIMIT 2400
-        """, (session["id"],))
+        """, (session["id"], session["id"]))
     pending = {}
     seen = set()
-    activity = {"skill_reads": [], "writes": [], "file_reads": 0, "checks": [], "git_status_reads": 0}
+    activity = {"skill_reads": [], "writes": [], "file_reads": 0}
     written = set()
-    counts = Counter()
+    changed = set()
+    revision = 0
+    counts = {"pass": Counter(), "fail": Counter(), "unknown": Counter()}
+    last_checks = set()
     for role, name, call_id, call_uids_json, uid, calls_json, result_json in rows:
         if role == "assistant":
             calls = _local_json(calls_json)
@@ -872,13 +932,21 @@ def _session_activity(conn, session, columns, labels, project_matches):
                     pending.pop(key, None)
                     continue
                 seen.add(key)
-                pending[key] = tool, args, bool(activity["skill_reads"] or written)
+                pending[key] = tool, args, revision
             continue
         result = _local_json(result_json)
         call = pending.pop((call_id, uid or None), None)
-        if call is None or call[0] != name or not isinstance(result, dict) or result.get("error"):
+        if call is None or call[0] != name or not isinstance(result, dict):
             continue
-        _, args, after_skill = call
+        _, args, started_revision = call
+        if name == "terminal":
+            for kind, state in _terminal_actions(args, result, project_matches, session["cwd"]):
+                counts[state][kind] += 1
+                if state == "pass" and kind != "git-status" and started_revision == revision:
+                    last_checks.add(kind)
+            continue
+        if result.get("error") or result.get("success") is False:
+            continue
         if name == "skill_view" and result.get("success") is True and isinstance(result.get("content"), str):
             requested = _skill_name(args.get("name"))
             viewed = _skill_name(result.get("name"))
@@ -893,12 +961,20 @@ def _session_activity(conn, session, columns, labels, project_matches):
                 written.add(target)
                 activity["writes"].append({"title": labels.get(target), "action": action})
         elif name == "read_file" and isinstance(result.get("content"), str) and not result.get("is_binary"):
-            if type(result.get("total_lines")) is int or result.get("success") is True:
+            if ((type(result.get("total_lines")) is int or result.get("success") is True)
+                    and _project_file(result.get("resolved_path") or args.get("path"), session["cwd"], project_matches)):
                 activity["file_reads"] += 1
-        elif name == "terminal" and after_skill:
-            counts.update(_completed_terminal_actions(args, result, project_matches, session["cwd"]))
-    activity["git_status_reads"] = counts.pop("git-status", 0)
-    activity["checks"] = [{"kind": kind, "count": count} for kind, count in sorted(counts.items())]
+        elif name in ("write_file", "patch"):
+            files = _changed_files(name, result, session["cwd"], project_matches)
+            if files:
+                changed.update(files)
+                revision += 1
+                last_checks.clear()
+    activity["files_changed"] = len(changed)
+    activity["git_status_reads"] = counts["pass"].pop("git-status", 0)
+    for key, state in (("checks", "pass"), ("failed_checks", "fail"), ("unconfirmed_checks", "unknown")):
+        activity[key] = [{"kind": kind, "count": n} for kind, n in sorted(counts[state].items())]
+    activity["checks_since_edit"] = sorted(last_checks)
     return activity
 
 
@@ -932,7 +1008,7 @@ def read_project_history(profile, directory, project_id, skills):
                 """)
             for session in recent:
                 activity = _session_activity(conn, session, messages, labels, matches)
-                if any(activity.values()):
+                if any(value for key, value in activity.items() if key != "git_status_reads"):
                     try:
                         started = datetime.fromtimestamp(session["started_at"], timezone.utc).isoformat()
                     except (ValueError, TypeError, OSError, OverflowError):

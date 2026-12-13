@@ -140,6 +140,10 @@ jobs:
         shell: pwsh
         run: python -B -m unittest discover -s tests -p test_learning.py
 
+      - name: Run local check history tests
+        shell: pwsh
+        run: python -B -m unittest discover -s tests -p test_check_history.py
+
       - name: Run account metadata tests
         shell: pwsh
         run: python -B -m unittest discover -s tests -p test_accounts_runtime.py
@@ -168,13 +172,17 @@ jobs:
         shell: pwsh
         run: python -m pip install --disable-pip-version-check PyYAML==6.0.2 cryptography==50.0.2
 
+      - name: Check inert MCP packages across two profiles
+        shell: pwsh
+        run: python -B -m unittest discover -s tests -p test_mcp_library.py
+
       - name: Run encrypted profile transfer tests
         shell: pwsh
         run: python -B -m unittest discover -s tests -p test_profile_transfer.py
 
       - name: Compile TIIT learning modules
         shell: pwsh
-        run: python -B -c "from pathlib import Path; import ast; [ast.parse(Path(p).read_text(encoding='utf-8'), filename=p) for p in ('learning-profile.py','project-study.py','skill-catalog.py','study-advice.py','vault.py','profile-transfer.py','plugins/tiit-learning/__init__.py','tests/test_learning.py','tests/test_project_study.py','tests/test_skill_history.py','tests/test_study_advice.py','tests/test_vault.py','tests/test_profile_transfer.py')]"
+        run: python -B -c "from pathlib import Path; import ast; [ast.parse(Path(p).read_text(encoding='utf-8'), filename=p) for p in ('learning-profile.py','project-study.py','skill-catalog.py','study-advice.py','vault.py','profile-transfer.py','plugins/tiit-learning/__init__.py','plugins/tiit-learning/check_history.py','tests/test_check_history.py','tests/test_learning.py','tests/test_project_study.py','tests/test_skill_history.py','tests/test_study_advice.py','tests/test_vault.py','tests/test_profile_transfer.py')]"
 
       - name: Validate YAML files
         shell: pwsh
@@ -192,9 +200,9 @@ jobs:
               print(f"Validated {name}")
 
           manifest = yaml.safe_load(Path("distribution.yaml").read_text(encoding="utf-8-sig"))
-          if manifest.get("version") != "0.9.3":
+          if manifest.get("version") != "0.10.0":
               raise SystemExit(f"unexpected distribution version: {manifest.get('version')!r}")
-          expected_owned = ["SOUL.md", "config.yaml", "skills/project-start", "plugins/tiit-learning/__init__.py", "plugins/tiit-learning/plugin.yaml", "distribution.yaml"]
+          expected_owned = ["SOUL.md", "config.yaml", "skills/project-start", "plugins/tiit-learning/__init__.py", "plugins/tiit-learning/check_history.py", "plugins/tiit-learning/plugin.yaml", "distribution.yaml"]
           owned = manifest.get("distribution_owned")
           if owned != expected_owned:
               raise SystemExit(f"distribution_owned mismatch: {owned!r}")
@@ -207,12 +215,13 @@ jobs:
           excluded = {
               ".git", "AGENTS.md", "README.md", "LEAK-CANARY.txt",
               "Check-TIIT.cmd", "Hermes-TIIT.cmd", "TZ-Production-012.md",
-              "experience.ps1", "experience-data.py", "docs/private-003.md",
+              "experience.ps1", "experience-data.py", "mcp-library.py", "tests/test_mcp_library.py", "docs/private-003.md",
               "learning-profile.py", "skill-catalog.py", "panel-skills.ps1",
               "docs/learning-005.md", "tests/test_learning.py", "tests/learning-flow.ps1",
               "project-study.py", "study-advice.py", "tests/test_project_study.py", "tests/test_skill_history.py", "tests/test_study_advice.py",
               "profile-transfer.py", "vault.py", "panel-transfer.ps1", "tests/test_profile_transfer.py", "tests/test_vault.py",
               "tiit-browser-login.py", "tests/test_browser_login.py",
+              "docs/agent-quality-014.md", "tests/test_check_history.py",
               "prepare.ps1", "tests/prepare-flow.ps1", "tests/tools-flow.ps1",
               "accounts.ps1", "accounts-runtime.py", "tests/accounts-flow.ps1", "tests/test_accounts_runtime.py"
           }

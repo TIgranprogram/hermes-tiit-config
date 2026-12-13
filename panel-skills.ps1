@@ -417,6 +417,31 @@ function Set-TiitHistoryText($Control, [string]$Text) {
     if ($Control.Text -ceq $Text) { return }
     $Control.Text = $Text
     $Control.SelectionStart = 0
+    $Control.ScrollToCaret()
+}
+
+function Get-TiitSessionGuidance($Session) {
+    if ($Session.failed_checks) {
+        return 'Были сбои. Разберите ошибки и повторите затронутые проверки.'
+    }
+    if ($Session.unconfirmed_checks) {
+        return 'Не все результаты подтверждены. Повторите проверку и убедитесь, что тесты запустились.'
+    }
+    if ($Session.files_changed -and !$Session.checks_since_edit) {
+        return 'После правок нет подтверждённых проверок. Проверьте изменённые файлы.'
+    }
+    if (!$Session.checks) {
+        return 'Проверки не зафиксированы. Перед выводами проверьте рабочий сценарий.'
+    }
+    $current = if ($Session.files_changed) { $Session.checks_since_edit } else { $Session.checks.kind }
+    if ($current -contains 'test') {
+        return 'Есть успешный запуск тестов. Уточните, покрывают ли они вашу задачу.'
+    }
+    if ($current -contains 'verification') {
+        return 'Проверочная команда выполнена. Для проверки поведения запустите тесты.'
+    }
+    if ($Session.files_changed) { return 'После правок проверен только синтаксис. Запустите тесты.' }
+    return 'Проверен только синтаксис. Проверьте поведение в работе или тестами.'
 }
 
 function Show-TiitStudyHistory {
@@ -449,10 +474,27 @@ function Show-TiitStudyHistory {
     Set-TiitHistoryText $studyModuleText $moduleText
     $sessionText = switch -CaseSensitive ($history.status) {
         'available' {
-            $checks = @{'javascript-syntax'='Синтаксис JavaScript'; 'python-syntax'='Синтаксис Python'; test='Тесты'; verification='Проверка'}
+            $checks = @{'javascript-syntax'='Синтаксис JavaScript'; 'python-syntax'='Синтаксис Python'
+                test='Запуски тестов'; verification='Проверочная команда'; chain='Цепочка команд'}
+            $latest = $true
             $rows = foreach ($session in @($history.sessions)) {
                 $lines = @((Get-TiitLocalDate $session.started_utc))
-                if ($session.file_reads) { $lines += 'Чтения файлов: {0}' -f $session.file_reads }
+                if ($latest) {
+                    $lines += Get-TiitSessionGuidance $session
+                    $latest = $false
+                }
+                foreach ($group in 'failed_checks','unconfirmed_checks','checks') {
+                    $outcome = switch ($group) {
+                        'failed_checks' { 'Сбой' }
+                        'unconfirmed_checks' { 'Без подтверждения' }
+                        'checks' { 'Успешно' }
+                    }
+                    foreach ($check in @($session.$group | Where-Object { $_ -and $checks.ContainsKey([string]$_.kind) })) {
+                        $lines += '{0} · {1} — {2}' -f $outcome, $checks[$check.kind], [int]$check.count
+                    }
+                }
+                if ($session.files_changed) { $lines += 'Изменено файлов — {0}' -f [int]$session.files_changed }
+                if ($session.file_reads) { $lines += 'Чтений файлов — {0}' -f [int]$session.file_reads }
                 foreach ($item in @($session.skill_reads | Where-Object { $_ -and !$_.after_write })) {
                     $noun = if ($item.supporting_file) { 'Прочитан файл навыка' } else { 'Прочитан навык' }
                     $name = if ($item.title) { $item.title } else { 'название недоступно' }
@@ -468,10 +510,7 @@ function Show-TiitStudyHistory {
                     $name = if ($item.title) { $item.title } else { 'название недоступно' }
                     $lines += '{0} — {1}' -f $noun, $name
                 }
-                foreach ($check in @($session.checks | Where-Object { $_ -and $checks.ContainsKey([string]$_.kind) })) {
-                    $lines += 'Затем прошли проверки. {0} — {1}' -f $checks[$check.kind], $check.count
-                }
-                if ($session.git_status_reads) { $lines += 'Затем прочитано состояние Git — {0}' -f $session.git_status_reads }
+                if ($session.git_status_reads) { $lines += 'Прочитано состояние Git — {0}' -f [int]$session.git_status_reads }
                 $lines -join "`r`n"
             }
             $rows -join "`r`n`r`n"

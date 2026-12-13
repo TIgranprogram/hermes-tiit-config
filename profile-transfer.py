@@ -360,6 +360,9 @@ def public_files(profile):
         available = rules["owned_skill_files"](root, directory, name, bundled, hub)
         if not available:
             continue
+        if rules["is_mcp"](locator, available) and (
+                not rules["mcp_kind"](locator, available) or rules["read_mcp"](directory) != available):
+            raise TransferError("invalid_profile")
         for current, dirs, filenames in os.walk(directory, followlinks=False):
             base = Path(current)
             dirs[:] = [value for value in dirs if not value.startswith(".") and not rules["is_link"](base / value)]
@@ -401,6 +404,11 @@ def check_public(entries, rules):
         if len(qualifiers) != 1:
             raise TransferError("invalid_archive")
         indexed.setdefault(qualifiers[0], []).append(name)
+    for root, names in indexed.items():
+        locator = root.removeprefix("skills/")
+        files = {name[len(root) + 1:]: entries[name].decode("utf-8") for name in names}
+        if rules["is_mcp"](locator, files) and not rules["mcp_kind"](locator, files):
+            raise TransferError("invalid_archive")
     return indexed
 
 

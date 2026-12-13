@@ -395,6 +395,163 @@ def collect_skill_files(root):
     return files
 
 
+MCP_ID = re.compile(r"[a-z][a-z0-9_-]{0,47}")
+MCP_INFO = "references/tiit-mcp.json"
+MCP_SCRIPT = "scripts/server.py"
+
+
+def is_mcp(name, files):
+    return (any(part.casefold().startswith("tiit-mcp-") for part in name.split("/"))
+            or any(path.casefold().endswith("tiit-mcp.json") or
+                   any(p.casefold().startswith("tiit-mcp-") for p in path.split("/")[:-1])
+                   for path in files))
+
+
+def mcp_kind(name, files):
+    """Validate an inert package, never import or evaluate its Python code."""
+    def unique(pairs):
+        if len(dict(pairs)) != len(pairs):
+            raise ValueError
+        return dict(pairs)
+
+    slug = name.removeprefix("tiit-mcp-")
+    if name != "tiit-mcp-" + slug or not MCP_ID.fullmatch(slug) or has_secret(slug):
+        return None
+    if set(files) not in ({"SKILL.md", MCP_INFO}, {"SKILL.md", MCP_INFO, MCP_SCRIPT}):
+        return None
+    if any(not text or not text.strip() or "\x00" in text or has_secret(text)
+           or re.search(r"(?i)https?://[^\s?#]*\?", text)
+           or re.search(r"(?i)(?:\b[A-Z]:[\\/]|\\\\[^\\\s]+\\|/(?:home|Users)/[^\s]+)", text)
+           for text in files.values()):
+        return None
+    if skill_display_name(files["SKILL.md"], "") != name or len(files[MCP_INFO]) > 1024:
+        return None
+    try:
+        info = json.loads(files[MCP_INFO], object_pairs_hook=unique)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(info, dict) or type(info.get("version")) is not int:
+        return None
+    expected = {"version": 1, "id": slug, "kind": "catalog"}
+    if MCP_SCRIPT in files:
+        script = files[MCP_SCRIPT].replace("\r\n", "\n").encode("utf-8")
+        expected.update(kind="local", sha256=sha(script))
+    return expected["kind"] if info == expected else None
+
+
+def read_mcp(directory, expected_name=None):
+    """Never let a filtered file silently turn a partial package into a valid one."""
+    files = {}
+    for subdir, allowed in (("", {"SKILL.md", "references", "scripts"}),
+                            ("references", {"tiit-mcp.json"}), ("scripts", {"server.py"})):
+        folder = directory / subdir
+        if is_link(folder):
+            return {}
+        if not folder.exists():
+            continue
+        if not folder.is_dir():
+            return {}
+        for entry in folder.iterdir():
+            if entry.name not in allowed or is_link(entry):
+                return {}
+            if not subdir and entry.name != "SKILL.md":
+                continue
+            if not entry.is_file() or entry.stat().st_size > 2_000_000:
+                return {}
+            files[entry.relative_to(directory).as_posix()] = read_text(entry)
+    return files if mcp_kind(expected_name or directory.name, files) else {}
+
+
+def mcp_digests(files):
+    return {path: sha(text.encode()) for path, text in files.items()}
+
+
+def recover_mcp(target, prior):
+    """A process may have stopped between the two directory renames."""
+    backup = target.with_name(".previous-" + target.name)
+    if is_link(backup) or is_link(target):
+        return False
+    if not backup.exists():
+        return True
+    if not prior or mcp_digests(read_mcp(backup, target.name)) != prior:
+        return False
+    if not target.exists():
+        backup.rename(target)
+    elif read_mcp(target):
+        # The complete replacement is visible. Only retire the acknowledged
+        # previous revision. Normal three-way comparison still checks user edits.
+        with tempfile.TemporaryDirectory(dir=target.parent, prefix=".mcp-old-") as tmp:
+            backup.rename(Path(tmp) / "previous")
+    else:
+        return False
+    return True
+
+
+def publish_mcp(target, payload, previous):
+    """Build out of sight, then publish a complete directory under the skill lock."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    backup = target.with_name(".previous-" + target.name)
+    with tempfile.TemporaryDirectory(dir=target.parent, prefix=".mcp-stage-") as tmp:
+        ready = Path(tmp) / target.name
+        for rel, text in payload.items():
+            atomic_write(ready / rel, text.encode())
+        if (read_mcp(ready) != payload or is_link(target) or is_link(backup) or backup.exists()
+                or target.exists() != bool(previous) or read_mcp(target) != previous):
+            return False
+        if previous:
+            target.rename(backup)
+        try:
+            if previous and read_mcp(backup, target.name) != previous:
+                return False
+            ready.rename(target)
+        finally:
+            if previous and not target.exists() and not is_link(target):
+                backup.rename(target)
+        if previous:
+            backup.rename(Path(tmp) / "previous")
+    return True
+
+
+def reconcile_mcp(name, destroot, remote_root, owned, remote, baseline, changed, canonical):
+    """Compare entire packages so concurrent edits cannot splice two revisions."""
+    prefix = "skills/" + name + "/"
+    if (not name.startswith("tiit-mcp-") or not MCP_ID.fullmatch(name.removeprefix("tiit-mcp-"))
+            or is_link(remote_root) or is_link(remote_root.parent)):
+        return False
+    prior = {k[len(prefix):]: v for k, v in baseline.items() if k.startswith(prefix) and v}
+    if not recover_mcp(destroot, prior) or not recover_mcp(remote_root, prior):
+        return False
+    local = read_mcp(destroot)
+    incoming = read_mcp(remote_root)
+    if (destroot.exists() and (not owned or not local)) or (remote_root.exists() and not incoming):
+        return False
+    left = mcp_digests(local)
+    right = mcp_digests(incoming)
+    if right != remote.get(name, {}):
+        return False
+    if left != right:
+        if left and right and left.keys() != right.keys():
+            return False
+        if left == prior and incoming:
+            target, payload, previous = destroot, incoming, local
+        elif right == prior and local:
+            target, payload, previous = remote_root, local, incoming
+        else:
+            return False
+        if not publish_mcp(target, payload, previous):
+            return False
+        for rel in payload:
+            if previous.get(rel) != payload[rel]:
+                if target == remote_root:
+                    PREPARED.add(prefix + rel)
+                changed[0] += 1
+    if left or right:
+        hashes = right if left == prior else left
+        canonical[name] = {"files": hashes}
+        baseline.update({prefix + path: digest for path, digest in hashes.items()})
+    return True
+
+
 def read_remote_skill_manifest(store):
     path = ensure_path(store, store / SKILL_MANIFEST)
     obj = load_json(path, None)
@@ -440,6 +597,8 @@ def reconcile_skills(profile, store, baseline, changed):
         if not path.startswith("skills/"): continue
         rest = path[len("skills/"):]
         root_name = rest.rsplit("/", 1)[0] if "/" in rest else ""
+        if rest.casefold().startswith("tiit-mcp-"):
+            root_name = rest.split("/", 1)[0]
         if root_name: roots.add(root_name)
 
     canonical = {name: {"files": dict(files)} for name, files in remote.items()}
@@ -481,6 +640,11 @@ def reconcile_skills(profile, store, baseline, changed):
             local_owned = bool(local_files) or imported_here
             if imported_here and not local_files and destroot.is_dir():
                 local_files = collect_skill_files(destroot)
+            if is_mcp(name, local_files) or is_mcp(name, remote.get(name, {})):
+                if (manifest_exists and not manifest_valid) or not reconcile_mcp(
+                        name, destroot, remote_root, local_owned, remote, baseline, changed, canonical):
+                    conflicts += 1
+                continue
 
             # A first inbound copy is allowed only for a proven remote root and an
             # absent local root. Record the new baseline immediately in the staged state.
