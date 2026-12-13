@@ -17,6 +17,15 @@ function Assert-True([bool]$Condition, [string]$Message) {
     if (!$Condition) { throw $Message }
 }
 
+$transferSourcePath = Join-Path $repoRoot 'panel-transfer.ps1'
+$transferSourceBytes = [IO.File]::ReadAllBytes($transferSourcePath)
+$hasTransferBom = $transferSourceBytes.Length -ge 3 -and [BitConverter]::ToString($transferSourceBytes, 0, 3) -ceq 'EF-BB-BF'
+Assert-True $hasTransferBom 'panel-transfer.ps1 must use UTF-8 with BOM for Windows PowerShell 5.1.'
+$transferTokens = $null
+$transferErrors = $null
+$null = [Management.Automation.Language.Parser]::ParseFile($transferSourcePath, [ref]$transferTokens, [ref]$transferErrors)
+Assert-True (!$transferErrors.Count) ("The original panel-transfer.ps1 cannot be parsed: " + ($transferErrors.Message -join ' | '))
+
 try {
     foreach ($directory in @($testRoot, $localData, $fakeHome, $fakeBin, (Join-Path $fakeHome 'profiles\tiit\memories'))) {
         New-Item -ItemType Directory -Path $directory -Force | Out-Null
@@ -1375,7 +1384,7 @@ $form.Add_Shown({
 '@
     $skillsFixture = $skillsFixture.Replace('[void]$dialog.ShowDialog($form)', $adviceProbe)
     [IO.File]::WriteAllText((Join-Path $testRoot 'panel-skills.ps1'), $skillsFixture, [Text.UTF8Encoding]::new($true))
-    $transferFixture = [IO.File]::ReadAllText((Join-Path $repoRoot 'panel-transfer.ps1'))
+    $transferFixture = [IO.File]::ReadAllText($transferSourcePath)
     $transferStart = @'
         if (!$info.RedirectStandardInput -or !$info.CreateNoWindow -or $info.UseShellExecute -or
             $info.Arguments -match 'Synthetic-|C:\\Demo' -or $info.Arguments -notmatch '--profile') {

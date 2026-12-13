@@ -1,4 +1,4 @@
-# Local profile archive and vault dialogs. Secrets go to the worker's stdin only.
+﻿# Local profile archive and vault dialogs. Secrets go to the worker's stdin only.
 
 function Test-PanelTransferBusy {
     for ($index = $workState.Chats.Count - 1; $index -ge 0; $index--) {
