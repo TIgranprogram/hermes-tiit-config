@@ -93,6 +93,23 @@ try {
             }
         }
     }
+    if (!$tools['python.exe']) {
+        # Use only a verified Python from the Hermes managed runtime as the isolated test Python.
+        # Do not add the Hermes executable directory to the child PATH.
+        . (Join-Path $source 'runtime.ps1')
+        $hermesCommand = Get-Command hermes -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($hermesCommand) {
+            $installDirectory = Get-TiitHermesInstallDirectory $hermesCommand.Source
+            $managedPython = if ($installDirectory) { Get-TiitHermesPython $installDirectory } else { $null }
+            if ($managedPython -and !(Test-Path -LiteralPath (Join-Path (Split-Path -Parent $managedPython) 'hermes.exe')) -and
+                !(Test-Path -LiteralPath (Join-Path (Split-Path -Parent $managedPython) 'hermes.cmd'))) {
+                $managedPythonDirectory = Split-Path -Parent $managedPython
+                $tools['python.exe'] = $managedPython
+                $dirs += $managedPythonDirectory
+                Write-Host '[INFO] Using the verified Hermes managed Python for isolated tests.'
+            }
+        }
+    }
     $environment = @{
         PATH = $dirs -join ';'; HOME = "$root\home"; USERPROFILE = "$root\home"
         LOCALAPPDATA = "$root\local"; APPDATA = "$root\app"; HERMES_HOME = "$root\home\hermes"
@@ -144,7 +161,7 @@ manifest = load('distribution.yaml')
 owned = ['SOUL.md', 'config.yaml', 'skills/project-start', 'plugins/tiit-learning/__init__.py',
          'plugins/tiit-learning/check_history.py', 'plugins/tiit-learning/max-status.ps1', 'plugins/tiit-learning/web_session.py',
          'plugins/tiit-learning/max_chat.py', 'plugins/tiit-learning/max_files.py', 'plugins/tiit-learning/plugin.yaml', 'distribution.yaml']
-if manifest.get('version') != '0.12.0' or manifest.get('distribution_owned') != owned:
+if manifest.get('version') != '0.13.0' or manifest.get('distribution_owned') != owned:
     raise ValueError('distribution.yaml: version or distribution_owned')
 plugin = load('plugins/tiit-learning/plugin.yaml')
 if plugin.get('name') != 'tiit-learning' or not {'pre_llm_call', 'pre_tool_call', 'post_llm_call'}.issubset(plugin.get('provides_hooks', [])):

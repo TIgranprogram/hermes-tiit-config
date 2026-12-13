@@ -9,6 +9,8 @@ import time
 MAX = "web.max.ru"
 ORIGIN = "https://" + MAX
 SEARCH_PAUSE = 2.5
+HISTORY_SCROLLS = 4
+HISTORY_SECONDS = 12
 FAILURES = {"not_found", "ambiguous", "login", "busy", "unknown", "unavailable", "blocked", "missing"}
 CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\u200b-\u200f\u2028-\u202e\u2066-\u2069\ud800-\udfff\ufeff]")
 
@@ -54,22 +56,62 @@ _SCRIPT = r"""function(origin, step, action, chat, query) {
             globalThis.tiitCandidate = button;
             return 'wait';
         }
+        if (action === 'history') {
+            const previous = one(document, 'main .openedChat');
+            const title = previous && one(previous, '.topbar .headerWrapper button.main span.title');
+            globalThis.tiitPreviousRows = previous && title?.textContent.trim() !== chat ?
+                new Set(all(previous, '.history .messageWrapper').filter(shown)) : null;
+        }
         button.click();
         globalThis.tiitOpened = chat;
         return 'opened';
     }
     if (globalThis.tiitOpened !== chat) return 'blocked';
+    let selection = action === 'history' ? globalThis.tiitHistory : null;
     const panel = one(document, 'main .openedChat');
-    if (!panel) return 'wait';
+    if (!panel) return selection ? 'blocked' : 'wait';
     const title = one(panel, '.topbar .headerWrapper button.main span.title');
-    if (!title) return 'wait';
+    if (!title) return selection ? 'blocked' : 'wait';
     if (title.textContent.trim() !== chat) return 'blocked';
+    if (selection && (selection.changed || panel !== selection.panel || title !== selection.title ||
+                      location.href !== selection.url || !panel.contains(selection.history))) return 'blocked';
     const rows = all(panel, '.history .messageWrapper').filter(shown);
     if (!rows.length) return 'wait';
     // MAX can nest an inner scrolling history in its layout container. Never
     // combine separate histories (for example a second discussion pane).
     const history = rows[0].closest('.history');
     if (!shown(history) || rows.some(row => row.closest('.history') !== history)) return 'ambiguous';
+    let scroller;
+    if (action === 'history') {
+        if (selection && selection.history !== history) return 'blocked';
+        if (globalThis.tiitPreviousRows && rows.some(row => globalThis.tiitPreviousRows.has(row))) return 'wait';
+        scroller = selection?.scroller;
+        if (scroller && (!panel.contains(scroller) || !scroller.contains(history))) return 'blocked';
+        if (!scroller) {
+            for (let node = history; panel.contains(node); node = node.parentElement) {
+                const style = getComputedStyle(node);
+                const range = node.scrollHeight - node.clientHeight;
+                if (range <= 0 || !/^(auto|scroll|overlay)$/.test(style.overflowY)) continue;
+                scroller ??= node;
+                const reverse = style.display.includes('flex') && style.flexDirection === 'column-reverse';
+                if (reverse ? node.scrollTop > -range + 0.5 : node.scrollTop > 0.5) {
+                    scroller = node;
+                    break;
+                }
+            }
+        }
+        if (step === 'older') {
+            if (!selection) return 'blocked';
+            if (!scroller) return 'end';
+            const before = scroller.scrollTop;
+            scroller.scrollBy({top: -Math.max(1, scroller.clientHeight * 0.85), behavior: 'instant'});
+            if (scroller.scrollTop === before) return 'end';
+            selection.scroller = scroller;
+            selection.scrolledAt = performance.now();
+            globalThis.tiitRows = null;
+            return 'scrolled';
+        }
+    }
     if (step === 'collect') {
         // Do not treat a transition between chats as a loaded history.
         const before = globalThis.tiitRows;
@@ -79,6 +121,16 @@ _SCRIPT = r"""function(origin, step, action, chat, query) {
             return 'wait';
         }
         if (performance.now()-globalThis.tiitSince < 900) return 'wait';
+        // Reaching the upper edge may trigger an asynchronous prepend.
+        if (selection?.scrolledAt && performance.now() - selection.scrolledAt < 1500) return 'wait';
+        if (action === 'history' && !selection) {
+            selection = {panel, title, history, scroller, url: location.href, changed: false, seen: new Set(), items: []};
+            new MutationObserver(() => { selection.changed = true; }).observe(title, {
+                subtree: true, childList: true, characterData: true
+            });
+            globalThis.tiitHistory = selection;
+            globalThis.tiitPreviousRows = null;
+        }
     }
     rows.sort((a,b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top);
     const date = row => {
@@ -115,8 +167,13 @@ _SCRIPT = r"""function(origin, step, action, chat, query) {
         button.click();
         return 'clicked';
     }
-    if (step !== 'collect' || !['read','search'].includes(action)) return 'blocked';
-    for (const row of rows.slice(-100)) {
+    if (step !== 'collect' || !['read','search','history'].includes(action)) return 'blocked';
+    const viewport = scroller?.getBoundingClientRect();
+    const displayed = viewport ? rows.filter(row => {
+        const bounds = row.getBoundingClientRect();
+        return bounds.bottom > viewport.top && bounds.top < viewport.bottom;
+    }) : rows;
+    for (const row of displayed.slice(-100)) {
         const text = one(row, '.bubbleContent > span.text:not(.meta,.author,.name)');
         if (!text || text.closest('.messageWrapper') !== row || text.closest('.meta,.author,.name')) continue;
         const value = text.innerText.replace(/\s+/g,' ').trim();
@@ -124,10 +181,20 @@ _SCRIPT = r"""function(origin, step, action, chat, query) {
         const at = action === 'read' ? 0 : value.toLowerCase().indexOf(query.toLowerCase());
         if (at < 0) continue;
         const start = Math.max(0,at-65);
-        items.push(date(row) + (start ? '…' : '') + value.slice(start,start+280) +
+        const stamp = date(row);
+        if (selection) {
+            const id = row.getAttribute('data-message-id');
+            const datetime = row.querySelector('time[datetime]')?.getAttribute('datetime');
+            const key = id ? 'id:' + id : 'text:' + (datetime || stamp) + '\n' + value;
+            if (selection.seen.has(key)) continue;
+            selection.seen.add(key);
+        }
+        items.push(stamp + (start ? '…' : '') + value.slice(start,start+280) +
                    (value.length > start+280 ? '…' : ''));
     }
-    return items.slice(-10);
+    if (!selection) return items.slice(-10);
+    selection.items = [...items, ...selection.items].slice(-10);
+    return selection.items;
 }"""
 
 
@@ -234,6 +301,20 @@ def _execute(call, frame, deadline, action, chat, query):
     if state != "opened":
         return _result(state if isinstance(state, str) and state in FAILURES else "unknown")
     result = wait_for("collect", 12)
+    if action == "history" and isinstance(result, list):
+        until = min(deadline - 2, time.monotonic() + HISTORY_SECONDS)
+        for _ in range(HISTORY_SCROLLS):
+            if time.monotonic() >= until:
+                break
+            state = operate("older")
+            if state == "end":
+                break
+            if state != "scrolled":
+                result = state
+                break
+            result = wait_for("collect", min(3, until - time.monotonic()))
+            if not isinstance(result, list):
+                break
     if action == "download" and result == "ready":
         return _download(call, frame, operate, query, deadline)
     if action == "download" or not isinstance(result, list):
@@ -247,9 +328,9 @@ def _execute(call, frame, deadline, action, chat, query):
 
 def run(root: Path, action: str, chat: str, query: str = "") -> dict:
     """Only called after local request and the plugin's background consent check."""
-    if (action not in ("read", "files", "search", "download") or
+    if (action not in ("read", "files", "search", "download", "history") or
             any(not isinstance(s, str) or s.strip() != s or len(s) > 160 or CONTROL.search(s)
-                for s in (chat, query)) or not chat or bool(query) != (action in ("download", "search"))):
+                for s in (chat, query)) or not chat or bool(query) != (action in ("download", "search", "history"))):
         return _result("blocked")
     try:
         web = _load("web_session.py")

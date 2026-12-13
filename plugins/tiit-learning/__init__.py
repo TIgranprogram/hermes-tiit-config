@@ -684,6 +684,27 @@ def _viewed_skills(history):
     return seen
 
 
+def _contains_max_turn(history):
+    """MAX request/result material must never enter side-question learning context."""
+    def strings(value):
+        if isinstance(value, str):
+            yield value
+        elif isinstance(value, list):
+            for item in value:
+                yield from strings(item)
+        elif isinstance(value, dict) and isinstance(value.get("text"), str):
+            yield value["text"]
+
+    for message in history if isinstance(history, list) else ():
+        content = message.get("content", "") if isinstance(message, dict) else ""
+        for text in strings(content):
+            if message.get("role") == "user" and _chat_intent(text):
+                return True
+            if re.search(r"(?im)^\s*(?:TIIT MAX|Вложения MAX)\b", text):
+                return True
+    return False
+
+
 def _documented_syntax_checks(history, start):
     pending = {}
     checked = []
@@ -1281,6 +1302,7 @@ CHAT_COMMANDS = {
     "files": r"(?:покажи|перечисли) (?:файлы|вложения) в чате",
     "read": r"прочитай последние сообщения в чате",
     "search": rf"найди {CHAT_FIELD} в чате",
+    "history": rf"найди в истории {CHAT_FIELD} в чате",
     "download": rf"(?:скачай|сохрани) файл {CHAT_FIELD} из чата",
 }
 CHAT_FAILURE = {
@@ -1560,6 +1582,9 @@ def register(ctx):
             if chat_turns.pop(key, None) is not None:
                 return
         if _chat_intent(user_message):
+            return
+        if _contains_max_turn(conversation_history):
+            LOG.info("TIIT learning skipped: MAX material is present in session history.")
             return
         if not _safe_path(skills):
             LOG.info("TIIT learning skipped: unsafe skill root.")

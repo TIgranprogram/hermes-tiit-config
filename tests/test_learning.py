@@ -381,6 +381,7 @@ class LearningEvidenceTests(unittest.TestCase):
                     ("files", "", "Пожалуйста, перечисли вложения в чате Макс "),
                     ("read", "", "Прочитай последние сообщения в чате MAX "),
                     ("search", "наличие", f"Найди {left}наличие{right} в чате MAX "),
+                    ("history", "остаток", f"Найди в истории {left}остаток{right} в чате MAX "),
                     ("download", "Акт.pdf", f"Скачай файл {left}Акт.pdf{right} из чата MAX ")):
                 self.assertTrue(learning._chat_intent(text + chat))
                 self.assertEqual(learning._chat_request(text + chat + "."), (action, "Склад 2", query))
@@ -390,7 +391,9 @@ class LearningEvidenceTests(unittest.TestCase):
                         cmd.replace("Склад", " Склад"), cmd.replace("Склад", "A\u202eB"),
                         cmd.replace("demo.pdf", "../demo.pdf"), cmd.replace("demo.pdf", "x:demo.pdf"),
                         cmd.replace("Склад", "x" * 161), 'Покажи файлы в чате MAX ""',
-                        "Покажи файлы в чате MAX Склад", "Прочитай последние сообщения в чате MAX «Демо“"):
+                        "Покажи файлы в чате MAX Склад", "Прочитай последние сообщения в чате MAX «Демо“",
+                        'Найди в истории остаток в чате MAX "Склад"',
+                        'Найди в истории "остаток" и прочитай сообщения в чате MAX "Склад"'):
             self.assertIsNone(learning._chat_request(invalid), invalid)
 
     def max_chat_fixture(self):
@@ -467,6 +470,15 @@ class LearningEvidenceTests(unittest.TestCase):
             identity.host_owner_subject.side_effect = OSError("no identity")
             hooks["pre_llm_call"](**args, turn_id="unknown")
         run.assert_called_once_with(settings.parent, "files", "Демо", "")
+
+    def test_history_action_reaches_adapter_as_history_through_registered_hook(self):
+        hooks, _, settings, _, run = self.max_chat_fixture()
+        run.return_value = {"status": "ok", "items": ["совпадение"], "partial": True}
+        result = hooks["pre_llm_call"](
+            user_message='Найди в истории „остаток“ в чате MAX „Демо“',
+            platform="local", session_id="history-session", turn_id="history-turn")
+        self.assertIn("совпадение", result["context"])
+        run.assert_called_once_with(settings.parent, "history", "Демо", "остаток")
 
     def test_chat_download_claim_survives_replay_and_adapter_failure(self):
         hooks, ctx, settings, adapter, run = self.max_chat_fixture()
@@ -559,6 +571,28 @@ class LearningEvidenceTests(unittest.TestCase):
             normal = select(user_message=message + "Не меняй файлы.")["context"]
             self.assertIn(name, normal)
             self.assertIn("Если пользователь допускает", normal)
+
+    def test_max_session_history_blocks_learning_but_clean_session_remains_learnable(self):
+        root, hooks, side_question = self.local_hooks()
+        mixed = successful_history()
+        mixed.insert(0, {"role": "user", "content": "Найди «остаток» в чате MAX «Демо»"})
+        hooks["post_llm_call"](side_question_token="mixed", conversation_history=mixed,
+                              assistant_response="Проверка прошла", platform="cli", session_id="mixed")
+        self.assertFalse(side_question.called)
+        split = successful_history()
+        split[0]["content"] = [{"type": "text", "text": "Найди «остаток» в чате MAX «Демо»"}]
+        hooks["post_llm_call"](side_question_token="split", conversation_history=split,
+                              assistant_response="Проверка прошла", platform="cli", session_id="split")
+        self.assertFalse(side_question.called)
+        result_label = successful_history()
+        result_label.append({"role": "tool", "content": [{"type": "text", "text": "Вложения MAX: 2"}]})
+        hooks["post_llm_call"](side_question_token="max-result", conversation_history=result_label,
+                              assistant_response="Проверка прошла", platform="cli", session_id="max-result")
+        self.assertFalse(side_question.called)
+        clean = successful_history()
+        hooks["post_llm_call"](side_question_token="clean", conversation_history=clean,
+                              assistant_response="Проверка прошла", platform="cli", session_id="clean")
+        self.assertTrue(side_question.called)
 
     def test_verification_hooks_load_only_installed_helper_and_record_failed_turns(self):
         root, _, _ = self.local_hooks()

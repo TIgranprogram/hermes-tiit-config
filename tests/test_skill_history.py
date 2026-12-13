@@ -2,11 +2,17 @@
 
 import hashlib
 import json
+import os
 import runpy
+import shutil
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 
 CATALOG = runpy.run_path(str(Path(__file__).resolve().parents[1] / "skill-catalog.py"))
@@ -227,12 +233,181 @@ class SkillHistoryTests(unittest.TestCase):
         row, = self.read()["sessions"]
         self.assertEqual(row["failed_checks"], [{"kind": "test", "count": 1}])
 
+    def test_history_distinguishes_creation_from_later_application(self):
+        self.action("skill_manage", {"action": "create", "name": "category/assembly"}, {"success": True})
+        self.view("category/assembly")
+        for session in ("use-1", "use-2"):
+            self.add_session(session, self.project)
+            self.view("category/assembly", session=session)
+            self.action("terminal", {"command": "python -m unittest test_fixture.py"},
+                        {"exit_code": 0, "output": "Ran 1 test\n\nOK"}, session=session)
+        other = self.project.with_name("another project")
+        other.mkdir()
+        self.add_session("use-3", other)
+        self.view("category/assembly", session="use-3")
+        later, next_session, creation = self.read()["sessions"]
+        for activity in (later, next_session):
+            self.assertEqual(activity["skill_reads"], [{"title": "Проверка сборки", "after_write": False,
+                                                        "supporting_file": False}])
+            self.assertEqual(activity["writes"], [])
+            self.assertEqual(activity["checks_since_edit"], ["test"])
+        self.assertEqual(creation["writes"], [{"title": "Проверка сборки", "action": "created"}])
+        self.assertTrue(creation["skill_reads"][0]["after_write"])
+        unrelated, = READ_HISTORY(self.profile, other, "dcba12345678", self.skills)["sessions"]
+        self.assertIsNone(unrelated["skill_reads"][0]["title"])
+
     def test_missing_project_and_legacy_database_are_distinct(self):
         self.assertEqual(READ_HISTORY(self.profile, None, None, [])["status"], "no-project")
         self.conn.execute("DROP TABLE messages")
         self.assertEqual(self.read()["status"], "unknown")
         self.assertEqual(READ_HISTORY(self.profile / "missing", self.project, PROJECT_ID, [])["status"], "unknown")
         self.assertFalse((self.profile / "missing").exists())
+
+
+class ProjectSkillReuseTests(unittest.TestCase):
+    query = "Проверка калибровки сборочного макета"
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+
+    def install_fixture(self, profile):
+        plugin = profile / "plugins" / "tiit-learning"
+        plugin.mkdir(parents=True)
+        plugin_source = Path(__file__).resolve().parents[1] / "plugins" / "tiit-learning"
+        for name in ("__init__.py", "check_history.py"):
+            shutil.copyfile(plugin_source / name, plugin / name)
+        skills = profile / "skills"
+        skills.mkdir()
+        (skills / ".bundled_manifest").write_text("project-start\n", encoding="utf-8")
+
+    def hooks(self, profile, workspace):
+        ctx = Mock()
+        bound = {}
+        ctx.register_hook.side_effect = bound.__setitem__
+        ctx.session_cwd.return_value = str(workspace)
+        ctx.session_source.return_value = "cli"
+        ctx.side_question.return_value = "null"
+        module = runpy.run_path(str(profile / "plugins" / "tiit-learning" / "__init__.py"))
+        with patch.dict(os.environ, {"TIIT_LEARNING_OFF": "0"}):
+            module["register"](ctx)
+        return module, bound, ctx.side_question
+
+    def save_fixture(self, profile, module, workspace):
+        candidate = json.dumps({
+            "purpose": "fixture-calibration", "description": self.query,
+            "conditions": "После изменения сборочного макета",
+            "steps": ["Запустить целевой набор для калибровки макета"],
+            "verification": "Проверка калибровки завершилась без ошибок", "evidence": 0,
+        }, ensure_ascii=False)
+        name, _, content, _ = module["_build_skill"](candidate, module["project_prefix"](workspace), {0: "verified"})
+        skill = profile / "skills" / name / "SKILL.md"
+        skill.parent.mkdir()
+        skill.write_bytes(content.encode("utf-8"))
+        return skill
+
+    def test_saved_skill_returns_in_later_sessions_and_stays_project_bound(self):
+        profile = self.root / "tiit"
+        self.install_fixture(profile)
+        skills = profile / "skills"
+        project, other = self.root / "project", self.root / "project-nearby"
+        suite = "import unittest\nclass Demo(unittest.TestCase):\n    def test_size(self):\n        self.assertEqual(2 + 2, 4)\n"
+        for workspace in (project, other):
+            workspace.mkdir()
+            (workspace / "test_fixture.py").write_text(suite, encoding="utf-8")
+
+        def receipt(tool, params, result):
+            return [
+                {"role": "assistant", "tool_calls": [{"id": tool, "function": {"name": tool,
+                    "arguments": json.dumps(params)}}]},
+                {"role": "tool", "tool_call_id": tool, "content": json.dumps(result)},
+            ]
+
+        def verified_turn(workspace, skill=None):
+            history = [{"role": "user", "content": self.query}]
+            if skill:
+                history += receipt("skill_view", {"name": skill.parent.name}, {
+                    "success": True, "path": f"{skill.parent.name}/SKILL.md", "skill_dir": str(skill.parent),
+                    "content": skill.read_text(encoding="utf-8"),
+                })
+            args = ["-m", "unittest", "discover", "-s", ".", "-p", "test_fixture.py"]
+            result = subprocess.run([sys.executable, "-I", "-B", *args], cwd=workspace, capture_output=True, text=True,
+                                    timeout=10, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("Ran 1 test", result.stderr)
+            return history + receipt("terminal", {"command": " ".join(["python", *args])},
+                                     {"exit_code": result.returncode, "output": result.stdout + result.stderr})
+
+        module, first, _ = self.hooks(profile, project)
+        self.assertIsNone(first["pre_llm_call"](user_message=self.query, platform="cli", session_id="create"))
+        skill = self.save_fixture(profile, module, project)
+        before = skill.read_bytes()
+
+        for cycle in range(1, 4):
+            session = f"application-{cycle}"
+            _, apply, reviewer = self.hooks(profile, project)
+            turn = {"user_message": self.query, "session_id": session, "platform": "cli"}
+            hint = apply["pre_llm_call"](**turn)["context"]
+            self.assertIn(skill.parent.name, hint)
+            self.assertIn(hashlib.sha256(before).hexdigest()[:12], hint)
+            self.assertEqual("отпечаток файла совпал" in hint, cycle > 1)
+            self.assertNotIn("test_fixture.py", hint)
+            _, foreign, _ = self.hooks(profile, other)
+            self.assertIsNone(foreign["pre_llm_call"](**turn))
+            foreign["post_llm_call"](user_message=self.query, platform="cli", session_id=f"foreign-{cycle}",
+                                     side_question_token=None, conversation_history=verified_turn(other, skill),
+                                     assistant_response=f"Применил {skill.parent.name}")
+            evidence = verified_turn(project, skill)
+            for turn_id in ("original", "replayed"):
+                apply["post_llm_call"](**turn, turn_id=turn_id, side_question_token="apply",
+                                       conversation_history=evidence,
+                                       assistant_response=f"Применил {skill.parent.name}")
+            reviewer.assert_called_once()
+            self.assertEqual(list(skills.glob("*/SKILL.md")), [skill])
+            self.assertEqual(skill.read_bytes(), before)
+            with closing(sqlite3.connect(profile / ".tiit-check-history.sqlite3")) as db:
+                self.assertEqual(db.execute("SELECT count(*) FROM checks").fetchone()[0], cycle)
+
+    @unittest.skipUnless(shutil.which("git"), "Git is required for the checkout identity fixture")
+    def test_same_named_git_origin_selects_project_skill_in_another_checkout(self):
+        profiles = [self.root / "tiit-a", self.root / "tiit-b"]
+        projects = [self.root / "checkout-a", self.root / "checkout-b"]
+        origin = "https://example.invalid/synthetic/assembly-fixture.git"
+        git_env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+        git_env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_ALLOW_PROTOCOL="file")
+
+        def git(project, *args):
+            result = subprocess.run(["git", "-C", str(project), *args], env=git_env, capture_output=True,
+                                    text=True, timeout=10, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+        for profile, project in zip(profiles, projects):
+            self.install_fixture(profile)
+            project.mkdir()
+            git(project, "init", "--quiet", "--template=")
+            git(project, "config", "--local", "remote.origin.url", origin)
+
+        first, _, _ = self.hooks(profiles[0], projects[0])
+        second, hooks, _ = self.hooks(profiles[1], projects[1])
+        prefix = first["project_prefix"](projects[0])
+        self.assertEqual(second["project_prefix"](projects[1]), prefix)
+        self.assertEqual(prefix, "tiit-learned-" + hashlib.sha256(
+            b"example.invalid/synthetic/assembly-fixture").hexdigest()[:12] + "-")
+
+        skill = self.save_fixture(profiles[0], first, projects[0])
+        received = profiles[1] / skill.relative_to(profiles[0])
+        received.parent.mkdir()
+        shutil.copyfile(skill, received)
+        select = hooks["pre_llm_call"]
+        hint = select(user_message=self.query, platform="cli", session_id="other-checkout")["context"]
+        self.assertIn(skill.parent.name, hint)
+        self.assertIn(hashlib.sha256(received.read_bytes()).hexdigest()[:12], hint)
+
+        for project in projects:
+            git(project, "config", "--local", "--unset", "remote.origin.url")
+        self.assertNotEqual(first["project_prefix"](projects[0]), second["project_prefix"](projects[1]))
+        self.assertIsNone(select(user_message=self.query, platform="cli", session_id="local-only"))
 
 
 class SkillCardTests(unittest.TestCase):

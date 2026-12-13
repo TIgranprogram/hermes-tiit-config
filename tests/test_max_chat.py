@@ -37,6 +37,9 @@ document.querySelector('input').oninput=e=>{
     row('Wrong',true);
     row('Repeat',true);
     row('Mixed',true);
+    row('Archive',true);
+    row('Changed',true);
+    row('Moved',true);
     row('Duplicate',false);
     row('Duplicate',false);
     const split=document.createElement('span'); split.className='separator'; list.append(split);
@@ -55,6 +58,55 @@ function openFixture(name) {
         const history=panel.querySelector('.history');
         history.after(history.cloneNode(true));
     }
+    if (['Archive','Changed','Moved'].includes(name)) installHistory(panel, name);
+}
+function installHistory(panel, name) {
+    const scroller=panel.querySelector('.history');
+    const history=scroller.firstElementChild;
+    scroller.style.cssText='height:96px; overflow:auto; overflow-anchor:none';
+    history.style.overflowY='auto';
+    const first=history.firstElementChild;
+    first.setAttribute('data-message-id','latest');
+    first.style.height='65px';
+    history.lastElementChild.style.height='31px';
+    const spacer=document.createElement('div');
+    spacer.style.height='120px';
+    history.prepend(spacer);
+    // More than 100 later DOM rows remain mounted when older rows arrive.
+    for (let i=0; i<120; i++) {
+        const row=document.createElement('div');
+        row.className='messageWrapper';
+        row.style.height='1px';
+        first.before(row);
+    }
+    scroller.scrollTop=scroller.scrollHeight;
+    let previous=scroller.scrollTop;
+    let loaded=false;
+    scroller.onscroll=()=>{
+        if (scroller.scrollTop >= previous) return;
+        previous=scroller.scrollTop;
+        fetch('/scroll');
+        if (loaded) return;
+        loaded=true;
+        setTimeout(()=>{
+            if (name==='Changed') panel.querySelector('.topbar .title').textContent='Other';
+            if (name==='Moved') window.history.pushState({}, '', '/other-chat');
+            function older(id, clock, body) {
+                const row=document.createElement('div');
+                row.className='messageWrapper';
+                row.style.height='24px';
+                if (id) row.setAttribute('data-message-id',id);
+                row.innerHTML=`<div class="bubbleContent"><span class="text">${body}</span></div>` +
+                    `<div class="meta"><span class="text">${clock}</span></div>`;
+                return row;
+            }
+            spacer.replaceWith(older('earliest','8:01','Fixture older message'),
+                older('earliest','8:01','Fixture older message'),
+                older('same-a','8:03','Fixture identical'), older('same-b','8:03','Fixture identical'),
+                older(null,'8:06','Fixture without an ID'));
+            first.replaceWith(first.cloneNode(true));
+        },1100);
+    };
 }
 function downloadFixture(){
     const a = document.createElement('a');
@@ -97,7 +149,8 @@ class MaxChatTests(unittest.TestCase):
     def test_invalid_requests_cannot_launch_chrome(self):
         with mock.patch.dict(CHAT, _load=mock.Mock()) as env:
             for args in (("send", "Demo"), ("read", ""), ("files", "Demo\n"), ("read", "Demo", "other"),
-                         ("search", "Demo"), ("download", "Demo", "\x00"), ("read", "x" * 161)):
+                         ("search", "Demo"), ("history", "Demo"), ("history", "Demo", " "),
+                         ("history", "Demo", "x" * 161), ("download", "Demo", "\x00"), ("read", "x" * 161)):
                 self.assertEqual(RUN(self.root, *args), {"status": "blocked", "items": [], "partial": True})
             env["_load"].assert_not_called()
 
@@ -161,6 +214,35 @@ class MaxChatTests(unittest.TestCase):
                         self.assertEqual(CHAT["_download"](*args)["items"], ["sample.txt"])
                     self.assertEqual(call.call_args, mock.call("Browser.setDownloadBehavior", behavior="deny"))
 
+    def test_history_obeys_scroll_and_time_limits(self):
+        for remaining, expected in ((30, 4), (2, 0)):
+            with self.subTest(remaining=remaining):
+                steps = []
+
+                def call(method, **kwargs):
+                    if method == "Page.createIsolatedWorld":
+                        return {"executionContextId": 123}
+                    if method == "Input.insertText":
+                        return {}
+                    step = kwargs["arguments"][1]["value"]
+                    steps.append(step)
+                    values = {"focus": "focused", "open": "opened", "collect": ["Fixture"], "older": "scrolled"}
+                    return {"result": {"value": values[step]}}
+
+                with mock.patch.object(CHAT["time"], "sleep"):
+                    deadline = time.monotonic() + remaining
+                    if not expected:
+                        # The initial collection succeeds just as the scroll budget expires.
+                        def clock():
+                            return deadline - 1 if "collect" in steps else deadline - 3
+
+                        with mock.patch.object(CHAT["time"], "monotonic", clock):
+                            result = CHAT["_execute"](call, "frame", deadline, "history", "Archive", "fixture")
+                    else:
+                        result = CHAT["_execute"](call, "frame", deadline, "history", "Archive", "fixture")
+                self.assertEqual(steps.count("older"), expected)
+                self.assertEqual(result, {"status": "ok", "items": ["Fixture"], "partial": True})
+
     @unittest.skipUnless(os.name == "nt" and importlib.util.find_spec("psutil") and
                          importlib.util.find_spec("websockets"), "Requires managed Windows browser runtime")
     def test_isolated_browser(self):
@@ -212,6 +294,18 @@ class MaxChatTests(unittest.TestCase):
                 with self.subTest(action=action):
                     self.assertEqual(RUN(self.root, action, "Fixture", query),
                                      {"status": "ok", "items": items, "partial": True})
+            self.assertEqual(RUN(self.root, "search", "Archive", "older"),
+                             {"status": "ok", "items": [], "partial": True})
+            self.assertNotIn("/scroll", visits)
+            self.assertEqual(RUN(self.root, "history", "Archive", "FIXTURE"), {
+                "status": "ok", "partial": True, "items": [
+                    "8:01 · Fixture older message", "8:03 · Fixture identical", "8:03 · Fixture identical",
+                    "8:06 · Fixture without an ID", "8:10 · Fixture message"]})
+            self.assertEqual(visits.count("/scroll"), 3)
+            for name in ("Changed", "Moved"):
+                with self.subTest(name=name):
+                    self.assertEqual(RUN(self.root, "history", name, "fixture"),
+                                     {"status": "blocked", "items": [], "partial": True})
             self.assertNotIn("/attachment", visits)
             saved = RUN(self.root, "download", "Fixture", "sample.txt")
             self.assertEqual(saved, {"status": "ok", "items": ["sample.txt"], "partial": True})

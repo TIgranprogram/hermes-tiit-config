@@ -23,19 +23,26 @@ function Assert-True([bool]$Condition, [string]$Message) {
     if (!$Condition) { throw $Message }
 }
 
-function Invoke-ChatFixture([string]$Mode, [string]$ProviderId = 'openai-codex', [string]$Action = 'Chat') {
+function Invoke-ChatFixture([string]$Mode, [string]$ProviderId = 'openai-codex', [string]$Action = 'Chat', [switch]$ReuseProfile) {
     $state = Join-Path $testRoot $Mode
     $profile = Join-Path $state 'profile'
     $workspace = if ($Action -eq 'StudyProject') { $studyProject } else { $project }
     [IO.File]::WriteAllText((Join-Path $workspace 'README.md'), 'Synthetic project fixture', $utf8)
     $skills = Join-Path $profile 'skills'
     $local = Join-Path $skills 'local-fixture'
-    foreach ($directory in @($state, $profile, $skills, $local)) {
-        New-Item -ItemType Directory -Path $directory -Force | Out-Null
+    if ($ReuseProfile) {
+        foreach ($marker in 'before-chat.started', 'after-chat.queued', 'chat-start.json', 'chat-completed', 'hermes-trace', 'hermes-errors') {
+            $markerPath = Join-Path $state $marker
+            if (Test-Path -LiteralPath $markerPath) { Remove-Item -LiteralPath $markerPath }
+        }
+    } else {
+        foreach ($directory in @($state, $profile, $skills, $local)) {
+            New-Item -ItemType Directory -Path $directory -Force | Out-Null
+        }
+        [IO.File]::WriteAllText((Join-Path $profile 'distribution.yaml'), 'name: tiit')
+        [IO.File]::WriteAllText((Join-Path $local 'SKILL.md'), "---`nname: local-fixture`ntitle: Проверка макета`ndescription: Проверка единиц`nscope: portable`n---`n## Действия`n`n- Сверить единицы измерения", $utf8)
+        [IO.File]::WriteAllText((Join-Path $skills '.usage.json'), '{"local-fixture":{"created_by":"agent"}}')
     }
-    [IO.File]::WriteAllText((Join-Path $profile 'distribution.yaml'), 'name: tiit')
-    [IO.File]::WriteAllText((Join-Path $local 'SKILL.md'), "---`nname: local-fixture`ntitle: Проверка макета`ndescription: Проверка единиц`nscope: portable`n---`n## Действия`n`n- Сверить единицы измерения", $utf8)
-    [IO.File]::WriteAllText((Join-Path $skills '.usage.json'), '{"local-fixture":{"created_by":"agent"}}')
 
     $startInfo = New-Object Diagnostics.ProcessStartInfo
     $startInfo.FileName = $engine
@@ -89,6 +96,10 @@ function Invoke-ChatFixture([string]$Mode, [string]$ProviderId = 'openai-codex',
     Assert-True ($snapshot.local -and $snapshot.requested -eq $expectBefore -and $snapshot.correctFolder -and $snapshot.correctModel) "${Mode}: local profile, startup sync request, workspace or model did not reach Hermes. $($snapshot | ConvertTo-Json -Compress)"
     Assert-True ($snapshot.correctStudy -and $snapshot.oneShot -eq ($Action -eq 'StudyProject') -and !$snapshot.yolo) "${Mode}: unexpected prompt transport or chat flags."
     Assert-True ($snapshot.imported -eq ($expectBefore -and $Mode -ne 'offline')) "${Mode}: skill visibility at Hermes startup did not match sync outcome."
+    if ($Mode -eq 'repeat-chat') {
+        $expectedPrevious = if ($ReuseProfile) { 'Ambiguity check saved in a prior session' } else { '' }
+        Assert-True ($snapshot.previousSession -ceq $expectedPrevious) "${Mode}: unexpected persisted skill contents at the next launch."
+    }
     if ($snapshot.queryPath) {
         Assert-True (!(Test-Path -LiteralPath $snapshot.queryPath)) "${Mode}: rendered query-file remained after Hermes exited."
     }
@@ -443,6 +454,8 @@ $queryIndex = [Array]::IndexOf([string[]]$arguments, '--query-file')
 $studyMode = $env:TIIT_LEARNING_TEST_MODE -in 'study-project', 'study-incomplete'
 $auditMode = $env:TIIT_LEARNING_TEST_MODE -eq 'audit-skills'
 $libraryMode = $env:TIIT_LEARNING_TEST_MODE -eq 'library-chat'
+$sessionSkill = Join-Path $skills 'session-fixture/SKILL.md'
+$previousSession = if (Test-Path -LiteralPath $sessionSkill -PathType Leaf) { [IO.File]::ReadAllText($sessionSkill) } else { '' }
 $promptOkay = !$studyMode -and !$auditMode -and $queryIndex -lt 0
 $cwdOkay = $inputIndex -ge 0 -and $inputIndex + 1 -lt $arguments.Count -and $arguments[$inputIndex + 1] -eq $env:TIIT_LEARNING_TEST_HERMES_CWD
 $inputFolder = if ($inputIndex -ge 0) { $arguments[$inputIndex + 1] }
@@ -490,6 +503,7 @@ if ($libraryMode) {
 [ordered]@{
     local = Test-Path -LiteralPath (Join-Path $skills 'local-fixture/SKILL.md') -PathType Leaf
     imported = Test-Path -LiteralPath (Join-Path $skills 'imported-fixture/SKILL.md') -PathType Leaf
+    previousSession = $previousSession
     requested = Test-Path -LiteralPath (Join-Path $state 'before-chat.started') -PathType Leaf
     correctFolder = $cwdOkay
     actualFolder = $env:TIIT_LEARNING_TEST_HERMES_CWD
@@ -501,6 +515,10 @@ if ($libraryMode) {
     oneShot = ($arguments -contains '--oneshot')
     yolo = ($arguments -contains '--yolo')
 } | ConvertTo-Json -Compress | Set-Content -LiteralPath (Join-Path $state 'chat-start.json') -Encoding UTF8
+if ($env:TIIT_LEARNING_TEST_MODE -eq 'repeat-chat' -and !$previousSession) {
+    [void][IO.Directory]::CreateDirectory((Split-Path -Parent $sessionSkill))
+    [IO.File]::WriteAllText($sessionSkill, 'Ambiguity check saved in a prior session')
+}
 [IO.File]::WriteAllText((Join-Path $state 'chat-completed'), 'completed')
 if ($studyMode) {
     $events = @(
@@ -548,7 +566,7 @@ if ($env:TIIT_LEARNING_TEST_MODE -eq 'offline') { exit 1 }
 Start-Sleep -Milliseconds 450
 $profile = Join-Path $state 'profile'
 $skill = Join-Path $profile 'skills/imported-fixture'
-New-Item -ItemType Directory -Path $skill | Out-Null
+New-Item -ItemType Directory -Path $skill -Force | Out-Null
 [IO.File]::WriteAllText((Join-Path $skill 'SKILL.md'), 'arrived before startup')
 [IO.File]::WriteAllText((Join-Path $profile '.tiit-experience-ready'), 'ready')
 exit 0
@@ -556,6 +574,8 @@ exit 0
 
     Invoke-ChatFixture 'online'
     Invoke-ChatFixture 'offline'
+    Invoke-ChatFixture 'repeat-chat'
+    foreach ($session in 2..3) { Invoke-ChatFixture 'repeat-chat' -ReuseProfile }
     Invoke-ChatFixture 'other-provider' 'qwen-oauth'
     Invoke-ChatFixture 'study-project' 'openai-codex' 'StudyProject'
     Invoke-ChatFixture 'study-incomplete' 'openai-codex' 'StudyProject'
@@ -613,7 +633,7 @@ exit 0
         $view = Invoke-AccountFixture $item.Mode 'status.ps1' @('-Section', $item.Section) 0
         Assert-True ($view.Text -ceq $item.Text) "$($item.Mode) did not preserve the auth view contract."
     }
-    "TIIT learning startup and post-exit sync passed with PowerShell $($PSVersionTable.PSVersion)."
+    "TIIT learning startup, repeated sessions and post-exit sync passed with PowerShell $($PSVersionTable.PSVersion)."
 } finally {
     if (Test-Path -LiteralPath $testRoot -PathType Container) {
         $resolved = (Resolve-Path -LiteralPath $testRoot).ProviderPath

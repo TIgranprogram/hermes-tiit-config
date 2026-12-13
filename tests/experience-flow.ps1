@@ -3,7 +3,8 @@
 param()
 $ErrorActionPreference = 'Stop'
 $sourceRepo = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
-$testRoot = Join-Path ([IO.Path]::GetTempPath()) ('hermes-experience-flow-' + [guid]::NewGuid().ToString('N'))
+$temporaryRoot = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\') + '\'
+$testRoot = Join-Path $temporaryRoot ('hermes-experience-flow-' + [guid]::NewGuid().ToString('N'))
 $origin = Join-Path $testRoot 'origin.git'
 $seed = Join-Path $testRoot 'seed'
 $app = Join-Path $testRoot 'app'
@@ -129,6 +130,56 @@ function Invoke-Git([string]$WorkingDirectory,[string[]]$Arguments,[int]$Timeout
     Assert-Test ((Get-Content -Raw (Join-Path $profileB 'memories/MEMORY.md')) -eq "From machine A`n") ('Machine B did not receive memory. ' + (Get-Content -Raw (Join-Path $profileB 'memories/MEMORY.md')) + ' / ' + $second.Output)
     Assert-Test ((Get-Content -Raw (Join-Path $profileB 'skills/local-demo/SKILL.md')) -eq "# local skill`n") 'Machine B did not receive skill.'
 
+    $skillPath = 'skills/local-demo/SKILL.md'
+    $skillA = Join-Path $profileA $skillPath
+    $skillB = Join-Path $profileB $skillPath
+    $contentFromB = "# Revised on machine B`n"
+    [IO.File]::WriteAllText($skillB, $contentFromB)
+    $exportB = Run-Experience 'machine-b' $profileB
+    Assert-Test ($exportB.ExitCode -eq 0 -and $exportB.Result.ok) ('Machine B could not export the imported skill after editing it: ' + $exportB.Output)
+    $importA = Run-Experience 'machine-a' $profileA
+    Assert-Test ($importA.ExitCode -eq 0 -and $importA.Result.ok) ('Machine A could not receive the edit: ' + $importA.Output)
+    Assert-Test ([IO.File]::ReadAllText($skillA) -ceq $contentFromB) 'The new skill revision did not travel back to its original author.'
+
+    $beforeRepeat = Invoke-TestGit $origin @('rev-parse', 'main')
+    foreach ($machine in @(@{ Name = 'machine-a'; Profile = $profileA }, @{ Name = 'machine-b'; Profile = $profileB })) {
+        $repeat = Run-Experience $machine.Name $machine.Profile
+        Assert-Test ($repeat.ExitCode -eq 0 -and $repeat.Result.ok) ('Repeat sync failed: ' + $repeat.Output)
+        Assert-Test ((Invoke-TestGit $origin @('rev-parse', 'main')) -ceq $beforeRepeat) 'Repeat sync of the skill created another Git revision.'
+        Assert-Test ([IO.File]::ReadAllText((Join-Path $machine.Profile $skillPath)) -ceq $contentFromB) 'Repeat sync changed the skill bytes.'
+    }
+
+    $divergedA = '# Independent edit on machine A'
+    $divergedB = '# Independent edit on machine B'
+    [IO.File]::WriteAllText($skillA, "$divergedA`n")
+    [IO.File]::WriteAllText($skillB, "$divergedB`n")
+    $firstEdit = Run-Experience 'machine-a' $profileA
+    Assert-Test ($firstEdit.ExitCode -eq 0 -and $firstEdit.Result.ok) ('Machine A could not publish its edit: ' + $firstEdit.Output)
+    $conflict = Run-Experience 'machine-b' $profileB
+    Assert-Test ($conflict.ExitCode -eq 0 -and $conflict.Result.ok -and $conflict.Result.message -match ': 1\.') ('Machine B did not report one skill conflict: ' + $conflict.Output)
+    Assert-Test ([IO.File]::ReadAllText($skillA) -ceq "$divergedA`n") 'Conflict modified the source profile.'
+    Assert-Test ([IO.File]::ReadAllText($skillB) -ceq "$divergedB`n") 'Conflict overwrote the local skill edit.'
+    Assert-Test ((Invoke-TestGit $origin @('show', "main:$skillPath")) -ceq $divergedA) 'Conflict overwrote the published skill edit.'
+
+    $snapshots = @((Invoke-TestGit $origin @('ls-tree', '-r', '--name-only', 'main', '--', 'conflicts')) -split "`n")
+    Assert-Test ($snapshots.Count -eq 2) 'Conflict did not store exactly two snapshots.'
+    foreach ($side in @(@{ Name = 'local'; Body = $divergedB }, @{ Name = 'remote'; Body = $divergedA })) {
+        $snapshot = @($snapshots | Where-Object { $_ -match ('\.' + $side.Name + '\.') })
+        Assert-Test ($snapshot.Count -eq 1) ('Missing conflict snapshot for ' + $side.Name)
+        $snapshotText = Invoke-TestGit $origin @('show', ('main:' + $snapshot[0]))
+        Assert-Test ($snapshotText.EndsWith("Source: $skillPath`n`n$($side.Body)", [StringComparison]::Ordinal)) ('Wrong content in conflict snapshot for ' + $side.Name)
+    }
+    $conflictSha = Invoke-TestGit $origin @('rev-parse', 'main')
+    $repeatConflict = Run-Experience 'machine-b' $profileB
+    Assert-Test ($repeatConflict.ExitCode -eq 0 -and $repeatConflict.Result.ok -and $repeatConflict.Result.message -match ': 1\.') 'Repeating the conflict did not preserve its status.'
+    Assert-Test ((Invoke-TestGit $origin @('rev-parse', 'main')) -ceq $conflictSha) 'Repeating the conflict created another Git revision.'
+    Assert-Test ([IO.File]::ReadAllText($skillB) -ceq "$divergedB`n") 'Repeating the conflict overwrote the local edit.'
+
+    [IO.File]::WriteAllText($skillB, "$divergedA`n")
+    $resolvedConflict = Run-Experience 'machine-b' $profileB
+    Assert-Test ($resolvedConflict.ExitCode -eq 0 -and $resolvedConflict.Result.ok -and $resolvedConflict.Result.message -notmatch ': 1\.') 'Explicitly choosing the published skill revision did not clear the conflict.'
+    Assert-Test ((Invoke-TestGit $origin @('rev-parse', 'main')) -ceq $conflictSha) 'Resolving the conflict to the published version altered the snapshots or skill in Git.'
+
     # A rejected push must leave the acknowledged baseline untouched; the same data must succeed on retry.
     $stateA = Join-Path (Join-Path $testRoot 'machine-a-local') 'Hermes-TIIT-Panel/experience/state/baseline.json'
     $before = [IO.File]::ReadAllText($stateA)
@@ -186,7 +237,7 @@ function Invoke-Git([string]$WorkingDirectory,[string[]]$Arguments,[int]$Timeout
     Assert-Test ($repeatC.ExitCode -eq 0 -and $repeatC.Result.ok) 'Post-race idempotent retry failed.'
     Assert-Test ((& git --git-dir $origin rev-parse main).Trim() -eq $headBeforeRepeat) 'Post-race repeat created another remote revision.'
 
-    'Experience flow passed: bare transport, two profiles, push rejection, non-FF race retry, auth/offline handling, and idempotent repeat.'
+    'Experience flow passed: round-trip skill edits, repeat sync, preserved conflict and snapshots, push rejection, non-FF race retry, and auth/offline handling.'
 } finally {
     $env:LOCALAPPDATA = $oldLocalAppData
     $env:PATH = $oldPath
@@ -196,5 +247,11 @@ function Invoke-Git([string]$WorkingDirectory,[string[]]$Arguments,[int]$Timeout
     Remove-Item Env:TIIT_EXPERIENCE_TEST_SHA -ErrorAction SilentlyContinue
     Remove-Item Env:TIIT_EXPERIENCE_TEST_RACE_WORK -ErrorAction SilentlyContinue
     Remove-Item Env:TIIT_EXPERIENCE_TEST_RACE_SHA -ErrorAction SilentlyContinue
-    if (Test-Path -LiteralPath $testRoot) { Remove-Item -LiteralPath $testRoot -Recurse -Force -ErrorAction SilentlyContinue }
+    if (Test-Path -LiteralPath $testRoot -PathType Container) {
+        $resolved = (Resolve-Path -LiteralPath $testRoot).ProviderPath
+        if (!$resolved.StartsWith($temporaryRoot, [StringComparison]::OrdinalIgnoreCase)) {
+            throw 'Refusing to remove a fixture outside the temporary directory.'
+        }
+        Remove-Item -LiteralPath $resolved -Recurse -Force -ErrorAction SilentlyContinue
+    }
 }
