@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import runpy
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -23,6 +24,93 @@ class BrowserLoginTests(unittest.TestCase):
         (self.profile / "config.yaml").write_text("vault:\n  key_storage: file\n", encoding="utf-8")
         self.entry = dict(label="Demo", username="example@example.invalid", secret=PASSWORD,
                           origin=ORIGIN, notes="Never publish this note")
+
+    def test_native_inventory_is_metadata_only_and_export_is_limited_to_login_password(self):
+        root = self.profile / "vault"
+        root.mkdir()
+        (root / "vault.json.enc").write_bytes(b"synthetic")
+        store = MagicMock()
+        first, second = (
+            SimpleNamespace(id="vault_" + suffix * 12, label="Work", kind="login",
+                            created_at="2026-12-13T10:00:00+00:00", identifier="demo", origin=ORIGIN)
+            for suffix in ("a", "b")
+        )
+        store.list_items.return_value = [first, second, SimpleNamespace(kind="payment"), SimpleNamespace(kind="address")]
+        store.resolve_secret.return_value = {"password": PASSWORD, "otp_secret": "Never transferred"}
+        store.get_meta.return_value = second
+        with patch.dict(API["list_logins"].__globals__, _native=MagicMock()) as module:
+            module["_native"].return_value.__enter__.return_value = store, lambda x: x, lambda: "file"
+            rows = API["list_logins"](self.profile, set())
+            self.assertEqual(len(rows), 2)
+            self.assertNotEqual(rows[0]["id"], rows[1]["id"])
+            self.assertEqual(API["list_logins"](self.profile, {first.id}), [rows[1]])
+            store.resolve_secret.assert_not_called()
+            exported = API["transfer_logins"](self.profile, {first.id})
+            self.assertEqual(exported, [dict(rows[1], secret=PASSWORD)])
+            store.resolve_secret.assert_called_once_with(second.id)
+            with self.assertRaises(RuntimeError):
+                API["delete_login"](self.profile, rows[0])
+            store.remove_item.assert_not_called()
+            API["delete_login"](self.profile, rows[1])
+            store.remove_item.assert_called_once_with(second.id)
+            store.get_meta.return_value = None
+            with self.assertRaises(RuntimeError) as refusal:
+                API["transfer_logins"](self.profile, {first.id})
+            self.assertNotIn(PASSWORD, str(refusal.exception))
+            self.assertIsNone(refusal.exception.__context__)
+
+    def test_missing_store_does_not_require_hermes_and_corruption_does_not_look_empty(self):
+        with patch.dict(API["list_logins"].__globals__, _native=MagicMock()) as module:
+            self.assertEqual(API["list_logins"](self.profile, set()), [])
+            root = self.profile / "vault"
+            self.assertFalse(root.exists())
+            root.mkdir()
+            (root / "vault.json.enc").touch()
+            with self.assertRaises(RuntimeError):
+                API["list_logins"](self.profile, set())
+            module["_native"].assert_not_called()
+
+    @unittest.skipUnless(importlib.util.find_spec("hermes_cli") and os.name == "nt", "Windows Hermes required")
+    def test_saved_login_appears_without_copy_then_moves_as_an_inactive_record(self):
+        vault = runpy.run_path(str(Path(__file__).resolve().parents[1] / "vault.py"))
+        call = vault["handle_request"]
+        with API["_native"](self.profile) as (store, _, _):
+            first = store.add_item("login", "Saved in Hermes", {
+                "identifier_type": "email", "identifier": self.entry["username"], "password": PASSWORD
+            }, origin=ORIGIN)
+        source = call(self.profile, {"action": "list"})
+        self.assertNotIn(PASSWORD, str(source))
+        self.assertNotIn(first.id, str(source))
+        row, = source["entries"]
+        self.assertTrue(row["native_only"])
+        self.assertEqual(row["origin"], ORIGIN)
+        self.assertEqual(row["label"], "Saved in Hermes")
+        self.assertFalse((self.profile / vault["VAULT_FILENAME"]).exists())
+        self.assertEqual(vault["native_login_ids"](self.profile), {row["id"]})
+        self.assertFalse(call(self.profile, {"action": "update", "id": row["id"], "label": "other"})["ok"])
+        self.assertFalse(call(self.profile, {"action": "reveal", "id": row["id"]})["ok"])
+        bound = call(self.profile, {"action": "create", "label": "Added in panel", "username": "alice",
+                                    "origin": ORIGIN, "secret": "Other test login"})
+        self.assertTrue(bound["ok"], bound)
+        self.assertEqual(len(call(self.profile, {"action": "list"})["entries"]), 2)
+        exported = vault["transfer_entries"](self.profile)
+        self.assertEqual(len(exported), 2)
+        self.assertNotIn(first.id, str(exported))
+        for data in exported:
+            self.assertEqual(data["saved_origin"], ORIGIN)
+            self.assertNotIn("origin", data)
+            self.assertNotIn("native_handle", data)
+        self.assertEqual(vault["transfer_entries"](self.profile), exported)
+        other = self.profile.parent / "other" / "tiit"
+        other.mkdir(parents=True)
+        (other / vault["VAULT_FILENAME"]).write_bytes(vault["encode_entries"](exported))
+        restored = call(other, {"action": "list"})["entries"]
+        self.assertEqual(len(restored), 2)
+        self.assertTrue(all(not record["origin"] and record["saved_origin"] == ORIGIN for record in restored))
+        self.assertFalse((other / "vault").exists())
+        self.assertTrue(call(self.profile, {"action": "delete", "id": row["id"]})["ok"])
+        self.assertEqual(call(self.profile, {"action": "list"})["entries"], [bound["entry"]])
+        self.assertEqual(len(vault["transfer_entries"](self.profile)), 1)
 
     def test_publish_only_requested_metadata_and_revoke_only_matching_login(self):
         store = MagicMock()

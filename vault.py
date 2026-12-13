@@ -1,4 +1,4 @@
-"""User-managed TIIT secrets, protected locally by Windows DPAPI CurrentUser."""
+"""TIIT secrets protected by Windows DPAPI and local Hermes website logins."""
 import base64
 import ctypes
 import hashlib
@@ -132,13 +132,25 @@ def _origin(value):
     return "https://" + host + (f":{match[2]}" if match[2] not in (None, "443") else "")
 
 
+def _saved_origin(value):
+    """A display hint, never an authorization. HTTP logins stay inactive."""
+    if isinstance(value, str) and value.startswith("http://"):
+        # Validate the host as strictly as HTTPS, retaining the HTTP port.
+        candidate = "https://" + value[7:]
+        match = HTTPS.fullmatch(candidate)
+        _origin(candidate)
+        port = match[2]
+        return "http://" + match[1].lower() + (f":{port}" if port not in (None, "80") else "")
+    return _origin(value)
+
+
 def _validated_entries(entries):
     if not isinstance(entries, list) or len(entries) > MAX_ENTRIES:
         raise VaultError("Неверный формат или размер сейфа.")
     ids = set()
     result = []
     for entry in entries:
-        if not isinstance(entry, dict) or set(entry) not in (ENTRY_FIELDS, ENTRY_FIELDS | LOCAL_FIELDS):
+        if not isinstance(entry, dict) or set(entry) - {"saved_origin"} not in (ENTRY_FIELDS, ENTRY_FIELDS | LOCAL_FIELDS):
             raise VaultError("В сейфе обнаружена запись неверного формата.")
         entry_id, updated = entry["id"], entry["updated"]
         if not isinstance(entry_id, str) or not ENTRY_ID.fullmatch(entry_id) or entry_id in ids:
@@ -157,7 +169,11 @@ def _validated_entries(entries):
         if (not isinstance(handle, str) or (handle and not NATIVE_HANDLE.fullmatch(handle))
                 or bool(handle) != bool(origin) or (origin and not fields["username"])):
             raise VaultError("Неверная привязка сайта в сейфе.")
-        result.append({"id": entry_id, "updated": updated, **fields, "origin": origin, "native_handle": handle})
+        row = {"id": entry_id, "updated": updated, **fields, "origin": origin, "native_handle": handle}
+        saved = _saved_origin(entry.get("saved_origin", ""))
+        if saved and not origin:
+            row["saved_origin"] = saved
+        result.append(row)
     return result
 
 
@@ -165,6 +181,37 @@ def portable_entries(entries):
     """Never transfer authorizations or native handles, even from a crafted archive."""
     return [{key: value for key, value in entry.items() if key not in LOCAL_FIELDS}
             for entry in _validated_entries(entries)]
+
+
+def _native_rows(profile, local=(), *, transfer=False):
+    profile = _safe_profile(profile)
+    try:
+        info = (profile / "vault").lstat()
+    except FileNotFoundError:
+        return []
+    except OSError:
+        raise VaultError("Не удалось прочитать записи Hermes.") from None
+    if not stat.S_ISDIR(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+        raise VaultError("Не удалось прочитать записи Hermes.")
+    linked = {entry["native_handle"] for entry in local if entry["native_handle"]}
+    return _native(profile, "transfer_logins" if transfer else "list_logins", linked)
+
+
+def native_login_ids(profile):
+    """Only identities are needed to preserve the recipient's existing logins."""
+    return {row["id"] for row in _native_rows(profile)}
+
+
+def transfer_entries(profile):
+    """Build the in-memory password section of an explicitly authorized full ZIP."""
+    local = export_entries(profile)
+    portable = []
+    for row in local + _native_rows(profile, local, transfer=True):
+        item = {key: value for key, value in row.items() if key not in LOCAL_FIELDS}
+        if row["origin"]:
+            item["saved_origin"] = row["origin"]
+        portable.append(item)
+    return portable_entries(portable)
 
 
 def encode_entries(entries):
@@ -362,6 +409,10 @@ def _native(profile, operation, entry):
             raise RuntimeError
         return runpy.run_path(str(helper))[operation](profile, entry)
     except Exception:
+        if operation == "delete_login":
+            raise VaultError("Не удалось удалить запись Hermes.") from None
+        if operation in ("list_logins", "transfer_logins"):
+            raise VaultError("Не удалось прочитать записи Hermes.") from None
         if operation == "revoke":
             raise VaultError("Не удалось отозвать доступ к сайту в Hermes. Запись сохранена. Повторите отключение.") from None
         raise VaultError("Не удалось подключить сайт в Hermes. Проверьте хранилище Hermes и повторите сохранение.") from None
@@ -379,7 +430,9 @@ def _set_entry(profile, entries, entry, updates):
         _write_entries(profile, entries)
     candidate["native_handle"] = ""
     if candidate["origin"]:
+        candidate.pop("saved_origin", None)
         candidate["native_handle"] = _native(profile, "publish", candidate)
+    entry.clear()
     entry.update(candidate)
     try:
         _write_entries(profile, entries)
@@ -410,7 +463,15 @@ def handle_request(profile, request):
             raise VaultError("Неизвестные поля команды сейфа.")
         profile = _safe_profile(profile)
         if action == "list":
-            return {"ok": True, "entries": [_public_entry(entry) for entry in export_entries(profile)]}
+            local = export_entries(profile)
+            data = {"ok": True, "entries": [_public_entry(entry) for entry in local]}
+            try:
+                rows = _native_rows(profile, local)
+            except VaultError:
+                data["native_unavailable"] = True
+            else:
+                data["entries"].extend(dict(_public_entry(row), native_only=True) for row in rows)
+            return data
         if action == "reveal":
             entry = _lookup(export_entries(profile), request.get("id"))
             _show_secret(entry["secret"])
@@ -427,6 +488,13 @@ def handle_request(profile, request):
             if action == "create":
                 entry = {"id": uuid4().hex, "username": "", "notes": "", "origin": "", "native_handle": ""}
                 entries.append(entry)
+            elif action == "delete" and not any(item["id"] == request.get("id") for item in entries):
+                try:
+                    row = _lookup(_native_rows(profile, entries), request.get("id"))
+                    _native(profile, "delete_login", row)
+                except VaultError:
+                    raise VaultError("Не удалось удалить запись Hermes.") from None
+                return {"ok": True}
             else:
                 entry = _lookup(entries, request.get("id"))
             if action == "delete":

@@ -1,8 +1,9 @@
-"""Publish one owner-selected website login via the native Hermes profile vault.
+"""Integrate the panel with the local Hermes login vault for its own profile.
 
 Only the panel's vault helper invokes this module. It is not a model tool. The
 browser_vault tool owns page inspection, exact origin checks and password filling.
 """
+import hashlib
 import os
 import re
 import stat
@@ -53,6 +54,66 @@ def _native(profile):
             os.environ.pop("HERMES_HOME", None)
         else:
             os.environ["HERMES_HOME"] = previous
+
+
+def _metadata(item, normalize):
+    if (item.kind != "login" or not re.fullmatch(r"vault_[0-9a-f]{12}", item.id)
+            or not item.origin.startswith(("https://", "http://"))
+            or normalize(item.origin) != item.origin or not item.identifier):
+        raise ValueError
+    # An opaque, stable ID for the panel and for repeat imports. A Hermes
+    # handle itself must never be accepted from the UI or an incoming ZIP.
+    entry_id = hashlib.sha256(("tiit-login/v1/" + item.id).encode("ascii")).hexdigest()[:32]
+    return dict(id=entry_id, label=item.label or item.origin, username=item.identifier,
+                updated=item.created_at, origin=item.origin, native_handle=item.id, notes="")
+
+
+def _logins(profile, excluded, *, encrypted_transfer):
+    try:
+        root = _location(profile)
+        try:
+            size = (root / "vault.json.enc").stat().st_size
+        except FileNotFoundError:
+            return []
+        if not size:
+            raise ValueError
+        result = []
+        with _native(profile) as (store, normalize, _):
+            for item in store.list_items():
+                if item.kind != "login" or item.id in excluded:
+                    continue
+                row = _metadata(item, normalize)
+                if encrypted_transfer:
+                    # Read only the password for an explicitly selected backup.
+                    # No OTP seed, card data or external password manager access.
+                    row["secret"] = store.resolve_secret(item.id)["password"]
+                    if store.get_meta(item.id) != item:
+                        raise ValueError
+                result.append(row)
+        return result
+    except Exception:
+        pass
+    raise RuntimeError("Не удалось прочитать записи Hermes.")
+
+
+def list_logins(profile, excluded):
+    return _logins(profile, excluded, encrypted_transfer=False)
+
+
+def transfer_logins(profile, excluded):
+    return _logins(profile, excluded, encrypted_transfer=True)
+
+
+def delete_login(profile, row):
+    try:
+        with _native(profile) as (store, normalize, _):
+            handle = row["native_handle"]
+            current = store.get_meta(handle)
+            if current and _metadata(current, normalize) == row and store.remove_item(handle):
+                return
+    except Exception:
+        pass
+    raise RuntimeError("Не удалось удалить запись Hermes.")
 
 
 def _operate(profile, entry, action):

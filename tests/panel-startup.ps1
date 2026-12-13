@@ -576,7 +576,7 @@ function Test-PanelTransferSmoke {
             }
             $button.PerformClick()
         }
-        foreach ($marker in 'export-skills','export-full','preview','import','vault-create','vault-update','vault-delete','vault-reveal') {
+        foreach ($marker in 'export-skills','export-full','preview','import','vault-create','vault-update','vault-delete','vault-reveal','native-delete') {
             if (![IO.File]::Exists((Join-Path $env:HERMES_TIIT_PANEL_TEST_ROOT ('transfer-' + $marker)))) {
                 throw "Missing transfer fixture operation $marker."
             }
@@ -639,6 +639,11 @@ function Invoke-TestTransferDialog($Dialog) {
                 }
                 $archivePath.Text = 'C:\Demo\Профиль tiit.zip'
                 if (!$auth.Checked -or !$vault.Checked -or !$preview.Enabled) { throw 'Choosing an export filename lost opt-ins.' }
+                if ($vault.Text -notmatch 'пульта и Hermes') { throw 'The vault checkbox does not name both sources.' }
+                $preview.PerformClick()
+                if ($status.Text -notmatch 'Проверьте доступ' -or !$vault.Checked -or !$pass.Text) {
+                    throw 'An inaccessible native vault must not produce a partial success or erase export inputs.'
+                }
                 $vault.Checked = $false
                 $preview.PerformClick()
                 if ($pass.Text -or $repeat.Text -or $status.Text -notmatch 'ZIP сохранён') { throw 'Protected archive export did not clear its inputs.' }
@@ -653,7 +658,8 @@ function Invoke-TestTransferDialog($Dialog) {
                 $preview.PerformClick()
                 $summary = & $find 'transferSummary'
                 if (!$apply.Enabled -or !$auth.Enabled -or !$vault.Enabled -or $auth.Checked -or $vault.Checked -or
-                    $summary.Text -notmatch 'История чатов' -or $summary.Text -notmatch 'Авторизации доступны') {
+                    $summary.Text -notmatch 'История чатов' -or $summary.Text -notmatch 'Авторизации доступны' -or
+                    $summary.Text -notmatch 'Пароли пульта и Hermes') {
                     throw "The protected archive preview did not expose opt-ins or scope. $($status.Text)"
                 }
                 $apply.PerformClick()
@@ -671,8 +677,20 @@ function Invoke-TestTransferDialog($Dialog) {
                 $confirmFixture.Confirm = $true
                 $apply.PerformClick()
                 $confirmFixture.Confirm = $false
-                if ($status.Text -notmatch 'Профиль восстановлен' -or $pass.Text -or $apply.Enabled) {
+                if ($status.Text -notmatch 'Профиль восстановлен' -or $pass.Text -or $apply.Enabled -or $summary.Text -notmatch 'разрешите вход') {
                     throw "Confirmed restore did not finish once or clear password. $($status.Text)"
+                }
+                if ($status.Text -notmatch 'без замены — 2' -or !$status.Visible -or
+                    $summary.Text -notmatch '^Сохранены местные логины Hermes без замены — 2. Изменения этих записей из ZIP не применены' -or
+                    $summary.GetCharIndexFromPosition([Drawing.Point]::Empty) -ne 0) {
+                    throw 'A preserved local Hermes login was not reported above the scrollable import summary.'
+                }
+                if ($formCapture) {
+                    $bitmap = [Drawing.Bitmap]::new($target.Width, $target.Height)
+                    try {
+                        $target.DrawToBitmap($bitmap, [Drawing.Rectangle]::new([Drawing.Point]::Empty, $bitmap.Size))
+                        $bitmap.Save((Join-Path $formCapture 'PreservedLogins.png'), [Drawing.Imaging.ImageFormat]::Png)
+                    } finally { $bitmap.Dispose() }
                 }
             } else {
                 $list = & $find 'vaultList'
@@ -731,6 +749,50 @@ function Invoke-TestTransferDialog($Dialog) {
                 $delete.PerformClick()
                 $confirmFixture.Confirm = $false
                 if ($list.Items.Count -ne 0 -or $delete.Enabled) { throw 'The vault did not delete the selected entry.' }
+                $refresh = & $find 'vaultRefresh'
+                $note = & $find 'vaultSources'
+                $siteHelp = & $find 'vaultSiteHelp'
+                $fixtureRoot = $env:HERMES_TIIT_PANEL_TEST_ROOT
+                [IO.File]::WriteAllText((Join-Path $fixtureRoot 'unified-list'), 'synthetic')
+                $refresh.PerformClick()
+                if ($list.Items.Count -ne 2) { throw 'Missing native or imported login in unified vault.' }
+                $list.SelectedIndex = 0
+                if (!$list.SelectedItem.native_only -or !$list.GetItemText($list.SelectedItem).StartsWith('Hermes') -or
+                    !$label.ReadOnly -or !$user.ReadOnly -or $site.Enabled -or $show.Enabled -or $save.Enabled -or
+                    $secret.Enabled -or $allow.Enabled -or !$delete.Enabled -or $site.Text -ne 'https://login.example.com' -or
+                    $siteHelp.Text -notmatch 'полный ZIP') { throw 'Native login not displayed as metadata only.' }
+                $confirmFixture.ConfirmationTitle = ''
+                $show.PerformClick()
+                $save.PerformClick()
+                if ($confirmFixture.ConfirmationTitle) { throw 'Native credentials exposed via manual actions.' }
+                if ($formCapture) {
+                    $bitmap = [Drawing.Bitmap]::new($target.Width, $target.Height)
+                    try {
+                        $target.DrawToBitmap($bitmap, [Drawing.Rectangle]::new([Drawing.Point]::Empty, $bitmap.Size))
+                        $bitmap.Save((Join-Path $formCapture 'UnifiedVault.png'), [Drawing.Imaging.ImageFormat]::Png)
+                    } finally { $bitmap.Dispose() }
+                }
+                $delete.PerformClick()
+                if ($confirmFixture.ConfirmationTitle -ne 'Удалить логин из Hermes' -or $list.Items.Count -ne 2) {
+                    throw 'Native deletion skipped owner consent.'
+                }
+                $confirmFixture.Confirm = $true
+                $delete.PerformClick()
+                $confirmFixture.Confirm = $false
+                if ($list.Items.Count -ne 1) { throw 'Native login survived deletion or unrelated item disappeared.' }
+                $list.SelectedIndex = 0
+                if ($label.ReadOnly -or !$show.Enabled -or !$save.Enabled -or $allow.Checked -or !$allow.Enabled -or
+                    $site.Enabled -or $site.Text -ne 'https://import.example.com' -or $siteHelp.Text -notmatch 'Вход отключён') {
+                    throw 'Imported login was enabled or lost its website.'
+                }
+                $allow.Checked = $true
+                $save.PerformClick()
+                if ($confirmFixture.ConfirmationTitle -ne 'Разрешить вход на сайт') { throw 'Imported login skipped consent.' }
+                [IO.File]::WriteAllText((Join-Path $fixtureRoot 'native-unavailable'), 'synthetic')
+                $refresh.PerformClick()
+                if ($note.Text -notmatch 'Логины Hermes недоступны' -or $list.Items.Count -ne 1 -or $allow.Checked) {
+                    throw 'Partial list missing its warning or imported login.'
+                }
             }
         } catch { $probe.Error = $_.Exception.Message }
         finally { $target.Close() }
@@ -1468,6 +1530,7 @@ $reply = @{ok=$true}
 switch ($request.action) {
     'export' {
         $marker = 'export-' + $request.mode
+        if ($request.mode -eq 'full' -and $request.include_vault) { '{"ok":false,"error":"vault_unavailable"}'; exit 1 }
         if ($request.mode -eq 'skills' -and ($request.password -or $request.include_auth -or $request.include_vault)) { exit 2 }
         if ($request.mode -eq 'full' -and ($request.password -cne 'Synthetic-Архив' -or !$request.include_auth -or $request.include_vault)) { exit 2 }
     }
@@ -1481,10 +1544,18 @@ switch ($request.action) {
         if (!$request.confirm -or $request.archive_id -cne 'demo-archive-id' -or $request.password -cne 'Synthetic-Архив' -or
             !$request.include_auth -or !$request.include_vault) { exit 4 }
         $reply.backup = 'synthetic-backup'
+        $reply.native_preserved = 2
     }
     'vault-list' {
         $reply.entries = @()
         if ([IO.File]::Exists($db)) { $reply.entries += (ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($db))) }
+        if ([IO.File]::Exists((Join-Path $root 'unified-list'))) {
+            if (![IO.File]::Exists((Join-Path $root 'transfer-native-delete'))) {
+                $reply.entries += @{id=('b' * 32);label='Почта';username='demo@example.com';native_only=$true;origin='https://login.example.com'}
+            }
+            $reply.entries += @{id=('c' * 32);label='Кабинет';username='demo@example.com';origin='';saved_origin='https://import.example.com'}
+            $reply.native_unavailable = [IO.File]::Exists((Join-Path $root 'native-unavailable'))
+        }
     }
     'vault-create' {
         if ($request.secret -cne 'Synthetic-vault' -or $request.label -cne 'Тестовая запись' -or $request.origin -cne 'https://example.com') { exit 5 }
@@ -1498,8 +1569,9 @@ switch ($request.action) {
     }
     'vault-reveal' { if ($request.id -cne $id -or $request.secret) { exit 7 } }
     'vault-delete' {
-        if ($request.id -cne $id) { exit 8 }
-        [IO.File]::Delete($db)
+        if ($request.id -ceq ('b' * 32)) { $marker = 'native-delete' }
+        elseif ($request.id -ceq $id) { [IO.File]::Delete($db) }
+        else { exit 8 }
     }
     default { exit 9 }
 }

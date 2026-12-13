@@ -83,6 +83,8 @@ function Invoke-PanelProfileData([hashtable]$Request) {
             '^Не удалось отозвать доступ' { 'Доступ в Hermes ещё действует. Повторите отключение.'; break }
             '^Проверьте доступ к сайту' { 'Изменение не завершено. Проверьте доступ к сайту в Hermes.'; break }
             '^vault_conflict$' { 'Отключите вход для конфликтующей записи или импортируйте без паролей.'; break }
+            '^vault_unavailable$' { 'Проверьте доступ в «Паролях». Для переноса без паролей снимите флажок «Пароли пульта и Hermes».'; break }
+            '^Не удалось удалить запись Hermes' { 'Не удалось удалить логин из Hermes. Обновите список и проверьте доступ.'; break }
             default {
                 if ($Request.action -like 'vault-*') { 'Не удалось выполнить действие с локальной записью. Проверьте поля.' }
                 else { 'Не удалось выполнить операцию. Проверьте ZIP, выбранный режим и пароль.' }
@@ -183,7 +185,7 @@ function Show-PanelProfileTransfer {
     $includeAuth.Dock = 'Fill'
     $includeVault = New-Object Windows.Forms.CheckBox
     $includeVault.Name = 'transferVault'
-    $includeVault.Text = 'Включить записи из «Паролей»'
+    $includeVault.Text = 'Пароли пульта и Hermes'
     $includeVault.Dock = 'Fill'
     $optionRow.Controls.Add($includeAuth, 0, 0)
     $optionRow.Controls.Add($includeVault, 2, 0)
@@ -229,7 +231,6 @@ function Show-PanelProfileTransfer {
         $includeAuth.Enabled = $full -and (!$importing -or [bool]$state.Preview.includes_auth)
         $includeVault.Enabled = $full -and (!$importing -or [bool]$state.Preview.includes_vault)
         $includeAuth.Text = 'Авторизации и ключи провайдеров'
-        $includeVault.Text = if ($importing) { 'Восстановить записи из «Паролей»' } else { 'Включить записи из «Паролей»' }
         $review.Text = if ($importing) { 'Проверить ZIP' } else { 'Экспортировать' }
         $missing = if (!$pathBox.Text) {
             if ($importing) { 'Нажмите «Открыть ZIP…» и выберите свой архив.' }
@@ -261,7 +262,7 @@ function Show-PanelProfileTransfer {
                 $steps = @('1. Выберите папку и имя нового файла. Готовый ZIP не нужен.')
                 if ($full) {
                     $steps += '2. Задайте пароль и повторите его. Сохраните пароль отдельно от архива.'
-                    $steps += '3. При необходимости отметьте авторизации и записи из «Паролей».'
+                    $steps += '3. Для переноса логинов и ключей отметьте «Пароли пульта и Hermes». Коды 2FA не переносятся.'
                     $steps += '4. Нажмите «Экспортировать».'
                 } else { $steps += '2. Нажмите «Экспортировать».' }
                 $steps -join [Environment]::NewLine
@@ -335,6 +336,7 @@ function Show-PanelProfileTransfer {
                 'Восстанавливайте только собственный доверенный ZIP. Перечисленные данные будут заменены, а предыдущие сохранены в локальной резервной копии.'
             } else { 'Импортируйте только собственный доверенный ZIP. Навыки будут добавлены при отсутствии конфликтов.' }
             if ($includeAuth.Checked) { $warning += ' Авторизации и ключи провайдеров могут изменить подключения Hermes.' }
+            if ($includeVault.Checked) { $warning += ' После переноса разрешите вход на нужные сайты в разделе «Пароли».' }
             if (!(& $confirm 'Восстановить профиль tiit' ($warning + ' Продолжить?'))) { return }
         }
         $payload = @{action=$Action;mode=$(if ($full) { 'full' } else { 'skills' });path=$pathBox.Text
@@ -357,7 +359,7 @@ function Show-PanelProfileTransfer {
             $state.Preview = $reply
             $groupTitles = @{skills='Навыки, карточки и скрипты';settings='Настройки профиля';history='История чатов'
                 memory='Память';advice='Советы по изучению';auth='Авторизации доступны по выбору, включая ключи провайдеров'
-                vault='Записи «Паролей» доступны по отдельному выбору'}
+                vault='Пароли пульта и Hermes доступны по выбору. Вход на новом ПК включается отдельно.'}
             $groups = foreach ($group in @($reply.groups)) {
                 if ($group -and $groupTitles.ContainsKey([string]$group)) { $groupTitles[[string]$group] }
             }
@@ -371,8 +373,19 @@ function Show-PanelProfileTransfer {
                 $state.Preview = $null
                 $summary.Text = if ($reply.backup) { 'Готово. До восстановления сохранена локальная резервная копия.' }
                     elseif (!$full) { 'Навыки перенесены.' } else { 'Профиль восстановлен.' }
+                if ($payload.include_vault) {
+                    $summary.AppendText([Environment]::NewLine + 'Откройте «Настройки → Пароли», проверьте адрес сайта и разрешите вход для нужных записей.')
+                }
                 if ($catalogState) { $catalogState.RefreshAfter = [DateTime]::MinValue }
                 $status.Text = 'Профиль восстановлен.'
+                if ($payload.include_vault -and [int]$reply.native_preserved -gt 0) {
+                    $preserved = [int]$reply.native_preserved
+                    $status.Text = 'Профиль восстановлен. Сохранены местные логины Hermes без замены — {0}.' -f $preserved
+                    $summary.Text = ('Сохранены местные логины Hermes без замены — {0}. Изменения этих записей из ZIP не применены.' -f $preserved) +
+                        [Environment]::NewLine + $summary.Text
+                    $summary.Select(0, 0)
+                    $summary.ScrollToCaret()
+                }
             } else {
                 $summary.Text = 'Архив создан.' + [Environment]::NewLine + $pathBox.Text
                 $status.Text = 'ZIP сохранён. Перенесите этот файл на другой компьютер.'
@@ -397,14 +410,17 @@ function Show-PanelVault {
     $grid = New-PanelGrid @(-31, 12, -69) @(44, -100, 44, 42)
     $grid.Padding = [Windows.Forms.Padding]::new(14, 10, 14, 10)
     $dialog.Controls.Add($grid)
-    $note = New-PanelLabel 'Здесь хранятся записи, которые вы добавили вручную. Пароли и ключи защищены учётной записью Windows.'
+    $allSources = 'Здесь собраны записи пульта и логины, сохранённые при входе через Hermes. Чтобы увидеть новый логин, нажмите «Обновить».'
+    $note = New-PanelLabel $allSources
+    $note.Name = 'vaultSources'
     $grid.Controls.Add($note, 0, 0)
     $grid.SetColumnSpan($note, 3)
     $list = New-Object Windows.Forms.ListBox
     $list.Name = 'vaultList'
     $list.AccessibleName = 'Сохранённые записи'
     $list.Dock = 'Fill'
-    $list.DisplayMember = 'label'
+    $list.DisplayMember = 'displayLabel'
+    $list.HorizontalScrollbar = $true
     $list.IntegralHeight = $false
     $grid.Controls.Add($list, 0, 1)
     $fields = New-PanelGrid @(112, 8, -100) @(39, 39, 39, 39, 37, 34, 39, -100)
@@ -421,6 +437,7 @@ function Show-PanelVault {
     $fields.Controls.Add((New-PanelLabel 'Заметка'), 0, 3)
     $fields.Controls.Add($notes, 2, 3)
     $hint = New-PanelLabel 'Чтобы оставить прежний пароль, не заполняйте поле.'
+    $hint.Name = 'vaultHint'
     $fields.Controls.Add($hint, 0, 4)
     $fields.SetColumnSpan($hint, 3)
     $allowSite = New-Object Windows.Forms.CheckBox
@@ -434,7 +451,9 @@ function Show-PanelVault {
     $allowSite.Add_CheckedChanged({ $site.Enabled = $allowSite.Checked }.GetNewClosure())
     $fields.Controls.Add((New-PanelLabel 'Сайт HTTPS'), 0, 6)
     $fields.Controls.Add($site, 2, 6)
-    $siteHelp = New-PanelLabel 'Пример — https://example.com без пути. Hermes сохранит локальную копию. Модель увидит сайт, название и логин. После сохранения откройте новый чат.'
+    $siteExample = 'Пример — https://example.com без пути. Hermes сохранит локальную копию. Модель увидит сайт, название и логин. После сохранения откройте новый чат.'
+    $siteHelp = New-PanelLabel $siteExample
+    $siteHelp.Name = 'vaultSiteHelp'
     $fields.Controls.Add($siteHelp, 0, 7)
     $fields.SetColumnSpan($siteHelp, 3)
     $grid.Controls.Add($fields, 2, 1)
@@ -470,15 +489,30 @@ function Show-PanelVault {
     $confirm = ${function:Confirm-PanelChat}
     $setSelection = {
         $entry = $list.SelectedItem
+        $native = [bool]$entry.native_only
         $label.Text = [string]$entry.label
         $username.Text = [string]$entry.username
         $notes.Text = [string]$entry.notes
-        $site.Text = [string]$entry.origin
-        $allowSite.Checked = [bool]$site.Text
+        $site.Text = if ($entry.origin) { [string]$entry.origin } else { [string]$entry.saved_origin }
+        $allowSite.Checked = [bool]$entry.origin
+        $allowSite.Enabled = !$native
+        $site.Enabled = !$native -and $allowSite.Checked
+        $label.ReadOnly = $native
+        $username.ReadOnly = $native
+        $notes.ReadOnly = $native
+        $vaultSecret.Enabled = !$native
         $vaultSecret.Clear()
         $hint.Visible = [bool]$entry.id
+        $hint.Text = if ($native) { 'Сохранено в Hermes. Изменить или показать пароль здесь нельзя.' }
+            else { 'Чтобы оставить прежний пароль, не заполняйте поле.' }
+        $siteHelp.Text = if ($native) {
+            'Этот логин доступен Hermes на указанном сайте. Для переноса выберите полный ZIP и отметьте «Пароли пульта и Hermes». Удаление сотрёт логин из Hermes на этом ПК.'
+        } elseif ($entry.saved_origin -and !$entry.origin) {
+            'Вход отключён. Проверьте адрес сайта, отметьте разрешение и нажмите «Сохранить». Hermes увидит сайт, название и логин.'
+        } else { $siteExample }
+        $save.Enabled = !$native
         $remove.Enabled = [bool]$entry.id
-        $reveal.Enabled = [bool]$entry.id
+        $reveal.Enabled = !$native -and [bool]$entry.id
     }.GetNewClosure()
     $list.Add_SelectedIndexChanged($setSelection)
     $run = {
@@ -497,16 +531,22 @@ function Show-PanelVault {
         try {
             $list.Items.Clear()
             foreach ($entry in @($data.entries | Where-Object { $_.id -cmatch '\A[a-f0-9]{32}\z' })) {
+                $display = if ($entry.native_only) { 'Hermes · ' + $entry.label } else { $entry.label }
+                Add-Member -InputObject $entry -NotePropertyName displayLabel -NotePropertyValue $display -Force
                 $index = $list.Items.Add($entry)
                 if ($entry.id -ceq $SelectId) { $list.SelectedIndex = $index }
             }
         } finally { $list.EndUpdate() }
         & $setSelection
-        $status.Text = if ($list.Items.Count) { 'Локальных записей — {0}' -f $list.Items.Count } else { 'Локальных записей пока нет.' }
+        $note.Text = if ($data.native_unavailable) {
+            'Логины Hermes недоступны. Показаны только записи пульта. Проверьте доступ к хранилищу Hermes и нажмите «Обновить».'
+        } else { $allSources }
+        $status.Text = if ($list.Items.Count) { 'Записей в списке — {0}' -f $list.Items.Count } else { 'В списке пока нет записей.' }
     }.GetNewClosure()
     $new.Add_Click({ $list.ClearSelected(); & $setSelection; [void]$label.Focus() }.GetNewClosure())
     $refresh.Add_Click({ & $reload $list.SelectedItem.id }.GetNewClosure())
     $save.Add_Click({
+        if ($list.SelectedItem.native_only) { return }
         $id = $list.SelectedItem.id
         if (!$label.Text.Trim() -or (!$id -and !$vaultSecret.Text)) {
             $status.Text = 'Укажите название и пароль или ключ для новой записи.'
@@ -543,12 +583,20 @@ function Show-PanelVault {
     }.GetNewClosure())
     $remove.Add_Click({
         $id = $list.SelectedItem.id
-        if ($id -and (& $confirm 'Удалить запись' 'Удалить выбранный пароль или ключ из этого хранилища?')) {
+        if (!$id) { return }
+        $approved = if ($list.SelectedItem.native_only) {
+            & $confirm 'Удалить логин из Hermes' ('Удалить «' + $list.SelectedItem.label + '» для ' + $list.SelectedItem.origin + ' из Hermes на этом ПК? ' +
+                'Запись удалится целиком, включая ключ двухфакторной проверки, если он был сохранён. Этот ключ не входит в ZIP. Проверьте, что у вас есть другой способ входа.')
+        } elseif ($list.SelectedItem.origin) {
+            & $confirm 'Удалить запись' 'Удалить выбранную запись из пульта и отозвать связанный логин в Hermes?'
+        } else { & $confirm 'Удалить запись' 'Удалить выбранный пароль или ключ из этого хранилища?' }
+        if ($approved) {
             $data = & $run @{action='vault-delete';id=$id}
             if ($data.ok) { & $reload '' } else { $status.Text = $data.message }
         }
     }.GetNewClosure())
     $reveal.Add_Click({
+        if ($list.SelectedItem.native_only) { return }
         $id = $list.SelectedItem.id
         if ($id -and (& $confirm 'Показать пароль или ключ' 'Значение появится в отдельном окне на 15 секунд. Продолжить?')) {
             $data = & $run @{action='vault-reveal';id=$id}

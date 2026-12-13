@@ -19,6 +19,20 @@ FICTIONAL = "Вымышленное значение для проверки § 
 
 
 class OriginTests(unittest.TestCase):
+    def test_saved_address_is_only_a_hint_and_cannot_activate_a_login(self):
+        row = dict(id="9" * 32, label="Demo", username="fixture", notes="", secret=FICTIONAL,
+                   updated="2026-12-13T10:00:00+00:00", saved_origin="https://demo.example:8443")
+        self.assertEqual(vault.portable_entries([row]), [row])
+        self.assertEqual(vault._validated_entries([row])[0]["origin"], "")
+        for bad in (None, "javascript:alert(1)", "https://demo.example/path", "http://a@example.test"):
+            with self.subTest(bad=bad), self.assertRaises(vault.VaultError):
+                vault.portable_entries([dict(row, saved_origin=bad)])
+        legacy = dict(row, saved_origin="http://127.0.0.1:8080")
+        self.assertEqual(vault.portable_entries([legacy]), [legacy])
+        self.assertEqual(vault._validated_entries([legacy])[0]["origin"], "")
+        with self.assertRaises(vault.VaultError):
+            vault._origin(legacy["saved_origin"])
+
     def test_exact_https_only(self):
         self.assertEqual(vault._origin("HTTPS://Demo.Example:443/"), "https://demo.example")
         self.assertEqual(vault._origin("https://demo.example:8443"), "https://demo.example:8443")
@@ -83,6 +97,36 @@ class VaultTests(unittest.TestCase):
         self.assertNotEqual(self.file.read_bytes(), restored)
         (other / vault.VAULT_FILENAME).write_bytes(restored)
         self.assertEqual(vault.export_entries(other), transferred)
+
+    def test_unavailable_hermes_preserves_local_list_and_aborts_selected_export(self):
+        entry = self.make_entry()
+        (self.profile / "vault").mkdir()
+        with patch.object(vault.runpy, "run_path", side_effect=RuntimeError(FICTIONAL)):
+            response = self.call("list")
+            self.assertEqual(response, {"ok": True, "entries": [entry], "native_unavailable": True})
+            self.assertNotIn(FICTIONAL, str(response))
+            with self.assertRaises(vault.VaultError) as error:
+                vault.transfer_entries(self.profile)
+            self.assertNotIn(FICTIONAL, str(error.exception))
+            with self.assertRaises(vault.VaultError):
+                vault.native_login_ids(self.profile)
+            self.assertFalse(self.call("delete", id="1" * 32)["ok"])
+        self.assertEqual(vault.export_entries(self.profile)[0]["secret"], FICTIONAL)
+
+    def test_imported_hint_stays_inactive_until_opt_in_and_never_overrides_a_new_site(self):
+        origin = "https://login.example.invalid"
+        entry = self.make_entry()
+        row = dict(vault.transfer_entries(self.profile)[0], saved_origin=origin)
+        self.file.write_bytes(vault.encode_entries([row]))
+        with patch.object(vault, "_native", return_value="vault_123456789abc") as native:
+            self.assertFalse(self.call("update", id=entry["id"], saved_origin=origin)["ok"])
+            inactive = self.call("update", id=entry["id"], notes="new note", origin="")["entry"]
+            self.assertEqual(inactive["saved_origin"], origin)
+            native.assert_not_called()
+            enabled = self.call("update", id=entry["id"], origin="https://new.example.invalid")["entry"]
+            self.assertNotIn("saved_origin", enabled)
+            self.assertEqual(vault.transfer_entries(self.profile)[0]["saved_origin"], enabled["origin"])
+            native.assert_called_once()
 
     def test_legacy_encrypted_record_never_opts_in_by_default(self):
         self.make_entry()

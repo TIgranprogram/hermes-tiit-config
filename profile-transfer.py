@@ -63,6 +63,7 @@ MESSAGES = {
     "authentication": "Пароль неверен или архив был изменён.",
     "auth_route": "Отключите перенос авторизаций или проверьте адрес провайдера в профиле назначения.",
     "vault_conflict": "Отключите доступ к сайту у изменённой записи или восстановите профиль без паролей.",
+    "vault_unavailable": "Проверьте доступ к хранилищу в разделе «Пароли» или повторите перенос без паролей.",
     "confirmation": "Подтвердите восстановление после предварительного просмотра этого ZIP.",
     "busy": "Закройте чаты и фоновые сеансы tiit, затем повторите перенос.",
     "conflict": "В библиотеке есть другой навык с таким расположением. Файлы сохранены.",
@@ -139,6 +140,15 @@ def public_rules(profile):
 
 def vault_helpers(profile):
     return shipped_helper("vault.py", profile)
+
+
+@contextmanager
+def guarded_vault(profile, vault):
+    try:
+        with vault["vault_lock"](profile):
+            yield
+    except vault["VaultError"]:
+        raise TransferError("vault_unavailable") from None
 
 
 @contextmanager
@@ -415,7 +425,8 @@ def private_files(profile, include_auth, include_vault):
         data["portable-settings.json"] = pack_json(settings)
     if include_vault:
         vault = vault_helpers(profile)
-        entries = vault["portable_entries"](vault["export_entries"](profile))
+        with guarded_vault(profile, vault):
+            entries = vault["transfer_entries"](profile)
         if entries:
             data["vault.json"] = pack_json(entries)
     return data
@@ -643,7 +654,7 @@ def public_plan(profile, public, indexed, mode, rules):
     return changes
 
 
-def private_plan(profile, private, include_auth, include_vault, vault):
+def private_plan(profile, private, include_auth, include_vault, vault, *, summary=None):
     changes = {}
     for name, data in private.items():
         if name in AUTH and not include_auth:
@@ -659,17 +670,30 @@ def private_plan(profile, private, include_auth, include_vault, vault):
                 changes["config.yaml"] = config
         elif name == "vault.json":
             if include_vault:
-                incoming = vault["portable_entries"](json.loads(data))
+                try:
+                    incoming = vault["portable_entries"](json.loads(data))
+                except vault["VaultError"]:
+                    raise TransferError("invalid_archive") from None
                 existing = vault["export_entries"](profile)
                 known = {entry["id"]: entry for entry in existing}
                 combined = dict(known)
+                native_ids = vault["native_login_ids"](profile)
                 for entry in incoming:
+                    # Restoring a ZIP back to its original PC must not shadow a live Hermes login.
+                    if entry["id"] in native_ids:
+                        if summary is not None:
+                            summary["native_preserved"] += 1
+                        continue
                     local = known.get(entry["id"])
                     if local and local["native_handle"]:
                         # A ZIP cannot grant, replace or revoke an unrelated local permission.
-                        if any(local[key] != value for key, value in entry.items() if key != "updated"):
+                        linked = {**local, "saved_origin": local.get("saved_origin") or local["origin"]}
+                        if any(linked[key] != value for key, value in entry.items() if key != "updated"):
                             raise TransferError("vault_conflict")
                         continue
+                    if local and local.get("saved_origin") and not entry.get("saved_origin"):
+                        # Older exports did not include the site. Keep the local hint, never permission.
+                        entry = {**entry, "saved_origin": local["saved_origin"]}
                     combined[entry["id"]] = {**entry, "origin": "", "native_handle": ""}
                 if combined != known:
                     changes[VAULT_FILE] = vault["encode_entries"](list(combined.values()))
@@ -831,8 +855,9 @@ def transfer(profile, request):
     response = describe(action, mode, blob, public, private)
     if action == "preview":
         return response
+    response["native_preserved"] = 0
     vault = vault_helpers(profile) if include_vault or (profile / PENDING).exists() else {}
-    guard = vault["vault_lock"](profile) if vault else nullcontext()
+    guard = guarded_vault(profile, vault) if vault else nullcontext()
     with idle_profile(profile), guard:
         if (profile / PENDING).exists():
             if mode != "full":
@@ -843,7 +868,7 @@ def transfer(profile, request):
             install_public_roots(profile, changes, indexed)
             response["backup"] = None
         else:
-            changes.update(private_plan(profile, private, include_auth, include_vault, vault))
+            changes.update(private_plan(profile, private, include_auth, include_vault, vault, summary=response))
             response["backup"] = install_full(profile, changes, password, archive_id, rules)
     return response
 

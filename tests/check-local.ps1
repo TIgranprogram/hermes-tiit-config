@@ -139,7 +139,7 @@ load('config.yaml')
 manifest = load('distribution.yaml')
 owned = ['SOUL.md', 'config.yaml', 'skills/project-start', 'plugins/tiit-learning/__init__.py',
          'plugins/tiit-learning/plugin.yaml', 'distribution.yaml']
-if manifest.get('version') != '0.9.1' or manifest.get('distribution_owned') != owned:
+if manifest.get('version') != '0.9.2' or manifest.get('distribution_owned') != owned:
     raise ValueError('distribution.yaml: version or distribution_owned')
 plugin = load('plugins/tiit-learning/plugin.yaml')
 if plugin.get('name') != 'tiit-learning' or 'post_llm_call' not in plugin.get('provides_hooks', []):

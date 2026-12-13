@@ -201,11 +201,11 @@ class ProfileTransferTests(unittest.TestCase):
         self.request(self.sender, "export", "full", include_vault=True)
         _, private = MODULE["decrypted_archive"](self.archive.read_bytes(), self.passphrase, "full", MODULE["PRIVATE_FIXED"])
         self.assertNotIn(b"native_handle", private["vault.json"])
-        self.assertNotIn(origin.encode(), private["vault.json"])
+        self.assertEqual(json.loads(private["vault.json"])[0]["saved_origin"], origin)
         self.assertTrue(self.restore("full", include_vault=True)["ok"])
         retained, unbound = vault["export_entries"](self.receiver)
         self.assertEqual(retained, target)
-        self.assertEqual(unbound, {**source, "origin": "", "native_handle": ""})
+        self.assertEqual(unbound, {**source, "origin": "", "native_handle": "", "saved_origin": origin})
         # Even a validly encrypted import containing native IDs cannot grant access.
         crafted = {"vault.json": MODULE["pack_json"]([source])}
         changes = MODULE["private_plan"](self.receiver, crafted, False, True, vault)
@@ -216,6 +216,87 @@ class ProfileTransferTests(unittest.TestCase):
             self.restore("full", include_vault=True)
         self.assertEqual(conflict.exception.code, "vault_conflict")
         self.assertEqual((self.receiver / MODULE["VAULT_FILE"]).read_bytes(), original)
+
+    @PRIVATE_STACK
+    def test_vault_unavailable_does_not_silently_export_a_partial_archive(self):
+        vault = MODULE["vault_helpers"](self.sender)
+        unavailable = mock.Mock(side_effect=vault["VaultError"]("synthetic private exception details"))
+        vault["transfer_entries"] = unavailable
+        with mock.patch.dict(PROFILE_TRANSFER.__globals__, vault_helpers=lambda profile: vault):
+            self.assert_error("vault_unavailable", self.sender, "export", "full", include_vault=True)
+            self.assertFalse(self.archive.exists())
+            unavailable.assert_called_once()
+            unavailable.reset_mock()
+            self.assertFalse(self.request(self.sender, "export", "full")["includes_vault"])
+            self.assertFalse(self.request(self.sender, "export", "skills", include_vault=True,
+                                          path=str(self.root / "public.zip"))["includes_vault"])
+            unavailable.assert_not_called()
+
+    @unittest.skipUnless(os.name == "nt" and HAS_CRYPTO and HAS_YAML, "Windows DPAPI required")
+    def test_legacy_vault_import_has_no_browser_authorization(self):
+        legacy = dict(id="a" * 32, label="Old entry", username="fixture", secret="test only legacy",
+                      notes="", updated="2026-12-13T08:00:00+00:00")
+        self.archive.write_bytes(MODULE["encrypt_archive"]({}, {"vault.json": MODULE["pack_json"]([legacy])},
+                                                            self.passphrase, "full"))
+        self.assertTrue(self.restore("full", include_vault=True)["ok"])
+        vault = MODULE["vault_helpers"](self.receiver)
+        self.assertEqual(vault["export_entries"](self.receiver), [{**legacy, "origin": "", "native_handle": ""}])
+        self.assertFalse((self.receiver / "vault").exists())
+
+    @unittest.skipUnless(os.name == "nt" and HAS_CRYPTO and HAS_YAML and importlib.util.find_spec("hermes_cli"),
+                         "Managed Hermes and Windows DPAPI required")
+    def test_native_first_login_encrypted_roundtrip_and_return_to_owner(self):
+        api = MODULE["shipped_helper"]("tiit-browser-login.py", self.sender)
+        vault = MODULE["vault_helpers"](self.sender)
+        for root in (self.sender, self.receiver):
+            self.write(root, "config.yaml", "vault:\n  key_storage: file\n")
+        site, label = "https://test-login.example.invalid:8443", "Synthetic browser login"
+        username, password = "demo-user@example.invalid", "synthetic private browser passphrase"
+        with api["_native"](self.sender) as (store, *_):
+            item = store.add_item("login", label, {"identifier_type": "email", "identifier": username,
+                                                   "password": password, "otp_secret": "JBSWY3DPEHPK3PXP"}, origin=site)
+        native_blob = (self.sender / "vault" / "vault.json.enc").read_bytes()
+        exported = self.request(self.sender, "export", "full", include_vault=True)
+        self.assertTrue(exported["includes_vault"])
+        preview = self.request(self.receiver, "preview", "full")
+        self.assertTrue(preview["includes_vault"])
+        self.assertTrue(self.restore("full")["ok"])
+        self.assertFalse((self.receiver / MODULE["VAULT_FILE"]).exists())
+        first = self.restore("full", include_vault=True)
+        self.assertEqual(first["native_preserved"], 0)
+        imported = (self.receiver / MODULE["VAULT_FILE"]).read_bytes()
+        replay = self.restore("full", include_vault=True)
+        self.assertEqual((self.receiver / MODULE["VAULT_FILE"]).read_bytes(), imported)
+        self.assertFalse((self.receiver / "vault").exists())
+        [login] = vault["export_entries"](self.receiver)
+        self.assertEqual((login["label"], login["username"], login["secret"], login["saved_origin"]),
+                         (label, username, password, site))
+        self.assertFalse(login["native_handle"] or login["origin"])
+        outer = MODULE["read_zip"](self.archive.read_bytes())
+        visible = b"".join(outer.values()) + MODULE["pack_json"]([exported, preview, first, replay]) + imported
+        for marker in (site, label, username, password, item.id, "JBSWY3DPEHPK3PXP"):
+            self.assertNotIn(marker.encode(), visible)
+        _, private = MODULE["decrypted_archive"](self.archive.read_bytes(), self.passphrase, "full", MODULE["PRIVATE_FIXED"])
+        self.assertNotIn(b"JBSWY3DPEHPK3PXP", private["vault.json"])
+        self.assertNotIn(item.id.encode(), private["vault.json"])
+        # A returning archive must leave the existing native login authoritative.
+        original = self.request(self.sender, "import", "full", confirm=True, archive_id=preview["archive_id"], include_vault=True)
+        self.assertEqual(original["native_preserved"], 1)
+        self.assertFalse((self.sender / MODULE["VAULT_FILE"]).exists())
+        self.assertEqual((self.sender / "vault" / "vault.json.enc").read_bytes(), native_blob)
+        # A different password saved on the receiving PC cannot supersede the native login either.
+        result = vault["handle_request"](self.receiver, {"action": "update", "id": login["id"],
+                                                          "secret": "second synthetic password"})
+        self.assertTrue(result["ok"])
+        self.archive = self.root / "return trip.zip"
+        self.request(self.receiver, "export", "full", include_vault=True)
+        back = self.request(self.sender, "preview", "full")
+        returned = self.request(self.sender, "import", "full", confirm=True, archive_id=back["archive_id"], include_vault=True)
+        self.assertEqual(returned["native_preserved"], 1)
+        for marker in (label, username, site, item.id, password, "second synthetic password"):
+            self.assertNotIn(marker.encode(), MODULE["pack_json"](returned))
+        self.assertFalse((self.sender / MODULE["VAULT_FILE"]).exists())
+        self.assertEqual((self.sender / "vault" / "vault.json.enc").read_bytes(), native_blob)
 
     @PRIVATE_STACK
     def test_failure_rolls_back_changes_and_env_has_no_executable_settings(self):
