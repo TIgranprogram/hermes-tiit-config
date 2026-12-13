@@ -1,5 +1,5 @@
 name: tiit
-version: 0.11.0
+version: 0.12.0
 description: "Hermes для работы над проектами TIIT"
 hermes_requires: ">=0.23.4"
 author: "TIgranprogram"
@@ -12,5 +12,7 @@ distribution_owned:
   - plugins/tiit-learning/check_history.py
   - plugins/tiit-learning/max-status.ps1
   - plugins/tiit-learning/web_session.py
+  - plugins/tiit-learning/max_chat.py
+  - plugins/tiit-learning/max_files.py
   - plugins/tiit-learning/plugin.yaml
   - distribution.yaml

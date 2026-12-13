@@ -7,6 +7,7 @@ import tempfile
 import threading
 import time
 import unittest
+import uuid
 from unittest import mock
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
@@ -118,12 +119,13 @@ class WebSessionTests(unittest.TestCase):
         self.assertEqual(WEB["_profile"](self.root, MAX), self.folder)
         self.assertIsNone(WEB["_profile"](self.root, "web.telegram.org"))
         results = []
+        host = uuid.uuid4().hex + ".invalid"
 
         def contender():
-            with WEB["_lock"]("test.invalid") as acquired:
+            with WEB["_lock"](host) as acquired:
                 results.append(acquired)
 
-        with WEB["_lock"]("test.invalid") as acquired:
+        with WEB["_lock"](host) as acquired:
             self.assertTrue(acquired)
             thread = threading.Thread(target=contender)
             thread.start()
@@ -138,6 +140,11 @@ class WebSessionTests(unittest.TestCase):
         exe = WEB["_executable"]()
         if not exe:
             self.skipTest("No installed browser")
+        lock = WEB["_lock"]
+        prefix = uuid.uuid4().hex + "."
+        patch = mock.patch.dict(WEB, _lock=lambda host: lock(prefix + host))
+        patch.start()
+        self.addCleanup(patch.stop)
 
         class Local(BaseHTTPRequestHandler):
             content = "<button>Контакты</button><button>Звонки</button><button>Настройки</button>"

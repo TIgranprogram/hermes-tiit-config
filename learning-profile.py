@@ -19,7 +19,8 @@ from hermes_cli.config_backend import write_config_keys
 
 PLUGIN = "tiit-learning"
 CAPABILITY = "llm.side_question"
-FILES = ("check_history.py", "max-status.ps1", "web_session.py", "__init__.py", "plugin.yaml")
+FILES = ("check_history.py", "max-status.ps1", "web_session.py", "max_files.py", "max_chat.py",
+         "__init__.py", "plugin.yaml")
 EXPERIENCE_POINTER = ".tiit-experience-launch.json"
 ACTIVE_REVISION = ".tiit-learning-active"
 

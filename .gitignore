@@ -43,6 +43,8 @@
 !/plugins/tiit-learning/check_history.py
 !/plugins/tiit-learning/max-status.ps1
 !/plugins/tiit-learning/web_session.py
+!/plugins/tiit-learning/max_chat.py
+!/plugins/tiit-learning/max_files.py
 !/docs/
 /docs/*
 !/docs/audit-001.md
@@ -56,6 +58,8 @@
 !/tests/check-local.ps1
 !/tests/max-status.ps1
 !/tests/test_web_session.py
+!/tests/test_max_chat.py
+!/tests/test_max_files.py
 !/tests/experience-flow.ps1
 !/tests/panel-startup.ps1
 !/tests/test_experience_data.py

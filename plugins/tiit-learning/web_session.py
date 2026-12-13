@@ -164,23 +164,40 @@ def _remove_marker(folder, endpoint):
                 marker.unlink()
 
 
-def _inspect(ws, host, deadline, sections=None):
+def _inspect(ws, host, deadline, sections=None, on_max=None):
     seq = 0
     session = None
+
+    def receive(until):
+        if time.monotonic() >= until:
+            raise TimeoutError
+        message = json.loads(ws.recv(timeout=max(0.01, until - time.monotonic())))
+        handler = getattr(call, "on_download", None)
+        if handler and message.get("method") in ("Browser.downloadWillBegin", "Browser.downloadProgress"):
+            fields = ("guid", "frameId", "suggestedFilename", "receivedBytes", "totalBytes", "state")
+            handler(message["method"], {k: v for k, v in message.get("params", {}).items() if k in fields})
+        return message
 
     def call(method, **params):
         nonlocal seq
         seq += 1
         request = {"id": seq, "method": method, "params": params}
-        if session:
+        if session and not method.startswith("Browser."):
             request["sessionId"] = session
         ws.send(json.dumps(request))
-        while time.monotonic() < deadline:
-            message = json.loads(ws.recv(timeout=max(0.01, deadline - time.monotonic())))
+        while True:
+            message = receive(deadline)
             if message.get("id") == seq:
+                if method == "Browser.setDownloadBehavior" and "result" not in message:
+                    raise RuntimeError
                 return message.get("result", {})
-        raise TimeoutError
 
+    if on_max is not None:
+        def wait_download(until):
+            receive(min(deadline, until))
+
+        call.wait_download = wait_download
+        call("Browser.setDownloadBehavior", behavior="deny")
     target = call("Target.createTarget", url="about:blank")["targetId"]
     session = call("Target.attachToTarget", targetId=target, flatten=True)["sessionId"]
     nav = call("Page.navigate", url=SITES[host] + "/")
@@ -199,6 +216,8 @@ def _inspect(ws, host, deadline, sections=None):
                       expression=expression, returnByValue=True, silent=True)
         status = result.get("result", {}).get("value")
         if host == MAX and type(status) is int and status in (7, 11, 13, 14, 15) and previous == status:
+            if on_max is not None:
+                return on_max(call, nav["frameId"], deadline)
             if type(sections) is list and not sections:
                 sections.extend(name for i, name in enumerate(NAV) if status & (1 << i))
             return "active"
@@ -210,7 +229,7 @@ def _inspect(ws, host, deadline, sections=None):
     return "unknown"
 
 
-def _check(exe, folder, host, psutil, connect, deadline, sections=None):
+def _check(exe, folder, host, psutil, connect, deadline, sections=None, on_max=None):
     command = [str(exe), f"--user-data-dir={folder}", "--headless=new", "--no-startup-window",
                "--no-first-run", "--no-default-browser-check", "--disable-extensions",
                "--disable-background-mode", "--disable-sync", "--disable-notifications",
@@ -237,7 +256,7 @@ def _check(exe, folder, host, psutil, connect, deadline, sections=None):
             with connect("ws://127.0.0.1:" + port + path, sock=sock, proxy=None,
                          open_timeout=2, close_timeout=0.3, max_size=262144, logger=silent) as ws:
                 try:
-                    return _inspect(ws, host, deadline, sections)
+                    return _inspect(ws, host, deadline, sections, on_max)
                 finally:
                     # Browser.close flushes session state. No other process is targeted.
                     with contextlib.suppress(Exception):
@@ -257,11 +276,22 @@ def _check(exe, folder, host, psutil, connect, deadline, sections=None):
 
 def probe(root: Path, host: str, *, sections=None) -> str:
     """Caller checks opt-in before invocation and owns the status file."""
+    return _session(root, host, sections=sections)
+
+
+def _with_max(root: Path, callback):
+    """Trusted sibling module only. No browser commands are accepted from chat."""
+    if not callable(callback):
+        return "blocked"
+    return _session(root, MAX, on_max=callback)
+
+
+def _session(root, host, sections=None, on_max=None):
     if not isinstance(host, str) or host not in SITES:
         return "unknown"
     if os.name != "nt":
         return "unavailable"
-    deadline = time.monotonic() + 28
+    deadline = time.monotonic() + (43 if on_max is not None else 28)
     try:
         folder = _profile(Path(root), host)
         if not folder:
@@ -274,7 +304,7 @@ def probe(root: Path, host: str, *, sections=None) -> str:
             exe = _executable()
             if not exe or time.monotonic() + 8 >= deadline:
                 return "unavailable"
-            return _check(exe, folder, host, psutil, connect, deadline, sections)
+            return _check(exe, folder, host, psutil, connect, deadline, sections, on_max)
     except TimeoutError:
         return "unknown"
     except Exception:
