@@ -40,6 +40,11 @@ document.querySelector('input').oninput=e=>{
     row('Archive',true);
     row('Changed',true);
     row('Moved',true);
+    row('Period',true);
+    row('PeriodChanged',true);
+    row('PeriodMoved',true);
+    row('PeriodLimit',true);
+    row('UnclearDate',true);
     row('Duplicate',false);
     row('Duplicate',false);
     const split=document.createElement('span'); split.className='separator'; list.append(split);
@@ -59,6 +64,7 @@ function openFixture(name) {
         history.after(history.cloneNode(true));
     }
     if (['Archive','Changed','Moved'].includes(name)) installHistory(panel, name);
+    if (name.startsWith('Period') || name==='UnclearDate') installPeriod(panel, name);
 }
 function installHistory(panel, name) {
     const scroller=panel.querySelector('.history');
@@ -104,8 +110,78 @@ function installHistory(panel, name) {
                 older('earliest','8:01','Fixture older message'),
                 older('same-a','8:03','Fixture identical'), older('same-b','8:03','Fixture identical'),
                 older(null,'8:06','Fixture without an ID'));
+            const file=history.querySelector('.messageWrapper[data-message-id="earliest"] .bubbleContent');
+            file.append(periodFile('earlier.xlsx'));
             first.replaceWith(first.cloneNode(true));
         },1100);
+    };
+}
+function periodFile(name) {
+    const attaches=document.createElement('div');
+    attaches.className='attaches';
+    attaches.innerHTML='<button class="container"><div class="fileIcon"></div><div class="title"></div></button>';
+    attaches.querySelector('.title').textContent=name;
+    attaches.querySelector('button').onclick=downloadFixture;
+    return attaches;
+}
+function periodRow(clock, body='', name='') {
+    const row=document.createElement('div');
+    row.className='messageWrapper';
+    row.style.height='23px';
+    row.innerHTML='<div class="bubbleContent"><span class="text"></span></div>' +
+        '<div class="meta"><span class="text"></span></div>';
+    row.querySelector('.bubbleContent > .text').textContent=body;
+    row.querySelector('.meta .text').textContent=clock;
+    if (name) row.querySelector('.bubbleContent').append(periodFile(name));
+    return row;
+}
+function capsule(day) {
+    const result=document.createElement('div');
+    result.className='capsuleSeparator';
+    result.textContent=day;
+    return result;
+}
+function installPeriod(panel, name) {
+    const history=panel.querySelector('.history .history');
+    const scroller=document.createElement('div');
+    scroller.className='scrollListScrollable';
+    scroller.style.cssText='height:96px; overflow:auto; overflow-anchor:none';
+    history.replaceChildren(scroller);
+    const updateIndices=()=>[...scroller.children].forEach((node, i)=>node.setAttribute('data-index', i));
+    scroller.append(capsule('13 декабря 2026'), periodRow('8:10','', 'СЧЁТ_верх.xlsx'),
+        periodRow('08:12','', 'Расчёт.xlsx'), periodRow('08:13','Сделали перерасчёт'));
+    if (name==='UnclearDate') {
+        scroller.append(capsule('дата отсутствует'), periodRow('21:00','', 'invoice-unknown.pdf'));
+        scroller.prepend(capsule('30 ноября'), periodRow('23:30','', 'invoice-Nov.pdf'));
+    }
+    for (let i=0; i<125; i++) {
+        const nameOfFile=name==='PeriodLimit' ? 'Invoice-' + i + '.pdf' : '';
+        scroller.append(periodRow('12:00', '', nameOfFile));
+    }
+    if (name!=='UnclearDate') scroller.append(capsule('14 декабря 2026'), periodRow('7:00','', 'invoice-outside.pdf'));
+    updateIndices();
+    scroller.scrollTop=scroller.scrollHeight;
+    let previous=scroller.scrollTop;
+    let page=0;
+    scroller.onscroll=()=>{
+        if (scroller.scrollTop >= previous || page>2) return;
+        previous=scroller.scrollTop;
+        const next=++page;
+        fetch('/period-scroll');
+        setTimeout(()=>{
+            if (name==='PeriodChanged') panel.querySelector('.topbar .title').textContent='Other';
+            if (name==='PeriodMoved') window.history.pushState({}, '', '/other-chat');
+            if (next===1) {
+                scroller.prepend(capsule('8 декабря'), periodRow('09:00','Выставили счета'),
+                    periodRow('09:30','', 'Invoice.2026.pdf'), periodRow('09:30','', 'Invoice.2026.pdf'),
+                    periodRow('09:31','', 'Invoice.2026-rev2.pdf'));
+            } else if (next===2) {
+                scroller.prepend(capsule('1 декабря'), periodRow('07:05','', 'schet_demo.xml'));
+            } else {
+                scroller.prepend(capsule('30 ноября'), periodRow('23:40','', 'invoice-pre-period.pdf'));
+            }
+            updateIndices();
+        }, 1100);
     };
 }
 function downloadFixture(){
@@ -150,7 +226,12 @@ class MaxChatTests(unittest.TestCase):
         with mock.patch.dict(CHAT, _load=mock.Mock()) as env:
             for args in (("send", "Demo"), ("read", ""), ("files", "Demo\n"), ("read", "Demo", "other"),
                          ("search", "Demo"), ("history", "Demo"), ("history", "Demo", " "),
-                         ("history", "Demo", "x" * 161), ("download", "Demo", "\x00"), ("read", "x" * 161)):
+                         ("history", "Demo", "x" * 161), ("download", "Demo", "\x00"), ("read", "x" * 161),
+                         ("period", "Demo", "invoice"), ("period", "Demo", "invoice", "2026-12-02", "2026-12-01"),
+                         ("period", "Demo", "invoice", "2026-12-1", "2026-12-31"),
+                         ("period", "Demo", "invoice", "2026-11-31", "2026-12-31"),
+                         ("period", "Demo", "invoice", "2026-12-01", None),
+                         ("search", "Demo", "invoice", "2026-12-01", "2026-12-01")):
                 self.assertEqual(RUN(self.root, *args), {"status": "blocked", "items": [], "partial": True})
             env["_load"].assert_not_called()
 
@@ -243,6 +324,39 @@ class MaxChatTests(unittest.TestCase):
                 self.assertEqual(steps.count("older"), expected)
                 self.assertEqual(result, {"status": "ok", "items": ["Fixture"], "partial": True})
 
+    def test_period_keeps_last_verified_page_when_prepend_exceeds_deadline(self):
+        dates = ("2026-12-01", "2026-12-13")
+        items = ["13.12.2026 08:10 · Файл · invoice.txt"]
+        for verify, expected in (("verified", items), ("blocked", [])):
+            with self.subTest(verify=verify):
+                now = 0
+                steps = []
+
+                def sleep(seconds):
+                    nonlocal now
+                    now += seconds
+
+                def call(method, **kwargs):
+                    if method == "Page.createIsolatedWorld":
+                        return {"executionContextId": 123}
+                    if method == "Input.insertText":
+                        return {}
+                    args = [arg["value"] for arg in kwargs["arguments"]]
+                    self.assertEqual(args[2:], ["period", "Period", "invoice", *dates, 100])
+                    step = args[1]
+                    steps.append(step)
+                    if step == "collect":
+                        value = "wait" if "older" in steps else {"items": items, "done": False, "partial": True}
+                    else:
+                        value = {"focus": "focused", "open": "opened", "older": "scrolled", "verify": verify}[step]
+                    return {"result": {"value": value}}
+
+                with mock.patch.object(CHAT["time"], "sleep", sleep), \
+                        mock.patch.object(CHAT["time"], "monotonic", lambda: now):
+                    result = CHAT["_execute"](call, "frame", 10, "period", "Period", "invoice", *dates)
+                self.assertEqual(steps[-1], "verify")
+                self.assertEqual(result, {"status": "ok" if expected else "blocked", "items": expected, "partial": True})
+
     @unittest.skipUnless(os.name == "nt" and importlib.util.find_spec("psutil") and
                          importlib.util.find_spec("websockets"), "Requires managed Windows browser runtime")
     def test_isolated_browser(self):
@@ -290,7 +404,8 @@ class MaxChatTests(unittest.TestCase):
             for action, query, items in [
                     ("files", "", ["8:10 · sample.txt", "table.xls"]),
                     ("read", "", ["8:10 · Fixture message", "Unrelated content"]),
-                    ("search", "fixture", ["8:10 · Fixture message"])]:
+                    ("search", "fixture", ["8:10 · Fixture message"]),
+                    ("search", "SAMPLE", ["8:10 · sample.txt"])]:
                 with self.subTest(action=action):
                     self.assertEqual(RUN(self.root, action, "Fixture", query),
                                      {"status": "ok", "items": items, "partial": True})
@@ -302,10 +417,30 @@ class MaxChatTests(unittest.TestCase):
                     "8:01 · Fixture older message", "8:03 · Fixture identical", "8:03 · Fixture identical",
                     "8:06 · Fixture without an ID", "8:10 · Fixture message"]})
             self.assertEqual(visits.count("/scroll"), 3)
+            self.assertEqual(RUN(self.root, "history", "Archive", "EARLIER"),
+                             {"status": "ok", "items": ["8:01 · earlier.xlsx"], "partial": True})
             for name in ("Changed", "Moved"):
                 with self.subTest(name=name):
                     self.assertEqual(RUN(self.root, "history", name, "fixture"),
                                      {"status": "blocked", "items": [], "partial": True})
+            dates = ("2026-12-01", "2026-12-13")
+            self.assertEqual(RUN(self.root, "period", "Period", "счёта", *dates), {
+                "status": "ok", "partial": False, "items": [
+                    "01.12.2026 07:05 · Файл · schet_demo.xml",
+                    "08.12.2026 09:00 · Текст · Выставили счета",
+                    "08.12.2026 09:30 · Файл · Invoice.2026.pdf",
+                    "08.12.2026 09:30 · Файл · Invoice.2026.pdf",
+                    "08.12.2026 09:31 · Файл · Invoice.2026-rev2.pdf",
+                    "13.12.2026 08:10 · Файл · СЧЁТ_верх.xlsx"]})
+            self.assertEqual(visits.count("/period-scroll"), 3)
+            for name in ("PeriodChanged", "PeriodMoved"):
+                with self.subTest(name=name):
+                    self.assertEqual(RUN(self.root, "period", name, "invoice", *dates),
+                                     {"status": "blocked", "items": [], "partial": True})
+            limited = RUN(self.root, "period", "PeriodLimit", "invoice", *dates)
+            self.assertEqual((limited["status"], limited["partial"], len(limited["items"])), ("ok", True, 100))
+            self.assertEqual(RUN(self.root, "period", "UnclearDate", "invoice", *dates), {
+                "status": "ok", "partial": True, "items": ["13.12.2026 08:10 · Файл · СЧЁТ_верх.xlsx"]})
             self.assertNotIn("/attachment", visits)
             saved = RUN(self.root, "download", "Fixture", "sample.txt")
             self.assertEqual(saved, {"status": "ok", "items": ["sample.txt"], "partial": True})

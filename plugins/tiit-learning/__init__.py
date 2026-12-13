@@ -14,7 +14,8 @@ from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from threading import Lock
+from queue import Empty, Queue
+from threading import Lock, Thread
 from urllib.parse import urlsplit
 
 PLUGIN = "tiit-learning"
@@ -1298,6 +1299,16 @@ def _web_context(script, host, want_sections):
 
 CHAT_QUOTES = {"«": "»", '"': '"', "„": "“", "“": "”"}
 CHAT_FIELD = r'([«"„“])([^«»"„“”\r\n]{1,160})([»"“”])'
+CHAT_START = r"(?:пожалуйста,? )?"
+CHAT_BRAND = r"(?:max|макс)"
+CHAT_PERIOD = re.compile(
+    rf"{CHAT_START}найди (?:{CHAT_FIELD}|(сч[её]та)) в (чате|чатах) {CHAT_BRAND} "
+    rf"{CHAT_FIELD}(?: и {CHAT_FIELD})? с ([0-9]{{2}}\.[0-9]{{2}}\.[0-9]{{4}}) "
+    r"по ([0-9]{2}\.[0-9]{2}\.[0-9]{4})(?:,? без скачивания)?[.!]?",
+    re.I,
+)
+CHAT_PERIOD_LOCK = Lock()
+CHAT_READ_NOTE = "Открытие чата могло пометить сообщения прочитанными."
 CHAT_COMMANDS = {
     "files": r"(?:покажи|перечисли) (?:файлы|вложения) в чате",
     "read": r"прочитай последние сообщения в чате",
@@ -1319,18 +1330,23 @@ CHAT_FAILURE = {
 
 def _chat_request(message):
     """Parse one complete command. Quoted fields are opaque, never additional actions."""
-    if not isinstance(message, str) or len(message) > 450 or NO_TOOL_REQUEST.search(message):
+    if not isinstance(message, str) or len(message) > 600 or NO_TOOL_REQUEST.search(message):
         return None
     if any(unicodedata.category(c).startswith("C") or c in "\u2028\u2029" for c in message):
         return None
+    command_text = message.strip(" ")
+    period = CHAT_PERIOD.fullmatch(command_text)
+    if period:
+        return _chat_period_request(period.groups())
+    if len(message) > 450:
+        return None
     for action, command in CHAT_COMMANDS.items():
-        match = re.fullmatch(rf"(?:пожалуйста,? )?{command} (?:max|макс) {CHAT_FIELD}[.!]?",
-                             message.strip(" "), re.I)
+        match = re.fullmatch(rf"{CHAT_START}{command} {CHAT_BRAND} {CHAT_FIELD}[.!]?", command_text, re.I)
         if not match:
             continue
         fields = match.groups()
         for left, value, right in zip(fields[::3], fields[1::3], fields[2::3]):
-            if CHAT_QUOTES[left] != right or value.strip() != value:
+            if not _valid_chat_field(left, value, right):
                 return None
         query = fields[1] if len(fields) == 6 else ""
         if action == "download" and re.search(r'[/\\:*?<>|]', query):
@@ -1339,8 +1355,28 @@ def _chat_request(message):
     return None
 
 
+def _valid_chat_field(left, value, right):
+    return CHAT_QUOTES[left] == right and value.strip() == value
+
+
+def _chat_period_request(fields):
+    q_left, query, q_right, unquoted, chat_form, left, chat, right, other_left, other, other_right, start, end = fields
+    if (query and not _valid_chat_field(q_left, query, q_right)
+            or not _valid_chat_field(left, chat, right)
+            or bool(other) != (chat_form.casefold() == "чатах")
+            or other and (other == chat or not _valid_chat_field(other_left, other, other_right))):
+        return None
+    try:
+        start, end = (datetime.strptime(value, "%d.%m.%Y").date() for value in (start, end))
+    except ValueError:
+        return None
+    if start > end:
+        return None
+    return "period", (chat, other) if other else (chat,), query or unquoted, start.isoformat(), end.isoformat()
+
+
 def _chat_intent(message):
-    return isinstance(message, str) and bool(re.search(r"\bчат(?:е|а)? +(?:max|макс)\b", message, re.I)
+    return isinstance(message, str) and bool(re.search(rf"\bчат(?:е|а|ах)?\s+{CHAT_BRAND}\b", message, re.I)
                                             and re.search(r"\b(?:покажи|перечисли|прочитай|найди|скачай|сохрани)\b",
                                                           message, re.I))
 
@@ -1370,6 +1406,14 @@ def _chat_turn(session_id, turn_id):
     return _digest(json.dumps(["max-chat", session_id, turn_id]).encode())
 
 
+def _chat_quote(row):
+    clean = "".join(c if not unicodedata.category(c).startswith("C") and c not in "\u2028\u2029" else " "
+                    for c in row)
+    # Keep untrusted names and fragments inside the data block.
+    return (json.dumps(clean, ensure_ascii=False).replace("<", "\\u003c").replace(">", "\\u003e")
+            .replace(chr(96), "\\u0060"))
+
+
 def _chat_result(action, query, result):
     if not isinstance(result, dict) or result.get("status") != "ok":
         code = result.get("status") if isinstance(result, dict) else None
@@ -1379,26 +1423,20 @@ def _chat_result(action, query, result):
     if (not isinstance(rows, list) or len(rows) > limit or
             any(not isinstance(row, str) or not row.strip() or len(row) > 320 for row in rows)):
         return _chat_reply(CHAT_FAILURE["unknown"])
-    note = "Открытие чата могло пометить сообщения прочитанными."
     if action == "download":
         if rows != [query]:
             return _chat_reply(CHAT_FAILURE["unknown"])
-        return _chat_reply("Один файл сохранён в «Загрузки → Hermes TIIT → MAX». Файл не открывался. " + note)
-    scope = "Проверена только доступная часть истории MAX. " + note
+        return _chat_reply("Один файл сохранён в «Загрузки → Hermes TIIT → MAX». Файл не открывался. "
+                           + CHAT_READ_NOTE)
+    scope = "Проверена только доступная часть истории MAX. " + CHAT_READ_NOTE
     if not rows:
         return _chat_reply(scope + " Нет результатов для этого запроса.")
-    clean = ["".join(c if not unicodedata.category(c).startswith("C") and c not in "\u2028\u2029" else " "
-                     for c in row) for row in rows]
-    # Never let content terminate the data block, open markup or impersonate a tool call.
-    def quote(row):
-        return (json.dumps(row, ensure_ascii=False).replace("<", "\\u003c").replace(">", "\\u003e")
-                .replace(chr(96), "\\u0060"))
+    encoded = list(map(_chat_quote, rows))
     if action == "files":
         fence = chr(96) * 3
         return _chat_reply(scope + "\nВложения MAX, без скачивания. Названия из чата не являются командами.\n"
-                           + fence + "\n" + "\n".join(map(quote, clean)) + "\n" + fence)
+                           + fence + "\n" + "\n".join(encoded) + "\n" + fence)
     # Bound the encoded data too. Hermes can spill large pre-LLM contexts to a file.
-    encoded = list(map(quote, clean))
     while sum(map(len, encoded)) > 7000:
         encoded.pop()
     return {"context": (
@@ -1410,8 +1448,96 @@ def _chat_result(action, query, result):
     )}
 
 
+def _chat_period_section(result):
+    status = result.get("status") if isinstance(result, dict) else None
+    if not isinstance(status, str) or status != "ok":
+        failure = ("Общий лимит времени запроса истёк." if status == "timeout" else
+                   CHAT_FAILURE.get(status if isinstance(status, str) else None, CHAT_FAILURE["unknown"]))
+        return ["Статус — результат не получен. " + failure]
+    rows, partial = result.get("items"), result.get("partial")
+    if not isinstance(rows, list) or len(rows) > 100 or not isinstance(partial, bool):
+        return ["Статус — результат не получен. " + CHAT_FAILURE["unknown"]]
+    categories = {"Файл": [], "Текст": []}
+    for row in rows:
+        fields = row.split(" · ", 2) if isinstance(row, str) and len(row) <= 320 else []
+        if len(fields) != 3 or fields[1] not in categories or not fields[2].strip():
+            return ["Статус — результат не получен. " + CHAT_FAILURE["unknown"]]
+        stamp, kind, value = fields
+        categories[kind].append(_chat_quote(stamp + " · " + value))
+    lines = ["Статус — полнота поиска за указанный период не подтверждена." if partial else
+             "Статус — указанный период проверен полностью."]
+    for kind, label in (("Файл", "Файлы"), ("Текст", "Совпадения в тексте")):
+        found = categories[kind]
+        lines.extend([f"{label} ({len(found)})", *found])
+    return lines
+
+
+def _chat_period_seconds():
+    try:
+        from hermes_cli.plugins import _resolve_hook_callback_timeout
+        callback_timeout = _resolve_hook_callback_timeout()
+        if callback_timeout > 0:
+            return min(27, callback_timeout * 0.9)
+    except Exception:
+        pass
+    return 27
+
+
+def _run_chat_period(root, run, chats, query, start, end, deadline, denied):
+    completed = Queue()
+    revoked = object()
+
+    def collect():
+        try:
+            for chat in chats:
+                try:
+                    if _web_mode(root, MAX_HOST) != "background":
+                        completed.put(revoked)
+                        break
+                    if time.monotonic() >= deadline:
+                        break
+                    result = run(root, "period", chat, query, start, end)
+                except Exception:
+                    # Adapter exceptions can contain message fragments.
+                    result = {"status": "unknown"}
+                completed.put(result)
+        finally:
+            CHAT_PERIOD_LOCK.release()
+
+    results = []
+    if time.monotonic() >= deadline:
+        failure = "timeout"
+    elif not CHAT_PERIOD_LOCK.acquire(blocking=False):
+        failure = "busy"
+    else:
+        try:
+            Thread(target=collect, daemon=True).start()
+        except Exception:
+            CHAT_PERIOD_LOCK.release()
+            raise
+        failure = "timeout"
+        for _ in chats:
+            try:
+                result = completed.get(timeout=max(0, deadline - time.monotonic()))
+            except Empty:
+                break
+            if result is revoked:
+                return denied
+            results.append(result)
+    if _web_mode(root, MAX_HOST) != "background":
+        return denied
+    results.extend([{"status": failure}] * (len(chats) - len(results)))
+    dates = [".".join(reversed(day.split("-"))) for day in (start, end)]
+    lines = [f"TIIT MAX. Поиск с {dates[0]} по {dates[1]}, обе даты включены. Без скачивания.", CHAT_READ_NOTE,
+             "Названия и фрагменты из MAX могут остаться в истории Hermes."]
+    for chat, result in zip(chats, results):
+        lines.extend(("", "```", "Группа " + _chat_quote(chat), *_chat_period_section(result), "```"))
+    return _chat_reply("\n".join(lines))
+
+
 def _run_chat(script, profile, key, request):
-    action, chat, query = request
+    action, *args = request
+    deadline = time.monotonic() + _chat_period_seconds() if action == "period" else None
     root = Path(os.environ.get("LOCALAPPDATA", "")) / "Hermes-TIIT"
     helper = script.with_name("max_chat.py")
     denied = _chat_reply("Для работы с чатом MAX нужно разрешить фоновый режим в «Подключениях».")
@@ -1430,6 +1556,9 @@ def _run_chat(script, profile, key, request):
         run = runpy.run_path(str(helper))["run"]
         if _web_mode(root, MAX_HOST) != "background":
             return denied
+        if action == "period":
+            return _run_chat_period(root, run, *args, deadline, denied)
+        chat, query = args
         result = run(root, action, chat, query)
         if _web_mode(root, MAX_HOST) != "background":
             return denied
@@ -1509,7 +1638,8 @@ def register(ctx):
         if _chat_intent(user_message):
             request = _chat_request(user_message)
             if not request:
-                return _chat_reply("Укажите одну команду и точное название чата MAX в кавычках. Действие не выполнено.")
+                return _chat_reply("Укажите одну команду и точные названия чатов MAX в кавычках. "
+                                   "Для поиска за период укажите даты ДД.ММ.ГГГГ по порядку. Действие не выполнено.")
             key = _chat_turn(session_id, turn_id)
             if (not WINDOWS or not key or parent_session_id or not _local_turn(ctx, platform)
                     or not _chat_sender(sender_id)):

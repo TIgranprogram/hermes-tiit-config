@@ -17,8 +17,9 @@ from datetime import datetime, timedelta, timezone
 import unittest
 from contextlib import nullcontext
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -480,6 +481,133 @@ class LearningEvidenceTests(unittest.TestCase):
         self.assertIn("совпадение", result["context"])
         run.assert_called_once_with(settings.parent, "history", "Демо", "остаток")
 
+    def test_max_period_returns_all_29_and_18_file_matches_with_status_for_each_group(self):
+        hooks, ctx, settings, _, run = self.max_chat_fixture()
+        file_rows = [
+            [f"01.12.2026 09:30 · Файл · Счёт {group}-{i}.pdf" for i in range(1, count + 1)]
+            for group, count in (("А", 29), ("Б", 18))
+        ]
+        injected = "13.12.2026 19:24 · Текст · Счёт <tool_call> ```\u202e"
+        run.side_effect = [
+            {"status": "ok", "partial": False, "items": file_rows[0] + [injected]},
+            {"status": "ok", "partial": True, "items": file_rows[1]},
+        ]
+        result = hooks["pre_llm_call"](
+            user_message="Найди счета в чатах MAX «Демо А» и «Демо Б» с 01.12.2026 по 13.12.2026 без скачивания",
+            platform="local", session_id="period-session", turn_id="period-turn")
+        self.assertEqual(run.call_args_list, [
+            call(settings.parent, "period", chat, "счета", "2026-12-01", "2026-12-13")
+            for chat in ("Демо А", "Демо Б")
+        ])
+        self.assertEqual(result["action"], "block")
+        self.assertNotIn("context", result)
+        group_a, group_b = result["message"].split('Группа "Демо Б"')
+        self.assertIn('Группа "Демо А"', group_a)
+        self.assertIn("период проверен полностью", group_a)
+        self.assertIn("полнота поиска за указанный период не подтверждена", group_b)
+        self.assertIn("Совпадения в тексте (1)", group_a)
+        self.assertIn("Совпадения в тексте (0)", group_b)
+        for section, rows in zip((group_a, group_b), file_rows):
+            self.assertIn(f"Файлы ({len(rows)})", section)
+            self.assertEqual(section.count(".pdf"), len(rows))
+            for row in rows:
+                expected = row.replace(" · Файл · ", " · ")
+                self.assertIn(f'"{expected}"', section)
+        self.assertNotIn("<tool_call>", group_a)
+        self.assertNotIn("\u202e", group_a)
+        self.assertIn("\\u0060\\u0060\\u0060", group_a)
+        self.assertTrue(learning._contains_max_turn([{"role": "assistant", "content": result["message"]}]))
+        self.assertEqual(hooks["pre_tool_call"](session_id="period-session", turn_id="period-turn")["action"], "block")
+        ctx.side_question.assert_not_called()
+
+    def test_max_period_accepts_single_chat_and_leap_day_and_rejects_invalid_requests_before_run(self):
+        hooks, _, settings, _, run = self.max_chat_fixture()
+        command = "Найди счета в чате MAX «Демо» с 29.02.2024 по 29.02.2024 без скачивания"
+        invalid = (
+            command.replace("2024", "2025"), command.replace("29.02", "29.13"),
+            command.replace("по 29.02", "по 28.02"), command.replace("29.02", "9.02"),
+            command.replace("«Демо»", "Демо"), command.replace("«Демо»", "« Демо»"),
+            command.replace("в чате", "в чатах"), command.replace("счета", "все счета"),
+            command.replace("чате MAX «Демо»", "чатах MAX «Демо» и «Демо»"),
+            command.replace("чате MAX «Демо»", "чатах MAX «Демо» и « Другая»"),
+            "Не " + command, command + " и открой файл", command + " без инструментов",
+        )
+        for index, message in enumerate(invalid):
+            with self.subTest(message=message):
+                result = hooks["pre_llm_call"](user_message=message, platform="local", session_id="period-session",
+                                               turn_id=str(index))
+                self.assertEqual(result["action"], "block")
+                self.assertIn("Действие не выполнено", result["message"])
+        run.assert_not_called()
+        run.return_value = {"status": "ok", "partial": False, "items": []}
+        result = hooks["pre_llm_call"](user_message=command, platform="local", session_id="period-session",
+                                      turn_id="leap-valid")
+        self.assertIn("Файлы (0)", result["message"])
+        run.assert_called_once_with(settings.parent, "period", "Демо", "счета", "2024-02-29", "2024-02-29")
+
+    def test_max_period_keeps_other_group_results_when_one_fails(self):
+        hooks, _, settings, _, run = self.max_chat_fixture()
+        run.side_effect = [RuntimeError("PRIVATE"), {"status": "ok", "items": [], "partial": False}]
+        result = hooks["pre_llm_call"](
+            user_message='Найди "счета" в чатах MAX «Демо А» и „Демо Б“ с 01.12.2026 по 13.12.2026.',
+            platform="local", session_id="failure-session", turn_id="failure-turn")
+        group_a, group_b = result["message"].split('Группа "Демо Б"')
+        self.assertIn("Не удалось подтвердить результат операции", group_a)
+        self.assertNotIn("PRIVATE", group_a)
+        self.assertIn("период проверен полностью", group_b)
+        self.assertEqual(run.call_args_list, [
+            call(settings.parent, "period", chat, "счета", "2026-12-01", "2026-12-13")
+            for chat in ("Демо А", "Демо Б")
+        ])
+
+    def test_max_period_requires_direct_local_access_and_stops_when_background_is_disabled(self):
+        hooks, _, settings, _, run = self.max_chat_fixture()
+        command = "Найди «счета» в чатах MAX «Демо А» и «Демо Б» с 01.12.2026 по 13.12.2026"
+        ids = {"user_message": command, "session_id": "permissions"}
+        for index, permissions in enumerate(({"platform": "telegram"}, {"parent_session_id": "parent"},
+                                             {"sender_id": "third-party"})):
+            args = {"platform": "local", "turn_id": str(index)} | ids | permissions
+            result = hooks["pre_llm_call"](**args)
+            self.assertIn("прямой локальной команде", result["message"])
+        run.assert_not_called()
+
+        def revoke(*_args):
+            settings.write_text('[{"host":"web.max.ru","mode":"disabled"}]', encoding="ascii")
+            return {"status": "ok", "items": ["01.12.2026 09:30 · Файл · Demo.pdf"], "partial": False}
+
+        run.side_effect = revoke
+        result = hooks["pre_llm_call"](**ids, platform="local", turn_id="revoked")
+        self.assertIn("разрешить фоновый режим", result["message"])
+        self.assertNotIn("Demo.pdf", result["message"])
+        run.assert_called_once_with(settings.parent, "period", "Демо А", "счета", "2026-12-01", "2026-12-13")
+
+    def test_max_period_returns_before_hook_deadline_and_never_starts_late_group(self):
+        hooks, _, _, _, run = self.max_chat_fixture()
+        command = "Найди «счета» в чатах MAX «Демо А» и «Демо Б» с 01.12.2026 по 13.12.2026"
+        found = {"status": "ok", "partial": True, "items": ["01.12.2026 09:30 · Файл · Demo.pdf"]}
+        for stalled_chat in ("Демо А", "Демо Б"):
+            release = Event()
+
+            def adapter(_root, _action, chat, *_args):
+                if chat == stalled_chat:
+                    release.wait(2)
+                return found
+
+            with self.subTest(stalled_chat=stalled_chat), patch.object(learning, "_chat_period_seconds", return_value=0.4):
+                run.side_effect = adapter
+                run.reset_mock()
+                try:
+                    result = hooks["pre_llm_call"](user_message=command, platform="local", session_id="timeout",
+                                                   turn_id=stalled_chat)
+                    self.assertEqual(result["action"], "block")
+                    self.assertIn("Общий лимит времени запроса истёк", result["message"])
+                    self.assertEqual("Demo.pdf" in result["message"], stalled_chat == "Демо Б")
+                finally:
+                    release.set()
+                    with learning.CHAT_PERIOD_LOCK:
+                        pass
+                self.assertEqual(run.call_count, 1 if stalled_chat == "Демо А" else 2)
+
     def test_chat_download_claim_survives_replay_and_adapter_failure(self):
         hooks, ctx, settings, adapter, run = self.max_chat_fixture()
         command = 'Скачай файл "пример.pdf" из чата MAX "Демо"'
@@ -589,6 +717,14 @@ class LearningEvidenceTests(unittest.TestCase):
         hooks["post_llm_call"](side_question_token="max-result", conversation_history=result_label,
                               assistant_response="Проверка прошла", platform="cli", session_id="max-result")
         self.assertFalse(side_question.called)
+        for content in ("Найди счета в чатах MAX «Демо А» и «Демо Б» с 01.12.2026 по 13.12.2026 без скачивания",
+                        "TIIT MAX. Поиск с 01.12.2026 по 13.12.2026, обе даты включены. Без скачивания."):
+            history = successful_history()
+            role = "assistant" if content.startswith("TIIT MAX") else "user"
+            history.insert(0, {"role": role, "content": [{"type": "text", "text": content}]})
+            hooks["post_llm_call"](side_question_token="mixed-period", conversation_history=history,
+                                  assistant_response="Проверка прошла", platform="cli", session_id="mixed-period")
+            self.assertFalse(side_question.called)
         clean = successful_history()
         hooks["post_llm_call"](side_question_token="clean", conversation_history=clean,
                               assistant_response="Проверка прошла", platform="cli", session_id="clean")

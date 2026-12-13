@@ -161,7 +161,7 @@ manifest = load('distribution.yaml')
 owned = ['SOUL.md', 'config.yaml', 'skills/project-start', 'plugins/tiit-learning/__init__.py',
          'plugins/tiit-learning/check_history.py', 'plugins/tiit-learning/max-status.ps1', 'plugins/tiit-learning/web_session.py',
          'plugins/tiit-learning/max_chat.py', 'plugins/tiit-learning/max_files.py', 'plugins/tiit-learning/plugin.yaml', 'distribution.yaml']
-if manifest.get('version') != '0.13.0' or manifest.get('distribution_owned') != owned:
+if manifest.get('version') != '0.14.0' or manifest.get('distribution_owned') != owned:
     raise ValueError('distribution.yaml: version or distribution_owned')
 plugin = load('plugins/tiit-learning/plugin.yaml')
 if plugin.get('name') != 'tiit-learning' or not {'pre_llm_call', 'pre_tool_call', 'post_llm_call'}.issubset(plugin.get('provides_hooks', [])):
