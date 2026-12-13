@@ -220,7 +220,7 @@ if ($dialog.Name -eq 'accountListDialog') {
     $source = $source.Replace('if ($dialog.ShowDialog($form) -eq [Windows.Forms.DialogResult]::OK) { $target = $dialog.Tag }',
         ($dialogSmoke + "`r`n" + 'if ($dialog.ShowDialog($form) -eq [Windows.Forms.DialogResult]::OK) { $target = $dialog.Tag }'))
     $confirmSignature = 'function Confirm-PanelChat([string]$Title, [string]$Message) {'
-    $confirmationProbe = '    $smokeState.ConfirmationTitle = $Title; return $smokeState.Confirm'
+    $confirmationProbe = '    $smokeState.ConfirmationTitle = $Title; $smokeState.ConfirmationMessage = $Message; return $smokeState.Confirm'
     $source = $source.Replace($confirmSignature, ($confirmSignature + [Environment]::NewLine + $confirmationProbe))
     $source = $source.Replace('[Diagnostics.Process]::Start($auditInfo)',
         '(& { $auditInfo.WindowStyle = "Hidden"; [Diagnostics.Process]::Start($auditInfo) })')
@@ -576,7 +576,7 @@ function Test-PanelTransferSmoke {
             }
             $button.PerformClick()
         }
-        foreach ($marker in 'export-skills','export-full','preview','import','vault-create','vault-update','vault-delete','vault-reveal','native-delete') {
+        foreach ($marker in 'export-skills','export-full','preview','import','grants','partial','vault-create','vault-update','vault-delete','vault-reveal','native-delete') {
             if (![IO.File]::Exists((Join-Path $env:HERMES_TIIT_PANEL_TEST_ROOT ('transfer-' + $marker)))) {
                 throw "Missing transfer fixture operation $marker."
             }
@@ -605,6 +605,8 @@ function Invoke-TestTransferDialog($Dialog) {
                 $repeat = & $find 'transferRepeatPassword'
                 $auth = & $find 'transferAuth'
                 $vault = & $find 'transferVault'
+                $grants = & $find 'transferRestoreGrants'
+                if (!$grants -or $grants.Visible -or $grants.Checked) { throw 'Unexpected automatic access on export.' }
                 $preview = & $find 'transferReview'
                 $apply = & $find 'transferRestore'
                 $status = & $find 'transferStatus'
@@ -654,7 +656,7 @@ function Invoke-TestTransferDialog($Dialog) {
                 $preview.PerformClick()
                 if ($apply.Enabled -or $status.Text -notmatch 'Проверьте пароль') { throw 'An invalid password made restore available.' }
                 $pass.Text = 'Synthetic-Архив'
-                if ($apply.Enabled) { throw 'Restore was available before preview.' }
+                if ($apply.Enabled -or $grants.Visible -or $grants.Enabled) { throw 'Restore was available before preview.' }
                 $preview.PerformClick()
                 $summary = & $find 'transferSummary'
                 if (!$apply.Enabled -or !$auth.Enabled -or !$vault.Enabled -or $auth.Checked -or $vault.Checked -or
@@ -666,6 +668,14 @@ function Invoke-TestTransferDialog($Dialog) {
                 if ($confirmFixture.ConfirmationTitle -ne 'Восстановить профиль tiit') { throw 'Restore skipped confirmation.' }
                 $auth.Checked = $true
                 $vault.Checked = $true
+                if (!$grants.Enabled -or !$grants.Visible -or $grants.Checked -or $grants.Text -notmatch '\(3\)') {
+                    throw 'Login grants should be optional and counted after preview and vault selection.'
+                }
+                $grants.Checked = $true
+                $vault.Checked = $false
+                if ($grants.Checked -or $grants.Enabled) { throw 'A disabled password import retained grant consent.' }
+                $vault.Checked = $true
+                if ($grants.Checked) { throw 'Grant consent was reapplied without a click.' }
                 if ($formCapture) {
                     # The masked field contains synthetic text only.
                     $bitmap = [Drawing.Bitmap]::new($target.Width, $target.Height)
@@ -691,6 +701,68 @@ function Invoke-TestTransferDialog($Dialog) {
                         $target.DrawToBitmap($bitmap, [Drawing.Rectangle]::new([Drawing.Point]::Empty, $bitmap.Size))
                         $bitmap.Save((Join-Path $formCapture 'PreservedLogins.png'), [Drawing.Imaging.ImageFormat]::Png)
                     } finally { $bitmap.Dispose() }
+                }
+                $archivePath.Text = 'C:\Demo\legacy.zip'
+                $pass.Text = 'Synthetic-Архив'
+                $preview.PerformClick()
+                $vault.Checked = $true
+                $explanation = & $find 'transferExplanation'
+                if (!$apply.Enabled -or $grants.Visible -or $grants.Enabled -or !$explanation.Visible -or
+                    $explanation.Text -notmatch 'нет разрешений' -or $summary.Text -notmatch 'нет разрешений') {
+                    throw 'An old archive should restore passwords without granting access.'
+                }
+                foreach ($case in 'grants','partial') {
+                    $archivePath.Text = 'C:\Demo\' + $case + '.zip'
+                    $pass.Text = 'Synthetic-Архив'
+                    $preview.PerformClick()
+                    if (!$grants.Visible -or $grants.Enabled -or $grants.Checked) { throw 'Missing password opt-in guard.' }
+                    $vault.Checked = $true
+                    $grants.Checked = $true
+                    if ($case -eq 'grants') {
+                        $pass.Text = 'changed'
+                        if ($grants.Checked -or $grants.Enabled -or $vault.Checked -or $apply.Enabled) { throw 'Changing archive password retained consent.' }
+                        $pass.Text = 'Synthetic-Архив'
+                        $preview.PerformClick()
+                        $vault.Checked = $true
+                        $grants.Checked = $true
+                        $preview.PerformClick()
+                        if (!$apply.Enabled -or $grants.Checked -or $vault.Checked) { throw 'Checking the ZIP again retained consent.' }
+                        $vault.Checked = $true
+                        $grants.Checked = $true
+                        $apply.PerformClick()
+                        if ($confirmFixture.ConfirmationMessage -notmatch 'Разрешений на вход из ZIP — 3' -or !$apply.Enabled) {
+                            throw 'The confirmation did not explain how many site grants were selected.'
+                        }
+                        if ($formCapture) {
+                            $bitmap = [Drawing.Bitmap]::new($target.Width, $target.Height)
+                            try {
+                                $target.DrawToBitmap($bitmap, [Drawing.Rectangle]::new([Drawing.Point]::Empty, $bitmap.Size))
+                                $bitmap.Save((Join-Path $formCapture 'RestoreGrants.png'), [Drawing.Imaging.ImageFormat]::Png)
+                            } finally { $bitmap.Dispose() }
+                        }
+                    }
+                    $confirmFixture.Confirm = $true
+                    $apply.PerformClick()
+                    $confirmFixture.Confirm = $false
+                    if ($apply.Enabled -or $pass.Text -or $grants.Checked -or $grants.Visible -or
+                        $summary.Text -notmatch 'без замены — 2' -or $summary.Text -match 'разрешите вход') {
+                        throw "Grant results or existing login details lost after import. $($status.Text)"
+                    }
+                    if ($case -eq 'partial') {
+                        if ($status.Text -notmatch 'Не удалось восстановить разрешения — 1' -or
+                            $summary.Text -notmatch 'Восстановлено — 1, уже действовало — 1, не удалось — 1') {
+                            throw 'Partial failure did not distinguish restored data from incomplete permissions.'
+                        }
+                        if ($formCapture) {
+                            $bitmap = [Drawing.Bitmap]::new($target.Width, $target.Height)
+                            try {
+                                $target.DrawToBitmap($bitmap, [Drawing.Rectangle]::new([Drawing.Point]::Empty, $bitmap.Size))
+                                $bitmap.Save((Join-Path $formCapture 'GrantResults.png'), [Drawing.Imaging.ImageFormat]::Png)
+                            } finally { $bitmap.Dispose() }
+                        }
+                    } elseif ($summary.Text -notmatch 'Восстановлено — 2, уже действовало — 1, не удалось — 0') {
+                        throw 'The grant result does not show new and existing authorizations.'
+                    }
                 }
             } else {
                 $list = & $find 'vaultList'
@@ -1527,6 +1599,7 @@ $marker = $request.action
 $db = Join-Path $root 'vault-fixture.json'
 $id = 'a' * 32
 $reply = @{ok=$true}
+if ($request.action -ne 'import' -and $request.PSObject.Properties['restore_grants']) { exit 11 }
 switch ($request.action) {
     'export' {
         $marker = 'export-' + $request.mode
@@ -1539,10 +1612,19 @@ switch ($request.action) {
         if ($request.password -cne 'Synthetic-Архив' -or $request.include_auth -or $request.include_vault) { exit 3 }
         $reply += @{archive_id='demo-archive-id';groups=@('skills','settings','history','memory','advice','auth','vault')
             files=8;bytes=18000;mode='full';includes_auth=$true;includes_vault=$true}
+        if ($request.path -notlike '*legacy.zip') { $reply.grant_count = 3 }
     }
     'import' {
         if (!$request.confirm -or $request.archive_id -cne 'demo-archive-id' -or $request.password -cne 'Synthetic-Архив' -or
-            !$request.include_auth -or !$request.include_vault) { exit 4 }
+            !$request.include_vault) { exit 4 }
+        $case = [IO.Path]::GetFileNameWithoutExtension($request.path)
+        if ($case -in 'grants','partial') {
+            if ($request.restore_grants -isnot [bool] -or !$request.restore_grants -or $request.include_auth) { exit 12 }
+            $marker = $case
+            $reply.grants_failed = [int]($case -eq 'partial')
+            $reply.grants_existing = 1
+            $reply.grants_restored = 2 - $reply.grants_failed
+        } elseif (!$request.include_auth -or $request.PSObject.Properties['restore_grants']) { exit 13 }
         $reply.backup = 'synthetic-backup'
         $reply.native_preserved = 2
     }

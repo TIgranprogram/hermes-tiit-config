@@ -130,8 +130,8 @@ function New-PanelTransferInput([string]$Name, [string]$Label, [switch]$Mask) {
 }
 
 function Show-PanelProfileTransfer {
-    $dialog = New-PanelTransferDialog 'profileTransferDialog' 'Импорт и экспорт профиля tiit' 464
-    $grid = New-PanelGrid @(-100) @(38, 38, 38, 42, 42, 37, -100, 32, 40)
+    $dialog = New-PanelTransferDialog 'profileTransferDialog' 'Импорт и экспорт профиля tiit' 496
+    $grid = New-PanelGrid @(-100) @(38, 38, 38, 42, 42, 32, 37, -100, 32, 40)
     $grid.Padding = [Windows.Forms.Padding]::new(14, 10, 14, 10)
     $dialog.Controls.Add($grid)
     $modeRow = New-PanelGrid @(100, 8, -100) @(-100)
@@ -190,8 +190,14 @@ function Show-PanelProfileTransfer {
     $optionRow.Controls.Add($includeAuth, 0, 0)
     $optionRow.Controls.Add($includeVault, 2, 0)
     $grid.Controls.Add($optionRow, 0, 4)
+    $restoreGrants = New-Object Windows.Forms.CheckBox
+    $restoreGrants.Name = 'transferRestoreGrants'
+    $restoreGrants.AccessibleDescription = 'Только сохранённые в этом ZIP разрешения на вход через браузер Hermes. Требуется перенос паролей.'
+    $restoreGrants.Dock = 'Fill'
+    $grid.Controls.Add($restoreGrants, 0, 5)
     $explanation = New-PanelLabel ''
-    $grid.Controls.Add($explanation, 0, 5)
+    $explanation.Name = 'transferExplanation'
+    $grid.Controls.Add($explanation, 0, 6)
     $summary = New-Object Windows.Forms.TextBox
     $summary.Name = 'transferSummary'
     $summary.AccessibleName = 'Подсказки и состав архива'
@@ -200,10 +206,10 @@ function Show-PanelProfileTransfer {
     $summary.ReadOnly = $true
     $summary.BackColor = [Drawing.Color]::White
     $summary.ScrollBars = 'Vertical'
-    $grid.Controls.Add($summary, 0, 6)
+    $grid.Controls.Add($summary, 0, 7)
     $status = New-PanelLabel ''
     $status.Name = 'transferStatus'
-    $grid.Controls.Add($status, 0, 7)
+    $grid.Controls.Add($status, 0, 8)
     $actions = New-PanelGrid @(152, 8, 154, -100, 100) @(-100)
     $review = New-PanelButton 'Экспортировать' {}
     $review.Name = 'transferReview'
@@ -215,7 +221,7 @@ function Show-PanelProfileTransfer {
     $actions.Controls.Add($review, 0, 0)
     $actions.Controls.Add($restore, 2, 0)
     $actions.Controls.Add($close, 4, 0)
-    $grid.Controls.Add($actions, 0, 8)
+    $grid.Controls.Add($actions, 0, 9)
 
     $state = @{Preview=$null; Busy=$false; Saved=$false}
     $catalogState = $skillCatalogState
@@ -230,6 +236,13 @@ function Show-PanelProfileTransfer {
         $repeatPassword.Enabled = $full -and !$importing
         $includeAuth.Enabled = $full -and (!$importing -or [bool]$state.Preview.includes_auth)
         $includeVault.Enabled = $full -and (!$importing -or [bool]$state.Preview.includes_vault)
+        $grantCount = [int]$state.Preview.grant_count
+        $hasGrants = $importing -and $full -and [bool]$state.Preview.includes_vault -and $grantCount -gt 0
+        $grid.RowStyles[5].Height = if ($hasGrants) { 32 } else { 0 }
+        $restoreGrants.Visible = $hasGrants
+        $restoreGrants.Enabled = $hasGrants -and $includeVault.Checked
+        if (!$restoreGrants.Enabled) { $restoreGrants.Checked = $false }
+        $restoreGrants.Text = 'Восстановить разрешения Hermes на вход ({0})' -f $grantCount
         $includeAuth.Text = 'Авторизации и ключи провайдеров'
         $review.Text = if ($importing) { 'Проверить ZIP' } else { 'Экспортировать' }
         $missing = if (!$pathBox.Text) {
@@ -247,7 +260,10 @@ function Show-PanelProfileTransfer {
         $restore.Visible = $importing
         $restore.Enabled = $importing -and [bool]$state.Preview.archive_id -and !$state.Busy
         $explanation.Text = if ($importing) {
-            if ($full) { 'Выбирайте только собственный доверенный ZIP. Полное восстановление заменит выбранные данные.' }
+            if ($hasGrants -and !$includeVault.Checked) { 'Для восстановления доступа к сайтам отметьте «Пароли пульта и Hermes».' }
+            elseif ($hasGrants) { 'Отметьте восстановление разрешений, чтобы Hermes мог входить на ранее разрешённые сайты.' }
+            elseif ($full -and $state.Preview.includes_vault) { 'В ZIP нет разрешений на вход. После импорта их можно выдать в «Настройки → Пароли».' }
+            elseif ($full) { 'Выбирайте только собственный доверенный ZIP. Полное восстановление заменит выбранные данные.' }
             else { 'Выбирайте только собственный доверенный ZIP. Изменённые навыки с теми же именами остановят импорт.' }
         } elseif ($full) {
             'Навыки открыты без пароля. Настройки, чаты и память хранятся в защищённой части.'
@@ -280,6 +296,9 @@ function Show-PanelProfileTransfer {
         $status.Text = ''
         & $update
     }.GetNewClosure()
+    $includeVault.Add_CheckedChanged({
+        if ($operation.SelectedIndex -eq 1) { & $update }
+    }.GetNewClosure())
     $mode.Add_SelectedIndexChanged({
         if ($mode.SelectedIndex -eq 0) { $archivePassword.Clear(); $repeatPassword.Clear() }
         & $invalidate
@@ -331,18 +350,24 @@ function Show-PanelProfileTransfer {
             return
         }
         if ($Action -eq 'import' -and !$state.Preview.archive_id) { return }
+        if ($Action -eq 'preview') { & $invalidate }
+        $grantRequested = $Action -eq 'import' -and $full -and $includeVault.Checked -and
+            $state.Preview.includes_vault -and [int]$state.Preview.grant_count -gt 0 -and $restoreGrants.Checked
         if ($Action -eq 'import') {
             $warning = if ($full) {
                 'Восстанавливайте только собственный доверенный ZIP. Перечисленные данные будут заменены, а предыдущие сохранены в локальной резервной копии.'
             } else { 'Импортируйте только собственный доверенный ZIP. Навыки будут добавлены при отсутствии конфликтов.' }
             if ($includeAuth.Checked) { $warning += ' Авторизации и ключи провайдеров могут изменить подключения Hermes.' }
-            if ($includeVault.Checked) { $warning += ' После переноса разрешите вход на нужные сайты в разделе «Пароли».' }
+            if ($grantRequested) {
+                $warning += ' Разрешений на вход из ZIP — {0}. Hermes сможет использовать эти логины без повторного запроса пароля.' -f $state.Preview.grant_count
+            } elseif ($includeVault.Checked) { $warning += ' После переноса разрешите вход на нужные сайты в разделе «Пароли».' }
             if (!(& $confirm 'Восстановить профиль tiit' ($warning + ' Продолжить?'))) { return }
         }
         $payload = @{action=$Action;mode=$(if ($full) { 'full' } else { 'skills' });path=$pathBox.Text
             password=$(if ($full) { $archivePassword.Text } else { '' })
             include_auth=$full -and $includeAuth.Checked;include_vault=$full -and $includeVault.Checked}
         if ($Action -eq 'import') { $payload.confirm = $true; $payload.archive_id = $state.Preview.archive_id }
+        if ($grantRequested) { $payload.restore_grants = $true }
         $state.Busy = $true
         $grid.Enabled = $false
         $status.Text = 'Выполняю локальную операцию…'
@@ -350,7 +375,7 @@ function Show-PanelProfileTransfer {
         try { $reply = & $invoke $payload }
         finally { $state.Busy = $false; $grid.Enabled = $true }
         if (!$reply.ok) {
-            if ($Action -eq 'preview') { $state.Preview = $null; $summary.Clear() }
+            if ($Action -in 'preview','import') { & $invalidate }
             & $update
             $status.Text = $reply.message
             return
@@ -359,7 +384,12 @@ function Show-PanelProfileTransfer {
             $state.Preview = $reply
             $groupTitles = @{skills='Навыки, карточки и скрипты';settings='Настройки профиля';history='История чатов'
                 memory='Память';advice='Советы по изучению';auth='Авторизации доступны по выбору, включая ключи провайдеров'
-                vault='Пароли пульта и Hermes доступны по выбору. Вход на новом ПК включается отдельно.'}
+                vault='Пароли пульта и Hermes доступны по выбору.'}
+            if ([int]$reply.grant_count -gt 0) {
+                $groupTitles.vault += ' Разрешений на вход — {0}.' -f $reply.grant_count
+            } else {
+                $groupTitles.vault += ' В ZIP нет разрешений. Включить вход можно после импорта в разделе «Пароли».'
+            }
             $groups = foreach ($group in @($reply.groups)) {
                 if ($group -and $groupTitles.ContainsKey([string]$group)) { $groupTitles[[string]$group] }
             }
@@ -373,7 +403,7 @@ function Show-PanelProfileTransfer {
                 $state.Preview = $null
                 $summary.Text = if ($reply.backup) { 'Готово. До восстановления сохранена локальная резервная копия.' }
                     elseif (!$full) { 'Навыки перенесены.' } else { 'Профиль восстановлен.' }
-                if ($payload.include_vault) {
+                if ($payload.include_vault -and !$grantRequested) {
                     $summary.AppendText([Environment]::NewLine + 'Откройте «Настройки → Пароли», проверьте адрес сайта и разрешите вход для нужных записей.')
                 }
                 if ($catalogState) { $catalogState.RefreshAfter = [DateTime]::MinValue }
@@ -383,6 +413,18 @@ function Show-PanelProfileTransfer {
                     $status.Text = 'Профиль восстановлен. Сохранены местные логины Hermes без замены — {0}.' -f $preserved
                     $summary.Text = ('Сохранены местные логины Hermes без замены — {0}. Изменения этих записей из ZIP не применены.' -f $preserved) +
                         [Environment]::NewLine + $summary.Text
+                    $summary.Select(0, 0)
+                    $summary.ScrollToCaret()
+                }
+                if ($grantRequested) {
+                    $counts = 'Разрешения на вход. Восстановлено — {0}, уже действовало — {1}, не удалось — {2}.' -f
+                        [int]$reply.grants_restored, [int]$reply.grants_existing, [int]$reply.grants_failed
+                    $status.Text = $counts
+                    if ([int]$reply.grants_failed -gt 0) {
+                        $status.Text = 'Профиль восстановлен. Не удалось восстановить разрешения — {0}.' -f $reply.grants_failed
+                        $counts += ' Для оставшихся записей проверьте доступ в «Настройки → Пароли».'
+                    }
+                    $summary.Text = $counts + [Environment]::NewLine + $summary.Text
                     $summary.Select(0, 0)
                     $summary.ScrollToCaret()
                 }

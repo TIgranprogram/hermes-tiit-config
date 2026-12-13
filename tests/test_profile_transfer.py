@@ -238,10 +238,125 @@ class ProfileTransferTests(unittest.TestCase):
                       notes="", updated="2026-12-13T08:00:00+00:00")
         self.archive.write_bytes(MODULE["encrypt_archive"]({}, {"vault.json": MODULE["pack_json"]([legacy])},
                                                             self.passphrase, "full"))
+        checked = self.request(self.receiver, "preview", "full")
+        self.assertEqual(checked["grant_count"], 0)
+        self.assert_error("invalid_request", self.receiver, "import", "full", confirm=True,
+                          archive_id=checked["archive_id"], include_vault=True, restore_grants=True)
+        self.assertFalse((self.receiver / MODULE["VAULT_FILE"]).exists())
         self.assertTrue(self.restore("full", include_vault=True)["ok"])
         vault = MODULE["vault_helpers"](self.receiver)
         self.assertEqual(vault["export_entries"](self.receiver), [{**legacy, "origin": "", "native_handle": ""}])
         self.assertFalse((self.receiver / "vault").exists())
+
+    @PRIVATE_STACK
+    def test_grants_require_explicit_confirmed_password_import_and_valid_encrypted_bindings(self):
+        site = "https://work.example.invalid:8443"
+        login = dict(id="d" * 32, username="example", label="Synthetic", secret="fixture-password",
+                     notes="", updated="2026-12-13T08:00:00+00:00", saved_origin=site)
+        encode, grants_file = MODULE["pack_json"], MODULE["GRANTS_FILE"]
+        valid = {grants_file: encode({login["id"]: site}), "vault.json": encode([login])}
+        self.archive.write_bytes(MODULE["encrypt_archive"]({}, valid, self.passphrase, "full"))
+        checked = self.request(self.receiver, "preview", "full")
+        self.assertEqual(checked["grant_count"], 1)
+        self.assertEqual(self.request(self.receiver, "preview", "skills")["grant_count"], 0)
+        confirmation = {"archive_id": checked["archive_id"], "confirm": True}
+        self.assert_error("confirmation", self.receiver, "import", "full", include_vault=True, restore_grants=True)
+        self.assert_error("invalid_request", self.receiver, "import", "full", restore_grants=True, **confirmation)
+        self.assert_error("invalid_request", self.receiver, "import", "skills", include_vault=True,
+                          restore_grants=True, **confirmation)
+        self.assert_error("invalid_request", self.receiver, "import", "full", include_vault=True,
+                          restore_grants=1, **confirmation)
+        self.assert_error("invalid_request", self.receiver, "preview", "full", include_vault=True, restore_grants=True)
+        for invalid in (
+            {grants_file: valid[grants_file]},
+            {**valid, grants_file: encode({login["id"]: "https://other.invalid"})},
+            {**valid, grants_file: encode({"e" * 32: site})},
+            {**valid, grants_file: encode([])},
+            {**valid, grants_file: b'{"' + login["id"].encode() + b'":false,' + valid[grants_file][1:]},
+            {**valid, "vault.json": encode([{**login, "origin": site, "native_handle": "vault_" + "1" * 12}])},
+        ):
+            blob = MODULE["encrypt_archive"]({}, invalid, self.passphrase, "full")
+            self.archive.write_bytes(blob)
+            self.assert_error("invalid_archive", self.receiver, "preview", "full")
+            self.assert_error("confirmation", self.receiver, "import", "full", include_vault=True,
+                              restore_grants=True, **confirmation)
+            self.assert_error("invalid_archive", self.receiver, "import", "full", include_vault=True,
+                              restore_grants=True, confirm=True, archive_id=MODULE["sha"](blob))
+        self.assertFalse((self.receiver / MODULE["VAULT_FILE"]).exists())
+        self.assertFalse((self.receiver / "vault").exists())
+        self.assertFalse((self.receiver / grants_file).exists())
+
+    @unittest.skipUnless(os.name == "nt" and HAS_CRYPTO and HAS_YAML, "Windows DPAPI required")
+    def test_grant_activation_follows_commit_and_failure_preserves_import(self):
+        site = "https://example.invalid"
+        entry = dict(id="c" * 32, username="fixture", label="Demo", secret="test-only-password", notes="",
+                     updated="2026-12-13T08:00:00+00:00", saved_origin=site)
+        private = {"vault.json": MODULE["pack_json"]([entry]),
+                   MODULE["GRANTS_FILE"]: MODULE["pack_json"]({entry["id"]: site})}
+        self.archive.write_bytes(MODULE["encrypt_archive"]({}, private, self.passphrase, "full"))
+        vault = MODULE["vault_helpers"](self.receiver)
+        activate = mock.Mock(side_effect=OSError("synthetic private error"))
+        vault["restore_grants"] = activate
+        with mock.patch.dict(PROFILE_TRANSFER.__globals__, vault_helpers=lambda profile: vault):
+            with mock.patch.dict(PROFILE_TRANSFER.__globals__, install_full=mock.Mock(side_effect=OSError())):
+                with self.assertRaises(OSError):
+                    self.restore("full", include_vault=True, restore_grants=True)
+            activate.assert_not_called()
+            self.assertFalse((self.receiver / MODULE["VAULT_FILE"]).exists())
+            result = self.restore("full", include_vault=True, restore_grants=True)
+            activate.assert_called_once()
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["grants_failed"], 1)
+        self.assertNotIn("synthetic private error", str(result))
+        self.assertEqual(vault["export_entries"](self.receiver), [{**entry, "origin": "", "native_handle": ""}])
+        self.assertFalse((self.receiver / MODULE["GRANTS_FILE"]).exists())
+
+    @unittest.skipUnless(os.name == "nt" and HAS_CRYPTO and HAS_YAML and importlib.util.find_spec("hermes_cli"),
+                         "Managed Hermes and Windows DPAPI required")
+    def test_bulk_grants_native_and_panel_logins_partial_retry_and_idempotence(self):
+        api, vault = MODULE["shipped_helper"]("tiit-browser-login.py", self.sender), MODULE["vault_helpers"](self.sender)
+        for root in (self.sender, self.receiver):
+            self.write(root, "config.yaml", "vault:\n  key_storage: file\n")
+        site = "https://login.example.invalid:8443"
+        with api["_native"](self.sender) as (store, *_):
+            store.add_item("login", "Native", {"identifier_type": "username", "identifier": "first",
+                                               "password": "synthetic first secret"}, origin=site)
+        created = vault["handle_request"](self.sender, dict(action="create", username="second", label="Panel",
+                                                             origin=site, secret="synthetic second secret"))
+        self.assertTrue(created["ok"])
+        entries = vault["export_entries"](self.sender)
+        inactive = dict(id="a" * 32, username="inactive", label="Disabled", secret="synthetic inactive secret",
+                        notes="", updated="2026-12-13T08:00:00+00:00", saved_origin=site)
+        self.write(self.sender, MODULE["VAULT_FILE"], vault["encode_entries"]([*entries, inactive]))
+        self.request(self.sender, "export", "full", include_vault=True)
+        checked = self.request(self.receiver, "preview", "full")
+        self.assertEqual(checked["grant_count"], 2)
+        self.assertNotIn(MODULE["GRANTS_FILE"].encode(), self.archive.read_bytes())
+        first = self.restore("full", include_vault=True)
+        self.assertEqual(first["grants_restored"], 0)
+        self.assertFalse((self.receiver / "vault").exists())
+        original = vault["_native"]
+
+        def fail_one(profile, operation, row):
+            if operation == "publish" and row["username"] == "second":
+                raise vault["VaultError"]("synthetic private error")
+            return original(profile, operation, row)
+
+        with mock.patch.dict(PROFILE_TRANSFER.__globals__, vault_helpers=lambda profile: vault), \
+                mock.patch.dict(vault["restore_grants"].__globals__, _native=fail_one):
+            partial = self.restore("full", include_vault=True, restore_grants=True)
+        self.assertEqual((partial["grants_restored"], partial["grants_failed"]), (1, 1))
+        retry = self.restore("full", include_vault=True, restore_grants=True)
+        self.assertEqual((retry["grants_restored"], retry["grants_existing"], retry["grants_failed"]), (1, 1, 0))
+        replay = self.restore("full", include_vault=True, restore_grants=True)
+        self.assertEqual((replay["grants_restored"], replay["grants_existing"], replay["grants_failed"]), (0, 2, 0))
+        with api["_native"](self.receiver) as (store, *_):
+            self.assertCountEqual([(r.identifier, r.origin) for r in store.list_items()], [("first", site), ("second", site)])
+        self.assertFalse((self.receiver / MODULE["GRANTS_FILE"]).exists())
+        self.assertFalse(next(row for row in vault["export_entries"](self.receiver) if row["id"] == inactive["id"])["origin"])
+        visible = MODULE["pack_json"]([checked, first, partial, retry, replay])
+        for secret in (site, "synthetic", created["entry"]["id"], "native_handle", "vault_"):
+            self.assertNotIn(secret.encode(), visible)
 
     @unittest.skipUnless(os.name == "nt" and HAS_CRYPTO and HAS_YAML and importlib.util.find_spec("hermes_cli"),
                          "Managed Hermes and Windows DPAPI required")

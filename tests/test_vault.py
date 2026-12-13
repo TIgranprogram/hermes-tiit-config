@@ -19,6 +19,22 @@ FICTIONAL = "Вымышленное значение для проверки § 
 
 
 class OriginTests(unittest.TestCase):
+    def test_grant_requires_exact_matching_https_record(self):
+        site = "https://demo.example:8443"
+        row = dict(id="9" * 32, label="Demo", username="fixture", notes="", secret=FICTIONAL,
+                   updated="2026-12-13T10:00:00+00:00", saved_origin=site)
+        grant = {row["id"]: site}
+        vault.validate_grants([row], grant)
+        for malformed in (None, [], {"8" * 32: site}, {row["id"]: "https://demo.example"},
+                          {row["id"]: site + "/"}, {row["id"]: None}, {row["id"]: True}):
+            with self.assertRaises(vault.VaultError):
+                vault.validate_grants([row], malformed)
+        for altered in (dict(username=""), dict(saved_origin=""), dict(origin=site, native_handle="vault_" + "a"*12)):
+            with self.assertRaises(vault.VaultError):
+                vault.validate_grants([{**row, **altered}], grant)
+        with self.assertRaises(vault.VaultError):
+            vault.validate_grants([dict(row, saved_origin="http://demo.example")], {row["id"]: "http://demo.example"})
+
     def test_saved_address_is_only_a_hint_and_cannot_activate_a_login(self):
         row = dict(id="9" * 32, label="Demo", username="fixture", notes="", secret=FICTIONAL,
                    updated="2026-12-13T10:00:00+00:00", saved_origin="https://demo.example:8443")
@@ -97,6 +113,66 @@ class VaultTests(unittest.TestCase):
         self.assertNotEqual(self.file.read_bytes(), restored)
         (other / vault.VAULT_FILENAME).write_bytes(restored)
         self.assertEqual(vault.export_entries(other), transferred)
+
+    def test_export_requires_live_binding_and_omits_inactive_or_changed_credentials(self):
+        site = "https://login.example.invalid"
+        plain = dict(id="a" * 32, label="Demo", username="fixture", notes="", secret=FICTIONAL,
+                     updated="2026-12-13T10:00:00+00:00")
+        linked = dict(plain, origin=site, native_handle="vault_" + "a" * 12)
+        inactive = dict(plain, id="b" * 32, saved_origin=site, username="other")
+        self.file.write_bytes(vault.encode_entries([linked, inactive]))
+        for native in ([], [dict(linked, secret="different")], [dict(linked, username="changed")],
+                       [dict(linked, origin="https://else.example.invalid")], [linked]):
+            grants = {}
+            with patch.object(vault, "_native_rows", return_value=native):
+                exported = vault.transfer_entries(self.profile, grants=grants)
+            self.assertEqual(len(exported), 2)
+            self.assertEqual(grants, {linked["id"]: site} if native == [linked] else {})
+        self.assertFalse(self.call("restore_grants", grants=grants)["ok"])
+
+    def test_restore_does_not_replace_unrelated_login_or_publish_changed_local_row(self):
+        site = "https://login.example.invalid"
+        row = dict(id="a" * 32, label="Demo", username="demo", notes="", secret=FICTIONAL,
+                   updated="2026-12-13T10:00:00+00:00", saved_origin=site)
+        grants = {row["id"]: site}
+        other = dict(id="b" * 32, native_handle="vault_" + "9" * 12, origin=site,
+                     username=row["username"], label="Other")
+        for imported, native in ((row, [other]), (dict(row, secret="local change"), [])):
+            original = vault.encode_entries([imported])
+            self.file.write_bytes(original)
+            with vault.vault_lock(self.profile), patch.object(vault, "_native_rows", return_value=native), \
+                    patch.object(vault, "_native") as publish:
+                result = vault.restore_grants(self.profile, [row], grants)
+            publish.assert_not_called()
+            self.assertEqual(result, dict(grants_existing=0, grants_failed=1, grants_restored=0))
+            self.assertEqual(self.file.read_bytes(), original)
+
+    def test_partial_grant_failure_rolls_back_only_the_failing_entry(self):
+        site = "https://login.example.invalid"
+        source = [dict(id=key * 32, label="Demo", username=key, notes="", secret=FICTIONAL,
+                       updated="2026-12-13T10:00:00+00:00", saved_origin=site) for key in "abc"]
+        grants = {row["id"]: site for row in source}
+        self.file.write_bytes(vault.encode_entries(source))
+        original_write = vault._write_entries
+        def save(target, rows):
+            if rows[1]["origin"]:
+                raise OSError("fixture")
+            original_write(target, rows)
+        def native(target, operation, record):
+            if operation == "publish":
+                return "vault_" + record["username"] * 12
+            self.assertEqual((operation, record["username"]), ("revoke", "b"))
+        with vault.vault_lock(self.profile), patch.object(vault, "_native", side_effect=native), \
+                patch.object(vault, "_write_entries", side_effect=save):
+            result = vault.restore_grants(self.profile, source, grants)
+        self.assertEqual(result, dict(grants_existing=0, grants_failed=1, grants_restored=2))
+        stored = vault.export_entries(self.profile)
+        self.assertEqual([row["origin"] for row in stored], [site, "", site])
+        with patch.object(vault, "_native_rows", return_value=[stored[0], stored[2]]), \
+                patch.object(vault, "_native", return_value="vault_" + "b" * 12) as publish:
+            retry = vault.restore_grants(self.profile, source, grants)
+        self.assertEqual(retry, dict(grants_existing=2, grants_failed=0, grants_restored=1))
+        publish.assert_called_once()
 
     def test_unavailable_hermes_preserves_local_list_and_aborts_selected_export(self):
         entry = self.make_entry()

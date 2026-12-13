@@ -32,7 +32,8 @@ ENTRY_LIMIT = 4096
 AUTH = {"auth.json", ".env"}
 MEMORY = {"memories/MEMORY.md", "memories/USER.md"}
 DATABASES = {"state.db": {"sessions", "messages"}, ".tiit-study-advice.sqlite3": {"advice"}}
-PRIVATE_FIXED = AUTH | MEMORY | DATABASES.keys() | {"portable-settings.json", "vault.json"}
+GRANTS_FILE = "vault-grants.json"
+PRIVATE_FIXED = AUTH | MEMORY | DATABASES.keys() | {"portable-settings.json", "vault.json", GRANTS_FILE}
 VAULT_FILE = ".tiit-vault.json"
 CONTENT_SUFFIXES = {".md", ".txt", ".yaml", ".yml", ".json", ".toml", ".py", ".ps1", ".sh",
                     ".js", ".ts", ".html", ".css"}
@@ -425,8 +426,12 @@ def private_files(profile, include_auth, include_vault):
         data["portable-settings.json"] = pack_json(settings)
     if include_vault:
         vault = vault_helpers(profile)
+        grants = {}
         with guarded_vault(profile, vault):
-            entries = vault["transfer_entries"](profile)
+            entries = vault["transfer_entries"](profile, grants=grants)
+            if grants:
+                vault["validate_grants"](entries, grants)
+                data[GRANTS_FILE] = pack_json(grants)
         if entries:
             data["vault.json"] = pack_json(entries)
     return data
@@ -654,10 +659,32 @@ def public_plan(profile, public, indexed, mode, rules):
     return changes
 
 
-def private_plan(profile, private, include_auth, include_vault, vault, *, summary=None):
+def unique_object(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise TransferError("invalid_archive")
+    return fields
+
+
+def checked_grants(private, vault):
+    """Only the encrypted permission map carries consent. A saved site alone never does."""
+    if GRANTS_FILE not in private:
+        return None, {}
+    try:
+        entries = json.loads(private["vault.json"], object_pairs_hook=unique_object)
+        grants = json.loads(private[GRANTS_FILE], object_pairs_hook=unique_object)
+        if not isinstance(grants, dict) or not grants:
+            raise TransferError("invalid_archive")
+        vault["validate_grants"](entries, grants)
+        return vault["portable_entries"](entries), grants
+    except (KeyError, TypeError, ValueError, RecursionError, vault["VaultError"]):
+        raise TransferError("invalid_archive") from None
+
+
+def private_plan(profile, private, include_auth, include_vault, vault, *, summary=None, incoming=None):
     changes = {}
     for name, data in private.items():
-        if name in AUTH and not include_auth:
+        if name == GRANTS_FILE or (name in AUTH and not include_auth):
             continue
         if name == ".env":
             changes[name] = merged_environment(profile, data)
@@ -670,10 +697,11 @@ def private_plan(profile, private, include_auth, include_vault, vault, *, summar
                 changes["config.yaml"] = config
         elif name == "vault.json":
             if include_vault:
-                try:
-                    incoming = vault["portable_entries"](json.loads(data))
-                except vault["VaultError"]:
-                    raise TransferError("invalid_archive") from None
+                if incoming is None:
+                    try:
+                        incoming = vault["portable_entries"](json.loads(data))
+                    except vault["VaultError"]:
+                        raise TransferError("invalid_archive") from None
                 existing = vault["export_entries"](profile)
                 known = {entry["id"]: entry for entry in existing}
                 combined = dict(known)
@@ -686,7 +714,7 @@ def private_plan(profile, private, include_auth, include_vault, vault, *, summar
                         continue
                     local = known.get(entry["id"])
                     if local and local["native_handle"]:
-                        # A ZIP cannot grant, replace or revoke an unrelated local permission.
+                        # An import must not replace or revoke an unrelated local permission.
                         linked = {**local, "saved_origin": local.get("saved_origin") or local["origin"]}
                         if any(linked[key] != value for key, value in entry.items() if key != "updated"):
                             raise TransferError("vault_conflict")
@@ -832,6 +860,9 @@ def transfer(profile, request):
         raise TransferError("invalid_request")
     include_auth = mode == "full" and request.get("include_auth") is True
     include_vault = mode == "full" and request.get("include_vault") is True
+    restore_grants = request.get("restore_grants", False)
+    if type(restore_grants) is not bool or (restore_grants and (action != "import" or not include_vault)):
+        raise TransferError("invalid_request")
     if action == "export":
         if path.exists():
             raise TransferError("exists")
@@ -853,11 +884,15 @@ def transfer(profile, request):
     rules = public_rules(profile)
     indexed = check_public(public, rules)
     response = describe(action, mode, blob, public, private)
+    vault = vault_helpers(profile) if GRANTS_FILE in private or include_vault or (profile / PENDING).exists() else {}
+    incoming, grants = checked_grants(private, vault)
+    response["grant_count"] = len(grants)
     if action == "preview":
         return response
-    response["native_preserved"] = 0
-    vault = vault_helpers(profile) if include_vault or (profile / PENDING).exists() else {}
-    guard = guarded_vault(profile, vault) if vault else nullcontext()
+    if restore_grants and not grants:
+        raise TransferError("invalid_request")
+    response.update(native_preserved=0, grants_restored=0, grants_existing=0, grants_failed=0)
+    guard = guarded_vault(profile, vault) if include_vault or (profile / PENDING).exists() else nullcontext()
     with idle_profile(profile), guard:
         if (profile / PENDING).exists():
             if mode != "full":
@@ -868,8 +903,17 @@ def transfer(profile, request):
             install_public_roots(profile, changes, indexed)
             response["backup"] = None
         else:
-            changes.update(private_plan(profile, private, include_auth, include_vault, vault, summary=response))
+            changes.update(private_plan(profile, private, include_auth, include_vault, vault, summary=response,
+                                        incoming=incoming))
             response["backup"] = install_full(profile, changes, password, archive_id, rules)
+            if restore_grants:
+                # Only after commit. An unavailable native store cannot undo an imported profile.
+                try:
+                    counts = vault["restore_grants"](profile, incoming, grants)
+                    for key in ("grants_restored", "grants_existing", "grants_failed"):
+                        response[key] = counts[key]
+                except Exception:
+                    response.update(grants_restored=0, grants_existing=0, grants_failed=len(grants))
     return response
 
 

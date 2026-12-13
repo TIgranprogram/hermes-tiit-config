@@ -71,6 +71,39 @@ class BrowserLoginTests(unittest.TestCase):
             module["_native"].assert_not_called()
 
     @unittest.skipUnless(importlib.util.find_spec("hermes_cli") and os.name == "nt", "Windows Hermes required")
+    def test_grants_roundtrip_activates_only_live_logins_and_retry_keeps_handles(self):
+        vault = runpy.run_path(str(Path(__file__).resolve().parents[1] / "vault.py"))
+        with API["_native"](self.profile) as (store, _, _):
+            for address, name in ((ORIGIN, "native"), ("http://localhost:8123", "legacy")):
+                store.add_item("login", name, {
+                    "identifier_type": "username", "identifier": name, "password": PASSWORD
+                }, origin=address)
+        for name in ("linked", "revoked"):
+            self.assertTrue(vault["handle_request"](self.profile, dict(
+                action="create", username=name, label=name, origin=ORIGIN, secret=PASSWORD))["ok"])
+        linked, revoked = vault["export_entries"](self.profile)
+        API["revoke"](self.profile, revoked)
+        grants = {}
+        entries = vault["transfer_entries"](self.profile, grants=grants)
+        self.assertEqual(len(entries), 4)
+        self.assertEqual(grants, {row["id"]: ORIGIN for row in entries if row["label"] in ("linked", "native")})
+        self.assertIn(linked["id"], grants)
+        target = self.profile.parent / "new" / "tiit"
+        target.mkdir(parents=True)
+        (target / "config.yaml").write_text("vault:\n  key_storage: file\n", encoding="utf-8")
+        path = target / vault["VAULT_FILENAME"]
+        path.write_bytes(vault["encode_entries"](entries))
+        with vault["vault_lock"](target):
+            first = vault["restore_grants"](target, entries, grants)
+            snapshot = path.read_bytes()
+            replay = vault["restore_grants"](target, entries, grants)
+        self.assertEqual(first, dict(grants_restored=2, grants_existing=0, grants_failed=0))
+        self.assertEqual(replay, dict(grants_restored=0, grants_existing=2, grants_failed=0))
+        self.assertEqual(path.read_bytes(), snapshot)
+        with API["_native"](target) as (store, _, _):
+            self.assertEqual(sorted(item.label for item in store.list_items()), ["linked", "native"])
+
+    @unittest.skipUnless(importlib.util.find_spec("hermes_cli") and os.name == "nt", "Windows Hermes required")
     def test_saved_login_appears_without_copy_then_moves_as_an_inactive_record(self):
         vault = runpy.run_path(str(Path(__file__).resolve().parents[1] / "vault.py"))
         call = vault["handle_request"]

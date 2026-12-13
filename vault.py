@@ -202,16 +202,98 @@ def native_login_ids(profile):
     return {row["id"] for row in _native_rows(profile)}
 
 
-def transfer_entries(profile):
+def transfer_entries(profile, *, grants=None):
     """Build the in-memory password section of an explicitly authorized full ZIP."""
+    if grants is not None and (not isinstance(grants, dict) or grants):
+        raise VaultError("Неверный список разрешений.")
     local = export_entries(profile)
+    # With grants requested, verify active panel links against the very same
+    # snapshot as native logins. A stale handle or saved_origin is not consent.
+    native = _native_rows(profile, local if grants is None else (), transfer=True)
+    handles = {row["native_handle"] for row in local if row["native_handle"]}
+    active = {row["native_handle"]: row for row in native}
+    allowed = {}
     portable = []
-    for row in local + _native_rows(profile, local, transfer=True):
+    for row in local + [row for row in native if row["native_handle"] not in handles]:
         item = {key: value for key, value in row.items() if key not in LOCAL_FIELDS}
         if row["origin"]:
             item["saved_origin"] = row["origin"]
+            linked = active.get(row["native_handle"])
+            if (grants is not None and row["origin"].startswith("https://") and linked
+                    and all(row[key] == linked[key] for key in ("origin", "label", "username", "secret"))):
+                allowed[row["id"]] = row["origin"]
         portable.append(item)
-    return portable_entries(portable)
+    result = portable_entries(portable)
+    if grants is not None:
+        validate_grants(result, allowed)
+        grants.update(allowed)
+    return result
+
+
+def validate_grants(entries, grants):
+    """Reject the entire grant set before import if any binding is ambiguous."""
+    if not isinstance(grants, dict) or len(grants) > MAX_ENTRIES:
+        raise VaultError("Неверный список разрешений.")
+    validated = portable_entries(entries)
+    if validated != entries:
+        raise VaultError("Неверные поля записей разрешений.")
+    by_id = {row["id"]: row for row in validated}
+    for entry_id, origin in grants.items():
+        row = by_id.get(entry_id)
+        if (not row or not row["username"] or not origin or _origin(origin) != origin
+                or row.get("saved_origin") != origin):
+            raise VaultError("Разрешение не соответствует сохранённому логину.")
+
+
+def restore_grants(profile, entries, grants):
+    """Called with the vault lock held after a confirmed full import has committed."""
+    validate_grants(entries, grants)
+    counts = dict(grants_restored=0, grants_existing=0, grants_failed=0)
+    if not grants:
+        return counts
+    try:
+        local = export_entries(profile)
+        native = _native_rows(profile)
+    except (VaultError, OSError):
+        counts["grants_failed"] = len(grants)
+        return counts
+    installed = {row["id"]: row for row in local}
+    originals = {row["id"]: row for row in native}
+    handles = {row["native_handle"]: row for row in native}
+    accounts = {(row["origin"], row["username"]) for row in native}
+    for source in entries:
+        entry_id = source["id"]
+        if entry_id not in grants:
+            continue
+        origin = grants[entry_id]
+        current = installed.get(entry_id)
+        # A returning native login or a previously restored link remains owned
+        # by this PC. Never replace its password or attach a foreign handle.
+        existing = originals.get(entry_id)
+        if existing is not None or (current and current["native_handle"]):
+            if existing is None:
+                existing = handles.get(current["native_handle"])
+            matches = existing and existing["origin"] == origin and all(
+                source[key] == existing[key] for key in ("username", "label"))
+            counts["grants_existing" if matches else "grants_failed"] += 1
+            continue
+        account = (origin, source["username"])
+        if (not current or account in accounts or current != {**source, "origin": "", "native_handle": ""}):
+            counts["grants_failed"] += 1
+            continue
+        # _set_entry rolls back a native publication if DPAPI persistence fails.
+        # Keep the previous in-memory row too, so later saves cannot resurrect it.
+        previous = current.copy()
+        try:
+            _set_entry(profile, local, current, {"origin": origin})
+        except (VaultError, OSError, ValueError, TypeError):
+            current.clear()
+            current.update(previous)
+            counts["grants_failed"] += 1
+            continue
+        accounts.add(account)
+        counts["grants_restored"] += 1
+    return counts
 
 
 def encode_entries(entries):
