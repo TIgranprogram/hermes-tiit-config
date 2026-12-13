@@ -238,29 +238,47 @@ try {
         New-Item -ItemType Directory -Path $directory -Force | Out-Null
     }
     $setupSource = [IO.File]::ReadAllText((Join-Path $repoRoot 'setup.ps1'))
-    # Exercise both the current and pre-0.10.0 recovery layouts. Extract
+    # Exercise current, 0.10.0 and pre-0.10.0 recovery layouts. Extract
     # only snapshot functions, never run installation against the real profile.
     & {
         $snapshotRoot = Join-Path $testRoot 'snapshot-fixture'
         $testProfile = Join-Path $snapshotRoot 'tiit'
         $journal = Join-Path $snapshotRoot '.tiit-update-pending'
         $modulePath = Join-Path $testProfile 'plugins\tiit-learning\check_history.py'
+        $probePath = Join-Path $testProfile 'plugins\tiit-learning\max-status.ps1'
         [void][IO.Directory]::CreateDirectory((Split-Path -Parent $modulePath))
         $snapshotScript = Join-Path $snapshotRoot 'snapshot.ps1'
         $start = $setupSource.IndexOf('function Get-TiitUpdatePaths')
         $end = $setupSource.IndexOf('function Update-TiitOwnedProfile')
         [IO.File]::WriteAllText($snapshotScript, $setupSource.Substring($start, $end - $start), $utf8)
         . $snapshotScript
-        Assert-True (@(Get-TiitUpdatePaths)[-1] -eq 'plugins\tiit-learning\check_history.py') 'Missing history rollback slot.'
+        Assert-True (@(Get-TiitUpdatePaths)[9] -eq 'plugins\tiit-learning\check_history.py') 'Missing history rollback slot.'
+        Assert-True (@(Get-TiitUpdatePaths)[10] -eq 'plugins\tiit-learning\max-status.ps1') 'Missing MAX rollback slot.'
         New-TiitUpdateSnapshot $testProfile $journal
         [IO.File]::WriteAllText($modulePath, 'partial install')
+        [IO.File]::WriteAllText($probePath, 'partial install')
         Restore-TiitUpdateSnapshot $testProfile $journal
         Assert-True (!(Test-Path -LiteralPath $modulePath)) 'An interrupted installation left an untracked module.'
+        Assert-True (!(Test-Path -LiteralPath $probePath)) 'An interrupted installation left the MAX probe.'
         [IO.File]::WriteAllText($modulePath, 'original')
+        [IO.File]::WriteAllText($probePath, 'original probe')
         New-TiitUpdateSnapshot $testProfile $journal
         [IO.File]::WriteAllText($modulePath, 'replacement')
+        [IO.File]::WriteAllText($probePath, 'replacement')
         Restore-TiitUpdateSnapshot $testProfile $journal
         Assert-True ([IO.File]::ReadAllText($modulePath) -eq 'original') 'An update lost the prior history helper.'
+        Assert-True ([IO.File]::ReadAllText($probePath) -eq 'original probe') 'An update lost the prior MAX probe.'
+        New-TiitUpdateSnapshot $testProfile $journal
+        $receiptPath = Join-Path $journal 'receipt.json'
+        $receipt = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($receiptPath))
+        $receipt.layout = 'history-v1'
+        $receipt.files = @($receipt.files[0..9])
+        Remove-Item -LiteralPath (Join-Path $journal '10') -Force
+        [IO.File]::WriteAllText($receiptPath, ($receipt | ConvertTo-Json -Compress))
+        [IO.File]::WriteAllText($modulePath, 'interrupted')
+        [IO.File]::WriteAllText($probePath, 'keep')
+        Restore-TiitUpdateSnapshot $testProfile $journal
+        Assert-True ([IO.File]::ReadAllText($modulePath) -eq 'original' -and [IO.File]::ReadAllText($probePath) -eq 'keep') 'History snapshot touched a newer file or lost the module.'
         $oldSoul = Join-Path $testProfile 'SOUL.md'
         [IO.File]::WriteAllText($oldSoul, 'old')
         New-TiitUpdateSnapshot $testProfile $journal
@@ -269,6 +287,7 @@ try {
         $receipt.PSObject.Properties.Remove('layout')
         $receipt.files = @($receipt.files[0..8])
         Remove-Item -LiteralPath (Join-Path $journal '9') -Force
+        Remove-Item -LiteralPath (Join-Path $journal '10') -Force
         [IO.File]::WriteAllText($receiptPath, ($receipt | ConvertTo-Json -Compress))
         [IO.File]::WriteAllText($oldSoul, 'partial')
         Restore-TiitUpdateSnapshot $testProfile $journal

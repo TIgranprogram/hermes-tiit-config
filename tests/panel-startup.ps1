@@ -66,6 +66,22 @@ try {
     $webCopy = '[Windows.Forms.Clipboard]::SetText($origin)'
     Assert-True ($source.Contains($webLaunch) -and $source.Contains($webCopy)) 'Missing browser or clipboard shim.'
     $source = $source.Replace($webLaunch, '$smokeState.OpenedSite = $origin').Replace($webCopy, '$smokeState.CopiedSite = $origin')
+    $maxScript = [IO.File]::ReadAllText((Join-Path $repoRoot 'max-browser.ps1'))
+    $launchMax = '$browserProcess = [Diagnostics.Process]::Start($launch)'
+    Assert-True ($maxScript.Contains($launchMax)) 'Missing dedicated browser launch shim.'
+    $maxScript = $maxScript.Replace($launchMax, '$smokeState.MaxLaunch = $launch; $browserProcess = New-Object Diagnostics.Process')
+    $maxScript = $maxScript -replace '(?m)^    \$roots = .*$', '    $$roots = @($$base)'
+    $maxScript = $maxScript -replace '(?m)^    \$browsers = Get-CimInstance .*$', '    $$browsers = $$smokeState.Browsers'
+    $maxScript = $maxScript -replace '(?m)^        \$process = Get-Process .*$', '        $$process = $$instance'
+    $maxScript = $maxScript.Replace('Show-TiitMaxWindow $process.MainWindowHandle', '$smokeState.FocusRequest = $process.MainWindowHandle')
+    Assert-True (!$maxScript.Contains('Get-CimInstance') -and !$maxScript.Contains('Get-Process') -and $maxScript.Contains('$smokeState.FocusRequest =')) 'Missing browser isolation shim.'
+    $fixturePlugin = Join-Path $testRoot 'plugins\tiit-learning'
+    [void][IO.Directory]::CreateDirectory($fixturePlugin)
+    Copy-Item -LiteralPath (Join-Path $repoRoot 'plugins\tiit-learning\max-status.ps1') -Destination $fixturePlugin
+    $fakeChrome = Join-Path $localData 'Google\Chrome\Application'
+    [void][IO.Directory]::CreateDirectory($fakeChrome)
+    [IO.File]::WriteAllText((Join-Path $fakeChrome 'chrome.exe'), '')
+    [IO.File]::WriteAllText((Join-Path $testRoot 'max-browser.ps1'), $maxScript, [Text.UTF8Encoding]::new($true))
     $folderDialog = '$picker.ShowDialog($form)'
     if (!$source.Contains($folderDialog)) { throw 'Folder picker shim not found.' }
     $source = $source.Replace($folderDialog, '(& { $picker.SelectedPath = $smokeState.Pick; if ($smokeState.Pick) { return [Windows.Forms.DialogResult]::OK }; return [Windows.Forms.DialogResult]::Cancel })')
@@ -1310,6 +1326,73 @@ function Test-PanelUpdatesSmoke {
         6 { return 'Done' }
     }
 }
+function Test-PanelMaxStatus {
+    $smokeState.OpenedSite = $null
+    $expected = Join-Path $env:LOCALAPPDATA 'Hermes-TIIT'
+    if ($maxStateDirectory -cne $expected -or !$maxWatch.Enabled -or !$maxOpenButton.Enabled -or
+        $maxStatusLabel.Text -notmatch 'Проверки ещё нет' -or $smokeState.MaxLaunch -or $webChoice.Items.Count) {
+        throw "Unexpected initial MAX state. $($maxStatusLabel.Text)"
+    }
+    [void][IO.Directory]::CreateDirectory($expected)
+    $receipt = Join-Path $expected 'max-status.json'
+    $tick = $maxWatch.GetType().GetMethod('OnTick', [Reflection.BindingFlags]'Instance, NonPublic')
+    $now = [DateTime]::UtcNow
+    $prior = $now.AddSeconds(-90).ToString('o')
+    [IO.File]::WriteAllText($receipt, (ConvertTo-Json -Compress -InputObject @{status='active';checked=$prior}))
+    $tick.Invoke($maxWatch, @([EventArgs]::Empty))
+    if ($maxStatusLabel.Text -notmatch 'вход подтверждён') { throw "Missing fresh MAX status. $($maxStatusLabel.Text)" }
+    $maxOpenButton.PerformClick()
+    $profile = Join-Path $expected 'MaxBrowser'
+    $launch = $smokeState.MaxLaunch
+    $command = '--user-data-dir="' + $profile + '" --no-first-run --no-default-browser-check --new-window https://web.max.ru/'
+    if (!$launch -or $launch.Arguments -cne $command -or $launch.UseShellExecute -or $launch.FileName -cne
+        (Join-Path $env:LOCALAPPDATA 'Google\Chrome\Application\chrome.exe') -or ![IO.Directory]::Exists($profile) -or
+        $maxStatusLabel.Text -notmatch 'устарела' -or $webChoice.Items.Count) {
+        throw "Dedicated browser launch failed or reused the old session status. $($maxStatusLabel.Text)"
+    }
+    $smokeState.MaxLaunch = $null
+    $dedicated = [pscustomobject]@{CommandLine=('chrome.exe ' + $command);MainWindowHandle=[IntPtr]123;StartTime=[DateTime]::Now}
+    $dedicated | Add-Member -MemberType ScriptMethod -Name Dispose -Value {}
+    $normal = [pscustomobject]@{CommandLine='chrome.exe https://web.max.ru/';MainWindowHandle=[IntPtr]555}
+    $smokeState.Browsers = @($normal,$dedicated)
+    $maxOpenButton.PerformClick()
+    if ($smokeState.MaxLaunch -or $smokeState.FocusRequest -ne [IntPtr]123) { throw 'Repeated open created a duplicate or focused a regular window.' }
+    $smokeState.FocusRequest = $null
+    $dedicated.MainWindowHandle = [IntPtr]::Zero
+    $maxOpenButton.PerformClick()
+    if ($smokeState.MaxLaunch -or $smokeState.FocusRequest) { throw 'Dedicated browser startup was interrupted.' }
+    $smokeState.Browsers = @($normal)
+    $outcomes = @{active='вход подтверждён';login='Требуется вход';missing='не найдена';ambiguous='Неоднозначный';unknown='Не удалось определить'}
+    foreach ($state in $outcomes.Keys) {
+        $stamp = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ss.ffffffZ')
+        $json = ConvertTo-Json -Compress -InputObject @{status=$state;checked=$stamp}
+        [IO.File]::WriteAllText($receipt, $json)
+        $tick.Invoke($maxWatch, @([EventArgs]::Empty))
+        if ($maxStatusLabel.Text -notmatch $outcomes[$state] -or [IO.File]::ReadAllText($receipt) -cne $json -or $smokeState.MaxLaunch) {
+            throw "Incorrect MAX state for $state. $($maxStatusLabel.Text)"
+        }
+        if ($state -eq 'active') { Save-TestPanelPreview 'MaxStatus' }
+    }
+    foreach ($date in $now.AddMinutes(-6).ToString('o'),$now.AddHours(2).ToString('o'),'invalid') {
+        [IO.File]::WriteAllText($receipt, (ConvertTo-Json -Compress -InputObject @{status='active';checked=$date}))
+        $tick.Invoke($maxWatch, @([EventArgs]::Empty))
+        if ($maxStatusLabel.Text -notmatch 'устарела|недоступен') { throw 'Stale or invalid MAX result was trusted.' }
+    }
+    [IO.File]::WriteAllText($receipt, '{"status":"synthetic-secret","checked":"bad"}')
+    $tick.Invoke($maxWatch, @([EventArgs]::Empty))
+    if ($maxStatusLabel.Text -match 'synthetic-secret|подтверждён') { throw 'Untrusted MAX status displayed.' }
+    [IO.File]::Delete($receipt)
+    $tick.Invoke($maxWatch, @([EventArgs]::Empty))
+    if ($maxStatusLabel.Text -notmatch 'Проверки ещё нет') { throw 'Old result retained after removing MAX status.' }
+    $webAddress.Text = 'https://web.max.ru'
+    $webAdd.PerformClick()
+    $webOpen.PerformClick()
+    if ($webMark.Enabled -or $smokeState.OpenedSite -or $smokeState.MaxLaunch.Arguments -cne $command) {
+        throw 'Legacy MAX entry accepted a manual mark or bypassed the dedicated profile.'
+    }
+    $webDelete.PerformClick()
+    if ($webChoice.Items.Count -or ![IO.Directory]::Exists($profile)) { throw 'Removing the site affected the browser profile.' }
+}
 function Test-PanelWebSites {
     $expected = Join-Path $env:LOCALAPPDATA 'Hermes-TIIT\web-sites.json'
     if ($webSitesFile -cne $expected -or $webChoice.Items.Count -or $webOpen.Enabled) { throw 'Nonempty initial website state.' }
@@ -1407,8 +1490,11 @@ function Test-PanelToolsSmoke {
         if (!$mcpDiscuss.Enabled -or $mcpNote.Text -notmatch 'Выберите сервер в каталоге') { throw 'Missing catalogue guidance.' }
         $mcpChoice.SelectedIndex = 2
         if (!$mcpDiscuss.Enabled -or $mcpNote.Text -notmatch 'Локальный пакет') { throw 'Missing local MCP package guidance.' }
+        $pageTools.AutoScrollPosition = [Drawing.Point]::new(0, 152)
         Save-TestPanelPreview 'Connections'
+        $pageTools.AutoScrollPosition = [Drawing.Point]::Empty
         Test-PanelWebSites
+        Test-PanelMaxStatus
         $mcpDiscuss.PerformClick()
         if (!$auditState.Process -or $mcpNote.Text -notmatch 'tiit-mcp-fixture-b') { throw "MCP chat failed to start. $($panelMessage.Text)" }
         $smokeState.Tools = 2

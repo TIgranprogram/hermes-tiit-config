@@ -26,6 +26,7 @@
 !/experience.ps1
 !/experience-data.py
 !/mcp-library.py
+!/max-browser.ps1
 !/learning-profile.py
 !/skill-catalog.py
 !/project-study.py
@@ -40,6 +41,7 @@
 !/plugins/tiit-learning/plugin.yaml
 !/plugins/tiit-learning/__init__.py
 !/plugins/tiit-learning/check_history.py
+!/plugins/tiit-learning/max-status.ps1
 !/docs/
 /docs/*
 !/docs/audit-001.md
@@ -51,6 +53,7 @@
 /tests/*
 !/tests/update-flow.ps1
 !/tests/check-local.ps1
+!/tests/max-status.ps1
 !/tests/experience-flow.ps1
 !/tests/panel-startup.ps1
 !/tests/test_experience_data.py

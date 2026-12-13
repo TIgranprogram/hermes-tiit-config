@@ -2580,6 +2580,54 @@ $mcpState.Watch.Add_Tick({
 })
 
 $webSitesFile = Join-Path $localAppData 'Hermes-TIIT\web-sites.json'
+$maxStateDirectory = Join-Path $localAppData 'Hermes-TIIT'
+
+function Get-PanelMaxStatus {
+    $none = 'Проверки ещё нет.'
+    $invalid = 'Результат недоступен. Повторите проверку.'
+    try {
+        $folder = [IO.DirectoryInfo]::new($maxStateDirectory)
+        if (!$folder.Exists) { return $none }
+        if ($folder.Attributes -band [IO.FileAttributes]::ReparsePoint) { return $invalid }
+        $file = [IO.FileInfo]::new((Join-Path $folder.FullName 'max-status.json'))
+        if (!$file.Exists) { return $none }
+        if ($file.Length -gt 512 -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return $invalid }
+        $raw = [IO.File]::ReadAllText($file.FullName)
+        # Validate the UTC timestamp before ConvertFrom-Json can change its type.
+        $stamp = [regex]::Match($raw, '"checked"\s*:\s*"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,7})?Z)"')
+        if (!$stamp.Success -or $raw.TrimStart()[0] -ne '{' -or [regex]::Matches($raw, '"\s*:').Count -ne 2) { return $invalid }
+        $result = ConvertFrom-Json -InputObject $raw -ErrorAction Stop
+        if ($result.status -isnot [string] -or $result.status -cnotin 'active','login','missing','ambiguous','unknown') { return $invalid }
+        $checked = [datetimeoffset]::Parse($stamp.Groups[1].Value, [Globalization.CultureInfo]::InvariantCulture)
+        $age = [datetimeoffset]::UtcNow - $checked
+        if ($age.TotalSeconds -lt 0) { return $invalid }
+        $time = $checked.ToLocalTime().ToString('dd.MM HH:mm:ss')
+        $profile = [IO.DirectoryInfo]::new((Join-Path $folder.FullName 'MaxBrowser'))
+        if ($profile.Exists -and ($profile.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return $invalid }
+        if ($age.TotalMinutes -ge 5 -or ($profile.Exists -and $profile.CreationTimeUtc -gt $checked.UtcDateTime)) {
+            return "$time · Проверка устарела. Повторите её."
+        }
+        $detail = switch -CaseSensitive ($result.status) {
+            'active' { 'На момент проверки вход подтверждён.' }
+            'login' { 'Требуется вход в окне MAX.' }
+            'missing' { 'Открытая вкладка MAX не найдена.' }
+            'ambiguous' { 'Неоднозначный результат. Оставьте одну вкладку MAX.' }
+            'unknown' { 'Не удалось определить, выполнен ли вход.' }
+        }
+        return "$time · $detail"
+    } catch { return $invalid }
+}
+
+function Open-PanelMaxBrowser {
+    try {
+        . (Join-Path $panelDirectory 'max-browser.ps1')
+        Open-TiitMaxBrowser
+        $maxStatusLabel.Text = Get-PanelMaxStatus
+    } catch {
+        $panelMessage.Text = 'Не удалось открыть MAX. Проверьте установку Chrome или Edge и доступ к папке профиля.'
+        $panelHints.SetToolTip($panelMessage, $panelMessage.Text)
+    }
+}
 
 function Get-PanelWebOrigin([string]$Address) {
     $value = $Address.Trim().ToLowerInvariant()
@@ -2668,7 +2716,11 @@ function Show-PanelWebSelection {
     $webOpen.Enabled = $webMark.Enabled = $webCopy.Enabled = $webDelete.Enabled = [bool]$site
     $webMark.Text = if ($site.verified) { 'Снять отметку' } else { 'Отметить вход' }
     $webNote.Text = if (!$site) {
-        'Добавьте адрес сайта. Для MAX укажите https://web.max.ru. Список хранится только на этом ПК.'
+        'Добавьте адрес HTTPS. Список хранится только на этом ПК. Для MAX используйте отдельное окно выше.'
+    } elseif ($site.origin -ceq 'https://web.max.ru') {
+        $webMark.Enabled = $false
+        $webMark.Text = 'Автопроверка'
+        'Вход проверяет Hermes. Результат показан в карточке MAX выше. Удаление записи сохранит отдельный профиль браузера.'
     } elseif ($site.verified) {
         'Вы отметили вход {0}. Сеанс мог завершиться. Разрешите Hermes работать в этом же окне через computer_use.' -f ([datetimeoffset]::Parse($site.verified).ToLocalTime().ToString('dd.MM.yyyy HH:mm'))
     } else {
@@ -2676,9 +2728,30 @@ function Show-PanelWebSelection {
     }
 }
 
-$connectionsLayout = New-PanelGrid @(-100) @(99, 10, 195, 10, 109, 10, 252)
+$connectionsLayout = New-PanelGrid @(-100) @(142, 10, 99, 10, 195, 10, 109, 10, 252)
 $connectionsLayout.Dock = 'Top'
-$connectionsLayout.Height = 685
+$connectionsLayout.Height = 837
+$maxCard = New-PanelCard 'maxCard' @(214, 14, -100) @(32, 46, -100)
+$maxTitle = New-PanelLabel 'MAX Web' -Heading
+$maxCard.Controls.Add($maxTitle, 0, 0)
+$maxCard.SetColumnSpan($maxTitle, 3)
+$maxOpenButton = New-PanelButton 'Открыть MAX' { Open-PanelMaxBrowser }
+$maxOpenButton.Name = 'openMaxButton'
+$maxCard.Controls.Add($maxOpenButton, 0, 1)
+$maxStatusLabel = New-PanelLabel ''
+$maxStatusLabel.Name = 'maxStatus'
+$maxCard.Controls.Add($maxStatusLabel, 2, 1)
+$maxInstructions = New-PanelLabel 'Если появится QR-код, войдите с телефона. Оставьте вкладку MAX активной в отдельном окне. В чате Hermes попросите «Проверь вход в MAX».'
+$maxCard.Controls.Add($maxInstructions, 0, 2)
+$maxCard.SetColumnSpan($maxInstructions, 3)
+$connectionsLayout.Controls.Add($maxCard, 0, 0)
+$maxWatch = New-Object Windows.Forms.Timer
+$maxWatch.Interval = 3000
+$maxWatch.Add_Tick({ $maxStatusLabel.Text = Get-PanelMaxStatus })
+$pageTools.Add_VisibleChanged({
+    $maxWatch.Enabled = $pageTools.Visible
+    if ($pageTools.Visible) { $maxStatusLabel.Text = Get-PanelMaxStatus }
+})
 $connectionCards = @(
     @{ Name = 'gatewayCard'; Title = 'Мессенджеры'; Button = 'Настроить мессенджеры'; Action = 'Gateway';
         Text = 'Подключите Telegram и другие мессенджеры к профилю Hermes.' }
@@ -2738,7 +2811,7 @@ for ($i = 0; $i -lt $connectionCards.Count; $i++) {
         $card.Controls.Add($mcpDiscuss, 0, 3)
         $card.Controls.Add($mcpNote, 2, 3)
     }
-    $connectionsLayout.Controls.Add($card, 0, (2 * $i))
+    $connectionsLayout.Controls.Add($card, 0, (2 + 2 * $i))
 }
 $webCard = New-PanelCard 'webSitesCard' @(-100, 10, 170) @(32, 42, 42, 45, -100)
 $webTitle = New-PanelLabel 'Сайты в браузере на этом ПК' -Heading
@@ -2757,6 +2830,7 @@ $webChoice.Add_SelectedIndexChanged({ Show-PanelWebSelection })
 $webOpen = New-PanelButton 'Открыть сайт' {
     $origin = Get-PanelWebOrigin $webChoice.SelectedItem.origin
     if (!$origin) { return }
+    if ($origin -ceq 'https://web.max.ru') { Open-PanelMaxBrowser; return }
     try { Start-Process -FilePath $origin -ErrorAction Stop }
     catch { $webNote.Text = 'Не удалось открыть браузер по умолчанию.' }
 }
@@ -2784,7 +2858,7 @@ $webCard.Controls.Add($webActions, 0, 3)
 $webCard.Controls.Add($webDelete, 2, 3)
 $webCard.Controls.Add($webNote, 0, 4)
 $webCard.SetColumnSpan($webNote, 3)
-$connectionsLayout.Controls.Add($webCard, 0, 6)
+$connectionsLayout.Controls.Add($webCard, 0, 8)
 $pageTools.Controls.Add($connectionsLayout)
 Update-PanelWebSites
 if ($skillsPanelAvailable) {
@@ -3115,6 +3189,7 @@ try {
     $auditState.Watch.Dispose()
     if ($auditState.Process) { $auditState.Process.Dispose() }
     $mcpState.Watch.Dispose()
+    $maxWatch.Dispose()
     if ($mcpState.Process) { $mcpState.Process.Dispose() }
     foreach ($chat in $workState.Chats) { $chat.Dispose() }
     if ($accountList.Process) { $accountList.Process.Dispose() }

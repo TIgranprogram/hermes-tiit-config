@@ -12,6 +12,7 @@ import time
 import unicodedata
 from contextlib import closing
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from threading import Lock
 from urllib.parse import urlsplit
@@ -1056,6 +1057,108 @@ def _queue_sync(profile):
         LOG.warning("TIIT could not queue private experience sync.")
 
 
+WINDOWS = os.name == "nt"
+MAX_RESULTS = {
+    "active": "Вход в MAX Web подтверждён по интерфейсу. Повторный вход по QR сейчас не требуется.",
+    "login": "MAX Web показывает страницу входа. Войти должен пользователь.",
+    "missing": "Активная вкладка MAX Web не найдена. Состояние входа неизвестно.",
+    "ambiguous": "Найдено несколько вариантов MAX Web. Однозначно определить вход нельзя.",
+    "unknown": "Установить состояние входа в MAX Web не удалось.",
+}
+
+
+def _max_request(message):
+    """Only a short direct request, never a quoted example, report or implementation task."""
+    if len(message) > 400 or NO_TOOL_REQUEST.search(message):
+        return False
+    text = message.strip().lower().replace("ё", "е")
+    if not re.search(r"\b(?:max|макс)\b", text) or re.search(
+            r'[\r\n\x27\x22«»“”\x60]|https?://|\b(?:как|зачем|куда|почему|ошиб\w*|если|пример\w*|реализ\w*|добав\w*|'
+            r'проект\w*|пиш\w*|напиш\w*|скрипт\w*|тест\w*|коде|кнопк\w*|сообщени\w*|'
+            r'не\s+(?:провер\w*|смотр\w*|открыва\w*|использ\w*|вызыва\w*|запуска\w*|трогай|надо)|'
+            r'без\s+(?:провер\w*|вызов\w*|команд\w*|доступ\w*|запуск\w*|обращени\w*)|'
+            r'инструмент\w*|по памяти|только по контексту|запрещ\w*|никаких)\b', text):
+        return False
+    question = re.search(r"\b(?:проверь(?:те)?|проверить|посмотри(?:те)?|скажи(?:те)?|ли)\b|\?", text)
+    subject = re.search(r"\b(?:вход(?:а)?|вош(?:ел|ла|ли)|заш(?:ел|ла|ли)|авторизован[аы]?|"
+                        r"авторизаци[яию]|залогинен[аы]?|войти|сесси[яию]|"
+                        r"(?:могу|можно)\s+(?:ли\s+)?(?:я\s+)?(?:сейчас\s+)?пользоваться)\b", text)
+    return bool(question and subject)
+
+
+def _local_turn(ctx, platform):
+    # "local" is the gateway transport. A platform alone is not proof of a local user.
+    try:
+        source, surface = ctx.session_source(), ctx.session_surface()
+        return (platform in ("cli", "tui", "gui", "desktop", "oneshot", "local", "", None)
+                and source in ("cli", "oneshot", "tui", "gui", "desktop")
+                and surface in ("cli", "tui", "desktop", "gui")
+                and not ctx.turn_origin() and not ctx.current_cron_execution()
+                and not ctx.in_delegated_child(include_subprocesses=True) and not ctx.fork_origin())
+    except Exception:
+        return False
+
+
+def _probe_max(script):
+    system = Path(os.environ.get("SystemRoot", ""))
+    shell = system / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    if not all(p.is_absolute() and not p.drive.startswith("\\") and _safe_path(p) and p.is_file()
+               for p in (shell, script)) or script.stat().st_nlink != 1:
+        return "unknown"
+    env = {key: os.environ[key] for key in ("SystemRoot", "WINDIR", "LOCALAPPDATA", "TEMP", "TMP")
+           if key in os.environ}
+    env["PATH"] = str(system / "System32")
+    result = subprocess.run(
+        [str(shell), "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+         "-File", str(script)],
+        env=env, cwd=script.parent, creationflags=subprocess.CREATE_NO_WINDOW,
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10,
+    )
+    value = result.stdout.strip().decode("ascii")
+    return value if not result.returncode and value in MAX_RESULTS else "unknown"
+
+
+def _save_max_status(folder, status):
+    folder.mkdir(exist_ok=True)
+    target = folder / "max-status.json"
+    if not _safe_path(target) or (target.exists() and (not target.is_file() or target.stat().st_nlink != 1)):
+        return False
+    checked = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    with tempfile.NamedTemporaryFile(dir=folder, mode="w", encoding="ascii", delete=False) as stream:
+        temp = Path(stream.name)
+        try:
+            json.dump({"status": status, "checked": checked}, stream)
+            stream.close()
+            os.replace(temp, target)
+        finally:
+            stream.close()
+            temp.unlink(missing_ok=True)
+    return True
+
+
+def _max_context(script):
+    status, saved, separate = "unknown", False, False
+    try:
+        folder = Path(os.environ.get("LOCALAPPDATA", "")) / "Hermes-TIIT"
+        if folder.is_absolute() and not folder.drive.startswith("\\") and _safe_path(folder):
+            browser = folder / "MaxBrowser"
+            if not _linked(browser) and (not browser.exists() or browser.is_dir()):
+                separate = browser.is_dir()
+                try:
+                    status = _probe_max(script)
+                except (OSError, ValueError, subprocess.SubprocessError):
+                    pass
+            saved = _save_max_status(folder, status)
+    except (ValueError, OSError):
+        pass
+    scope = " в отдельном профиле MAX" if separate else ""
+    return {"context": (
+        f"Результат локальной проверки TIIT сейчас{scope}. {MAX_RESULTS[status]} "
+        "Ответь по этому результату без повторной проверки, снимков, открытия браузера и чтения переписки."
+        + ("" if saved else " Обновить отметку в пульте не удалось.")
+    )}
+
+
 def _history_helper():
     """Load only the adjacent installed helper, once per registration, never from the workspace."""
     path = Path(__file__).absolute().with_name("check_history.py")
@@ -1074,6 +1177,7 @@ def register(ctx):
     if os.environ.get("TIIT_LEARNING_OFF") == "1":
         return
     profile = Path(__file__).absolute().parents[2]
+    max_script = Path(__file__).absolute().with_name("max-status.ps1")
     skills = profile / "skills"
     history_helper = _history_helper()
     local_claims = {}
@@ -1118,6 +1222,8 @@ def register(ctx):
             cwd = workspace(platform)
             if cwd is None or not _safe_path(skills):
                 return
+            if WINDOWS and _max_request(user_message) and _local_turn(ctx, platform):
+                return _max_context(max_script)
             prefix = project_prefix(cwd)
             managed = _library(skills)
             library = managed + _personal_library(skills, managed)

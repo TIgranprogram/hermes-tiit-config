@@ -151,6 +151,84 @@ class LearningEvidenceTests(unittest.TestCase):
                                           {0: "ok"}, "Да", {name})
         self.assertIn("source=" + name, prompt)
 
+    def test_max_login_local_turn_only_and_no_stale_status(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            module = root / "plugins/tiit-learning/__init__.py"
+            module.parent.mkdir(parents=True)
+            script = module.with_name("max-status.ps1")
+            script.write_text("'active'", encoding="ascii")
+            shell = root / "System32/WindowsPowerShell/v1.0/powershell.exe"
+            shell.parent.mkdir(parents=True)
+            shell.touch()
+            folder = root / "Hermes-TIIT"
+            (folder / "MaxBrowser").mkdir(parents=True)
+            status = folder / "max-status.json"
+            hooks = {}
+            ctx = Mock()
+            ctx.session_cwd.return_value = str(root)
+            ctx.session_source.return_value = "oneshot"
+            ctx.session_surface.return_value = "cli"
+            ctx.register_hook.side_effect = hooks.__setitem__
+            for fn in (ctx.turn_origin, ctx.current_cron_execution, ctx.in_delegated_child, ctx.fork_origin):
+                fn.return_value = None
+            with (patch.object(learning, "__file__", str(module)), patch.object(learning, "WINDOWS", True),
+                  patch.dict(os.environ, {"LOCALAPPDATA": temp, "SystemRoot": temp, "PRIVATE": "secret"}),
+                  patch.object(subprocess, "CREATE_NO_WINDOW", 123, create=True),
+                  patch.object(subprocess, "run") as run):
+                learning.register(ctx)
+                select = hooks["pre_llm_call"]
+                question = "Проверь, выполнен ли вход в MAX."
+                for msg in ("Прочитай сообщения MAX", "Как проверить вход в MAX?", "Добавь кнопку входа MAX",
+                            "Проверь вход в MAX без инструментов", "Не проверяй, вошёл ли я в MAX",
+                            "Скажи по памяти, выполнен ли вход в MAX", "Вход в MAX есть? Инструменты не трогай.",
+                            "Проверь вход MAX. Не вызывай инструменты.", "Проверить вход в почту",
+                            "Переведи «Проверь вход в MAX»", "Проверь скрипт входа в MAX"):
+                    self.assertFalse(learning._max_request(msg), msg)
+                for source, surface, platform in (("", "", None), ("cli", "discord", "cli"),
+                                                  ("tool", "cli", "local"), ("cli", "cli", "telegram"),
+                                                  ("", "telegram", "local")):
+                    ctx.session_source.return_value, ctx.session_surface.return_value = source, surface
+                    select(user_message=question, platform=platform)
+                ctx.session_source.return_value, ctx.session_surface.return_value = "oneshot", "cli"
+                for fn in (ctx.turn_origin, ctx.current_cron_execution, ctx.in_delegated_child, ctx.fork_origin):
+                    fn.return_value = True
+                    select(user_message=question, platform="local")
+                    fn.return_value = None
+                run.assert_not_called()
+                self.assertFalse(status.exists())
+                for code, msg in (("login", "Я могу сейчас пользоваться MAX Web или надо заново войти по QR-коду?"),
+                                  ("ambiguous", "Проверь, вошёл ли я в MAX"), ("missing", "Я в MAX авторизован?"),
+                                  ("active", question)):
+                    run.return_value = subprocess.CompletedProcess([], 0, stdout=(code + "\r\n").encode())
+                    result = select(user_message=msg, platform="local")["context"]
+                    self.assertIn(learning.MAX_RESULTS[code], result)
+                    self.assertIn("отдельном профиле", result)
+                    self.assertNotIn("skill_view", result)
+                    data = json.loads(status.read_bytes())
+                    self.assertEqual(set(data), {"status", "checked"})
+                    self.assertEqual(data["status"], code)
+                    datetime.strptime(data["checked"], "%Y-%m-%dT%H:%M:%S.%fZ")
+                argv = run.call_args.args[0]
+                self.assertEqual((argv[0], argv[-1]), (str(shell), str(script)))
+                self.assertEqual(run.call_args.kwargs["creationflags"], 123)
+                self.assertNotIn("PRIVATE", run.call_args.kwargs["env"])
+                self.assertLessEqual(run.call_args.kwargs["timeout"], 10)
+                run.side_effect = [subprocess.TimeoutExpired("fixture", 10),
+                                   subprocess.CompletedProcess([], 1, stdout=b"active"),
+                                   subprocess.CompletedProcess([], 0, stdout=b"active\nprivate"),
+                                   subprocess.CompletedProcess([], 0, stdout=b"\xff")]
+                for _ in range(4):
+                    result = select(user_message=question, platform="local")["context"]
+                    self.assertIn(learning.MAX_RESULTS["unknown"], result)
+                    self.assertNotIn("private", result)
+                    self.assertEqual(json.loads(status.read_bytes())["status"], "unknown")
+                script.unlink()
+                run.reset_mock()
+                self.assertIn(learning.MAX_RESULTS["unknown"], select(user_message=question, platform="local")["context"])
+                run.assert_not_called()
+                self.assertEqual(set(folder.iterdir()), {folder / "MaxBrowser", status})
+
     def test_no_tool_request_only_passes_existing_verification_information(self):
         root, _, _ = self.local_hooks()
         hooks, ctx = {}, Mock()
