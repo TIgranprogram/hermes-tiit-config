@@ -1,14 +1,15 @@
 ﻿#requires -Version 5.1
 $ErrorActionPreference = 'Stop'
 $utf8 = [Text.UTF8Encoding]::new($false)
-Add-Type -AssemblyName System.Windows.Forms
-Add-Type -AssemblyName System.Drawing
 Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
 
 public static class TiitPanelWindow
 {
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    public static extern int SetCurrentProcessExplicitAppUserModelID(string appId);
+
     [DllImport("user32.dll")]
     private static extern bool SetWindowPos(IntPtr window, IntPtr insertAfter,
         int x, int y, int width, int height, uint flags);
@@ -22,6 +23,10 @@ public static class TiitPanelWindow
     }
 }
 '@
+[Runtime.InteropServices.Marshal]::ThrowExceptionForHR(
+    [TiitPanelWindow]::SetCurrentProcessExplicitAppUserModelID('TIIT.Hermes.Panel'))
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
 [System.Windows.Forms.Application]::EnableVisualStyles()
 
 $localAppData = $env:LOCALAPPDATA
@@ -105,6 +110,30 @@ function New-PanelLabel([string]$Text, [switch]$Heading) {
     return $label
 }
 
+function Read-PanelBrandBitmap([byte[]]$IconBytes) {
+    # Icon.ToBitmap can distort PNG-backed icons in .NET Framework. Decode the PNG directly.
+    if ($IconBytes.Length -lt 6 -or [BitConverter]::ToUInt32($IconBytes, 0) -ne 0x00010000) { return }
+    $frameCount = [BitConverter]::ToUInt16($IconBytes, 4)
+    $directoryEnd = 6 + 16 * $frameCount
+    if ($directoryEnd -gt $IconBytes.Length) { return }
+    for ($entry = 6; $entry -lt $directoryEnd; $entry += 16) {
+        if ($IconBytes[$entry] -ne 48 -or $IconBytes[$entry + 1] -ne 48) { continue }
+        $length = [BitConverter]::ToUInt32($IconBytes, $entry + 8)
+        $offset = [BitConverter]::ToUInt32($IconBytes, $entry + 12)
+        if ($offset -lt $directoryEnd -or $length -lt 8 -or
+            ([long]$offset + $length) -gt $IconBytes.Length -or
+            [BitConverter]::ToString($IconBytes, $offset, 8) -ne '89-50-4E-47-0D-0A-1A-0A') { continue }
+
+        $png = [IO.MemoryStream]::new($IconBytes, $offset, $length, $false)
+        try {
+            $frame = [Drawing.Image]::FromStream($png, $false, $true)
+            try {
+                return $frame.Clone([Drawing.Rectangle]::new(0, 0, $frame.Width, $frame.Height), $frame.PixelFormat)
+            } finally { $frame.Dispose() }
+        } finally { $png.Dispose() }
+    }
+}
+
 $form = New-Object System.Windows.Forms.Form
 $form.Text = 'Hermes TIIT — пульт'
 $brandIconPath = Join-Path $panelDirectory 'assets\Hermes-TIIT.ico'
@@ -112,14 +141,14 @@ $brandIcon = $null
 $brandBitmap = $null
 if (Test-Path -LiteralPath $brandIconPath -PathType Leaf) {
     try {
-        $iconStream = [IO.MemoryStream]::new([IO.File]::ReadAllBytes($brandIconPath))
+        $iconBytes = [IO.File]::ReadAllBytes($brandIconPath)
+        $iconStream = [IO.MemoryStream]::new($iconBytes)
         try {
             $brandIcon = [Drawing.Icon]::new($iconStream)
-            $logoIcon = [Drawing.Icon]::new($brandIcon, 48, 48)
-            try { $brandBitmap = $logoIcon.ToBitmap() }
-            finally { $logoIcon.Dispose() }
+            # WinForms uses the full ICO for both native window icon sizes.
             $form.Icon = $brandIcon
         } finally { $iconStream.Dispose() }
+        $brandBitmap = Read-PanelBrandBitmap $iconBytes
     } catch { Write-Verbose 'Не удалось прочитать значок Hermes TIIT.' }
 }
 $manifestPath = Join-Path $panelDirectory 'distribution.yaml'

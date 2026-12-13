@@ -231,6 +231,27 @@ $studyStartInfo.WindowStyle = 'Hidden'
     $studyExitWatch = '    $studyState.Process = $null'
     $source = $source.Replace($studyExitWatch, ($studyExitDiagnostics + [Environment]::NewLine + $studyExitWatch))
     $threadHandler = @'
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+
+public static class TiitPanelBrandingProbe
+{
+    [DllImport("shell32.dll", ExactSpelling = true)]
+    public static extern int GetCurrentProcessExplicitAppUserModelID(out IntPtr appId);
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    public static extern IntPtr SendMessageW(IntPtr window, uint message, UIntPtr wParam, IntPtr lParam);
+}
+"@
+$appId = [IntPtr]::Zero
+try {
+    [Runtime.InteropServices.Marshal]::ThrowExceptionForHR(
+        [TiitPanelBrandingProbe]::GetCurrentProcessExplicitAppUserModelID([ref]$appId))
+    if ([Runtime.InteropServices.Marshal]::PtrToStringUni($appId) -cne 'TIIT.Hermes.Panel') {
+        throw 'The panel process did not set its own AppUserModelID before creating the form.'
+    }
+} finally { [Runtime.InteropServices.Marshal]::FreeCoTaskMem($appId) }
 [System.Windows.Forms.Application]::add_ThreadException({
     param($sender, $eventArgs)
     $stack = ''
@@ -462,14 +483,59 @@ function Test-WorkStart {
     }
     $smokeState.Work = 'Done'
 }
+function Test-PanelBrandingSmoke {
+    if (!$brandIcon -or $form.Icon -ne $brandIcon -or !$brandBitmap -or $logo.Image -ne $brandBitmap) {
+        throw 'Packaged branding is missing from the panel.'
+    }
+
+    if ($brandBitmap.Width -ne 48 -or $brandBitmap.Height -ne 48) {
+        throw 'The sidebar logo must use the 48px frame from the packaged ICO.'
+    }
+    $root = $env:HERMES_TIIT_PANEL_TEST_ROOT
+    $logoPixels = [IO.File]::ReadAllBytes((Join-Path $root 'branding-48.bgra'))
+    for ($y = 0; $y -lt 48; $y++) {
+        for ($x = 0; $x -lt 48; $x++) {
+            $expected = [BitConverter]::ToInt32($logoPixels, ($y * 48 + $x) * 4)
+            if ($brandBitmap.GetPixel($x, $y).ToArgb() -ne $expected) {
+                throw "Sidebar logo pixel differs from the independently decoded ICO at ($x, $y)."
+            }
+        }
+    }
+
+    # WM_GETICON returns the icon handles that Windows reads for the caption and taskbar.
+    $small = [TiitPanelBrandingProbe]::SendMessageW($form.Handle, 0x007f, [UIntPtr]::Zero, [IntPtr]::Zero)
+    $large = [TiitPanelBrandingProbe]::SendMessageW($form.Handle, 0x007f, [UIntPtr]::new(1), [IntPtr]::Zero)
+    if ($small -eq [IntPtr]::Zero -or $small -eq $large -or $large -ne $brandIcon.Handle) {
+        throw 'The window did not publish distinct small and large Hermes TIIT icons.'
+    }
+    foreach ($handle in @($small, $large)) {
+        $windowIcon = [Drawing.Icon]::FromHandle($handle)
+        try {
+            $width = $windowIcon.Width
+            $expectedPath = Join-Path $root "branding-$width.bgra"
+            if (![IO.File]::Exists($expectedPath)) { continue }
+            $mid = [int]($width / 2)
+            $expectedPixels = [IO.File]::ReadAllBytes($expectedPath)
+            $expected = [BitConverter]::ToInt32($expectedPixels, ($mid * $width + $mid) * 4)
+            $rendered = [Drawing.Bitmap]::new($width, $windowIcon.Height)
+            try {
+                $graphics = [Drawing.Graphics]::FromImage($rendered)
+                try {
+                    $graphics.DrawIconUnstretched($windowIcon, [Drawing.Rectangle]::new([Drawing.Point]::Empty, $windowIcon.Size))
+                } finally { $graphics.Dispose() }
+                if ($rendered.GetPixel($mid, $mid).ToArgb() -ne $expected) {
+                    throw "Native ${width}px window icon does not match the packaged branding."
+                }
+            } finally { $rendered.Dispose() }
+        } finally { $windowIcon.Dispose() }
+    }
+}
 function Test-PanelPreparationSmoke {
     if ($accountList.Process) { return }
     switch ($smokeState.Preparation) {
         0 {
             $form.Size = $form.MinimumSize
-            if (!$brandIcon -or $form.Icon -ne $brandIcon -or !$brandBitmap -or $logo.Image -ne $brandBitmap) {
-                throw "Packaged branding is missing. Icon loaded: $([bool]$brandIcon), form uses it: $($form.Icon -eq $brandIcon), bitmap loaded: $([bool]$brandBitmap)."
-            }
+            Test-PanelBrandingSmoke
             $headingWidth = [Windows.Forms.TextRenderer]::MeasureText($heading.Text, $heading.Font).Width
             if ($logo.Width -lt 36 -or $logo.Bounds.IntersectsWith($heading.Bounds) -or $headingWidth -gt $heading.Width) {
                 throw "Brand does not fit at minimum size. Logo $($logo.Bounds), heading $($heading.Bounds) needs ${headingWidth}px."
@@ -807,6 +873,19 @@ $form.Add_Shown({
     Copy-Item -LiteralPath (Join-Path $repoRoot 'runtime.ps1') -Destination $testRoot
     [void][IO.Directory]::CreateDirectory((Join-Path $testRoot 'assets'))
     Copy-Item -LiteralPath (Join-Path $repoRoot 'assets\Hermes-TIIT.ico') -Destination (Join-Path $testRoot 'assets')
+    # Decode reference pixels in the runner. Loading WPF in the WinForms child changes its DPI metrics.
+    Add-Type -AssemblyName PresentationCore
+    $ico = [IO.File]::OpenRead((Join-Path $testRoot 'assets\Hermes-TIIT.ico'))
+    try {
+        $decoder = [Windows.Media.Imaging.IconBitmapDecoder]::new($ico, 'PreservePixelFormat', 'OnLoad')
+        foreach ($frame in $decoder.Frames) {
+            $bgra = [Windows.Media.Imaging.FormatConvertedBitmap]::new($frame, [Windows.Media.PixelFormats]::Bgra32, $null, 0)
+            $stride = $frame.PixelWidth * 4
+            $pixels = [byte[]]::new($stride * $frame.PixelHeight)
+            $bgra.CopyPixels($pixels, $stride, 0)
+            [IO.File]::WriteAllBytes((Join-Path $testRoot "branding-$($frame.PixelWidth).bgra"), $pixels)
+        }
+    } finally { $ico.Dispose() }
 
     @'
 param([string]$Section = 'All')
@@ -1099,7 +1178,7 @@ $result | ConvertTo-Json -Compress -Depth 4
     $requestSequence = @(Get-Content -LiteralPath (Join-Path $testRoot 'skills.requests') | Select-Object -First 4) -join ','
     Assert-True ($requestSequence -eq '30,7,7,7') "Unexpected catalogue request sequence: $requestSequence"
     Assert-True (@([IO.File]::ReadAllLines((Join-Path $testRoot 'work.requests'))).Count -eq 1) 'Extra daily chat detected.'
-    Write-Output "Panel startup, daily chat, preparation, accounts, tool settings and the skill catalogue passed with $($PSVersionTable.PSVersion) and LOCALAPPDATA unset."
+    Write-Output "Panel startup, branding, daily chat, preparation, accounts, tool settings and the skill catalogue passed with $($PSVersionTable.PSVersion) and LOCALAPPDATA unset."
 } finally {
     if ($process -and !$process.HasExited) { $process.Kill() }
     if (Test-Path -LiteralPath $testRoot -PathType Container) {
