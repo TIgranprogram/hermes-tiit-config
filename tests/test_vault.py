@@ -1,5 +1,7 @@
 """Verify the Windows vault with a temporary profile and invented secrets."""
 import importlib.util
+import base64
+import hashlib
 import json
 import os
 import tempfile
@@ -14,6 +16,21 @@ SPEC = importlib.util.spec_from_file_location("tiit_vault_test", ROOT / "vault.p
 vault = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(vault)
 FICTIONAL = "Вымышленное значение для проверки § 123"
+
+
+class OriginTests(unittest.TestCase):
+    def test_exact_https_only(self):
+        self.assertEqual(vault._origin("HTTPS://Demo.Example:443/"), "https://demo.example")
+        self.assertEqual(vault._origin("https://demo.example:8443"), "https://demo.example:8443")
+        self.assertEqual(vault._origin("https://[::1]:8443"), "https://[::1]:8443")
+        for bad in (None, True, 0, " ", "http://demo.example", "demo.example", "https://user:p@demo.example",
+                    "https://demo.example/login", "https://demo.example?", "https://demo.example#",
+                    "https://demo.example:0", "https://demo.example:65536", "https://demo.example:",
+                    "https://*.example", "https://a..example", "https://-a.example", "https://demo.example.",
+                    "https://demo.example\n", "https://деmo.example", "https://127.1", "https://0x7f000001",
+                    "https://demo.example\\@other.example", "https://demo.example%2f", "https://[::1%25eth0]"):
+            with self.subTest(bad=bad), self.assertRaises(vault.VaultError):
+                vault._origin(bad)
 
 
 @unittest.skipUnless(os.name == "nt", "Windows DPAPI required")
@@ -66,6 +83,56 @@ class VaultTests(unittest.TestCase):
         self.assertNotEqual(self.file.read_bytes(), restored)
         (other / vault.VAULT_FILENAME).write_bytes(restored)
         self.assertEqual(vault.export_entries(other), transferred)
+
+    def test_legacy_encrypted_record_never_opts_in_by_default(self):
+        self.make_entry()
+        old = vault.portable_entries(vault.export_entries(self.profile))
+        self.assertEqual(set(old[0]), vault.ENTRY_FIELDS)
+        plain = json.dumps(old).encode()
+        payload = vault.PAYLOAD_HEADER + hashlib.sha256(plain).digest() + plain
+        encoded = base64.b64encode(vault._dpapi(payload, protect=True)).decode()
+        self.file.write_text(json.dumps({"version": 1, "dpapi": encoded}), encoding="ascii")
+        with patch.object(vault, "_native") as native:
+            entry = self.call("list")["entries"][0]
+            self.assertEqual(entry["origin"], "")
+            self.assertFalse(self.call("update", id=entry["id"], native_handle="vault_0123456789ab")["ok"])
+            self.assertTrue(self.call("update", id=entry["id"], notes="new")["ok"])
+            native.assert_not_called()
+
+    def test_authorize_rotate_disable_and_delete(self):
+        origin = "https://accounts.example"
+        self.assertFalse(self.call("create", label="Test", secret=FICTIONAL, origin=origin)["ok"])
+        with patch.object(vault, "_native", return_value="vault_0123456789ab") as native:
+            entry = self.call("create", label="Test", secret=FICTIONAL, username="alice", origin=origin + "/")["entry"]
+            self.assertEqual(entry["origin"], origin)
+            self.assertNotIn("native_handle", entry)
+            self.assertNotIn(origin.encode(), self.file.read_bytes())
+            self.assertEqual(self.call("list")["entries"], [entry])
+            self.assertFalse(self.call("update", id=entry["id"], username="")["ok"])
+            self.assertFalse(self.call("update", id=entry["id"], origin="https://other.invalid/path")["ok"])
+            self.assertTrue(self.call("update", id=entry["id"], secret="new synthetic value")["ok"])
+            disabled = self.call("update", id=entry["id"], origin="")
+            self.assertEqual(disabled["entry"]["origin"], "")
+            self.assertEqual(vault.export_entries(self.profile)[0]["native_handle"], "")
+            self.assertTrue(self.call("update", id=entry["id"], origin=origin)["ok"])
+            self.assertTrue(self.call("delete", id=entry["id"])["ok"])
+            self.assertEqual([call.args[1] for call in native.call_args_list],
+                             ["publish", "revoke", "publish", "revoke", "publish", "revoke"])
+
+    def test_native_failure_cannot_leave_a_new_login_after_failed_save(self):
+        values = dict(label="Test", secret=FICTIONAL, username="alice", origin="https://demo.example")
+        with patch.object(vault.runpy, "run_path", side_effect=RuntimeError(FICTIONAL)):
+            failed = self.call("create", **values)
+            self.assertFalse(failed["ok"])
+            self.assertNotIn(FICTIONAL, str(failed))
+        with patch.object(vault, "_native", return_value="vault_0123456789ab") as native:
+            with patch.object(vault, "_write_entries", side_effect=OSError):
+                self.assertFalse(self.call("create", **values)["ok"])
+            self.assertEqual([call.args[1] for call in native.call_args_list], ["publish", "revoke"])
+            entry = self.call("create", **values)["entry"]
+        with patch.object(vault.runpy, "run_path", side_effect=RuntimeError(FICTIONAL)):
+            self.assertFalse(self.call("delete", id=entry["id"])["ok"])
+            self.assertEqual(self.call("list")["entries"], [entry])
 
     def test_failure_keeps_previous_save_and_rejects_tampering_without_details(self):
         entry = self.make_entry()

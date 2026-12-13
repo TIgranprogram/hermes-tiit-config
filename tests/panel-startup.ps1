@@ -608,22 +608,42 @@ function Invoke-TestTransferDialog($Dialog) {
                 $preview = & $find 'transferReview'
                 $apply = & $find 'transferRestore'
                 $status = & $find 'transferStatus'
+                $browse = & $find 'transferBrowse'
+                $summary = & $find 'transferSummary'
+                if ($preview.Enabled -or $browse.Text -ne 'Куда сохранить…' -or $status.Text -notmatch 'Куда сохранить' -or
+                    $summary.Text -notmatch 'Выберите папку') { throw 'No guidance for the missing export destination.' }
                 if (!$pass.UseSystemPasswordChar -or !$repeat.UseSystemPasswordChar -or $pass.Enabled -or $auth.Enabled -or $vault.Enabled) {
                     throw 'Public archive mode requested a password or sensitive data.'
                 }
                 $archivePath.Text = 'C:\Demo\Навыки tiit.zip'
                 $preview.PerformClick()
-                if ($status.Text -notmatch 'ZIP сохранён') { throw "Public archive export failed: $($status.Text)" }
+                if ($status.Text -notmatch 'ZIP сохранён' -or !$summary.Text.Contains($archivePath.Text)) { throw "Public archive export failed: $($status.Text)" }
                 $modePicker.SelectedIndex = 1
+                if ($preview.Enabled -or $status.Text -notmatch 'Придумайте пароль') { throw 'No guidance for missing export password.' }
                 $pass.Text = 'Synthetic-Архив'
+                if ($preview.Enabled -or $status.Text -notmatch 'Повтор пароля') { throw 'No guidance for missing password confirmation.' }
                 $repeat.Text = 'wrong'
                 $preview.PerformClick()
                 if ($status.Text -notmatch 'не совпадают') { throw 'Mismatched archive passwords were accepted.' }
                 $repeat.Text = 'Synthetic-Архив'
                 $auth.Checked = $true
+                $vault.Checked = $true
+                $archivePath.Clear()
+                if ($preview.Enabled -or $status.Text -notmatch 'Куда сохранить') { throw 'Export allowed without a filename.' }
+                if ($formCapture) {
+                    $bitmap = [Drawing.Bitmap]::new($target.Width, $target.Height)
+                    try {
+                        $target.DrawToBitmap($bitmap, [Drawing.Rectangle]::new([Drawing.Point]::Empty, $bitmap.Size))
+                        $bitmap.Save((Join-Path $formCapture 'ProfileExport.png'), [Drawing.Imaging.ImageFormat]::Png)
+                    } finally { $bitmap.Dispose() }
+                }
+                $archivePath.Text = 'C:\Demo\Профиль tiit.zip'
+                if (!$auth.Checked -or !$vault.Checked -or !$preview.Enabled) { throw 'Choosing an export filename lost opt-ins.' }
+                $vault.Checked = $false
                 $preview.PerformClick()
                 if ($pass.Text -or $repeat.Text -or $status.Text -notmatch 'ZIP сохранён') { throw 'Protected archive export did not clear its inputs.' }
                 $operationPicker.SelectedIndex = 1
+                if ($browse.Text -ne 'Открыть ZIP…' -or $status.Text -notmatch 'Открыть ZIP') { throw 'No guidance for selecting a backup.' }
                 $archivePath.Text = 'C:\Demo\Профиль tiit.zip'
                 $pass.Text = 'wrong'
                 $preview.PerformClick()
@@ -657,6 +677,10 @@ function Invoke-TestTransferDialog($Dialog) {
             } else {
                 $list = & $find 'vaultList'
                 $label = & $find 'vaultLabel'
+                $user = & $find 'vaultUsername'
+                $site = & $find 'vaultOrigin'
+                $allow = & $find 'vaultAllowSite'
+                $status = & $find 'vaultStatus'
                 $secret = & $find 'vaultSecret'
                 $save = & $find 'vaultSave'
                 $show = & $find 'vaultReveal'
@@ -664,8 +688,30 @@ function Invoke-TestTransferDialog($Dialog) {
                 if (!$secret.UseSystemPasswordChar -or $list.Items.Count -ne 0) { throw 'The vault did not start empty with a masked field.' }
                 $label.Text = 'Тестовая запись'
                 $secret.Text = 'Synthetic-vault'
+                if ($site.Enabled -or $allow.Checked) { throw 'Site access was granted by default.' }
+                $allow.Checked = $true
                 $save.PerformClick()
-                if ($list.Items.Count -ne 1 -or $secret.Text -or !$show.Enabled) { throw 'The vault failed to create a masked entry.' }
+                if ($status.Text -notmatch 'логин') { throw 'Site login accepted a missing username.' }
+                $user.Text = 'demo@example.com'
+                $site.Text = 'http://example.com/login'
+                $save.PerformClick()
+                if ($status.Text -notmatch 'HTTPS') { throw 'Site login accepted an insecure website.' }
+                $site.Text = 'https://example.com/'
+                $save.PerformClick()
+                if ($confirmFixture.ConfirmationTitle -ne 'Разрешить вход на сайт' -or $list.Items.Count) { throw 'Saving a new binding skipped consent.' }
+                $confirmFixture.Confirm = $true
+                $save.PerformClick()
+                $confirmFixture.Confirm = $false
+                if ($list.Items.Count -ne 1 -or $secret.Text -or !$show.Enabled -or !$allow.Checked -or $site.Text -ne 'https://example.com') {
+                    throw 'The vault failed to create a masked entry with explicit site consent.'
+                }
+                $site.Text = 'https://other.example.com'
+                $confirmFixture.ConfirmationTitle = ''
+                $save.PerformClick()
+                if ($confirmFixture.ConfirmationTitle -ne 'Разрешить вход на сайт' -or $list.SelectedItem.origin -ne 'https://example.com') {
+                    throw 'The vault changed origins without renewed consent.'
+                }
+                $site.Text = 'https://example.com'
                 $label.Text = 'Тестовая запись после изменения'
                 $save.PerformClick()
                 if ($list.SelectedItem.label -ne $label.Text -or $secret.Text) { throw 'The vault did not update the label without resending the secret.' }
@@ -676,6 +722,9 @@ function Invoke-TestTransferDialog($Dialog) {
                         $bitmap.Save((Join-Path $formCapture 'ProfileVault.png'), [Drawing.Imaging.ImageFormat]::Png)
                     } finally { $bitmap.Dispose() }
                 }
+                $allow.Checked = $false
+                $save.PerformClick()
+                if ($site.Enabled -or $site.Text -or $list.SelectedItem.origin) { throw 'Revoking site access did not persist.' }
                 $confirmFixture.Confirm = $true
                 $show.PerformClick()
                 if ($secret.Text -or $confirmFixture.ConfirmationTitle -ne 'Показать пароль или ключ') { throw 'Reveal was not isolated from the panel.' }
@@ -1438,13 +1487,13 @@ switch ($request.action) {
         if ([IO.File]::Exists($db)) { $reply.entries += (ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($db))) }
     }
     'vault-create' {
-        if ($request.secret -cne 'Synthetic-vault' -or $request.label -cne 'Тестовая запись') { exit 5 }
-        $reply.entry = @{id=$id;label=$request.label;username=$request.username;notes=$request.notes}
+        if ($request.secret -cne 'Synthetic-vault' -or $request.label -cne 'Тестовая запись' -or $request.origin -cne 'https://example.com') { exit 5 }
+        $reply.entry = @{id=$id;label=$request.label;username=$request.username;notes=$request.notes;origin=$request.origin}
         [IO.File]::WriteAllText($db, (ConvertTo-Json -Compress -InputObject $reply.entry))
     }
     'vault-update' {
         if ($request.id -cne $id -or $request.secret -or $request.label -cne 'Тестовая запись после изменения') { exit 6 }
-        $reply.entry = @{id=$id;label=$request.label;username=$request.username;notes=$request.notes}
+        $reply.entry = @{id=$id;label=$request.label;username=$request.username;notes=$request.notes;origin=$request.origin}
         [IO.File]::WriteAllText($db, (ConvertTo-Json -Compress -InputObject $reply.entry))
     }
     'vault-reveal' { if ($request.id -cne $id -or $request.secret) { exit 7 } }

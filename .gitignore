@@ -31,6 +31,7 @@
 !/study-advice.py
 !/profile-transfer.py
 !/vault.py
+!/tiit-browser-login.py
 !/plugins/
 /plugins/*
 !/plugins/tiit-learning/
@@ -57,6 +58,7 @@
 !/tests/test_study_advice.py
 !/tests/test_profile_transfer.py
 !/tests/test_vault.py
+!/tests/test_browser_login.py
 !/tests/learning-flow.ps1
 !/panel-skills.ps1
 !/panel-transfer.ps1

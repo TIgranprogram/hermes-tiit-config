@@ -3,9 +3,11 @@ import base64
 import ctypes
 import hashlib
 import hmac
+import ipaddress
 import json
 import os
 import re
+import runpy
 import stat
 import tempfile
 from contextlib import contextmanager
@@ -23,6 +25,12 @@ SECRET_LIMIT = 65536
 ENTRY_ID = re.compile(r"[0-9a-f]{32}")
 TEXT_FIELDS = {"label": 140, "username": 320, "notes": 1000, "secret": SECRET_LIMIT}
 ENTRY_FIELDS = {"id", "updated", *TEXT_FIELDS}
+LOCAL_FIELDS = {"origin", "native_handle"}
+NATIVE_HANDLE = re.compile(r"vault_[0-9a-f]{12}")
+HTTPS = re.compile(r"https://([A-Za-z0-9.-]{1,253}|\[[A-Fa-f0-9:.]{2,45}\])(?::([1-9][0-9]{0,4}))?/?",
+                   re.ASCII | re.IGNORECASE)
+HOST_PART = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+BAD_ORIGIN = "Укажите HTTPS-адрес сайта без пути, например https://example.com."
 DPAPI_ENTROPY = b"Hermes TIIT manual vault v1"
 PAYLOAD_HEADER = b"TIIT-Vault\0\x01"
 
@@ -103,13 +111,34 @@ def _field(key, value):
     return value
 
 
+def _origin(value):
+    """Only an exact browser origin, never a pattern or a link to a sign-in page."""
+    if value == "":
+        return ""
+    match = HTTPS.fullmatch(value) if isinstance(value, str) else None
+    if not match or int(match[2] or 443) > 65535:
+        raise VaultError(BAD_ORIGIN)
+    host = match[1].lower()
+    try:
+        if host.startswith("["):
+            host = f"[{ipaddress.IPv6Address(host[1:-1])}]"
+        elif re.fullmatch(r"(?:[0-9]+|0x[a-f0-9]*)", host.rsplit(".", 1)[-1]):
+            # Reject alternate numeric IP spellings that browsers might reinterpret.
+            host = str(ipaddress.IPv4Address(host))
+        elif not all(HOST_PART.fullmatch(part) for part in host.split(".")):
+            raise ValueError
+    except ValueError:
+        raise VaultError(BAD_ORIGIN) from None
+    return "https://" + host + (f":{match[2]}" if match[2] not in (None, "443") else "")
+
+
 def _validated_entries(entries):
     if not isinstance(entries, list) or len(entries) > MAX_ENTRIES:
         raise VaultError("Неверный формат или размер сейфа.")
     ids = set()
     result = []
     for entry in entries:
-        if not isinstance(entry, dict) or set(entry) != ENTRY_FIELDS:
+        if not isinstance(entry, dict) or set(entry) not in (ENTRY_FIELDS, ENTRY_FIELDS | LOCAL_FIELDS):
             raise VaultError("В сейфе обнаружена запись неверного формата.")
         entry_id, updated = entry["id"], entry["updated"]
         if not isinstance(entry_id, str) or not ENTRY_ID.fullmatch(entry_id) or entry_id in ids:
@@ -122,8 +151,20 @@ def _validated_entries(entries):
         except ValueError as exc:
             raise VaultError("В сейфе обнаружена неверная дата записи.") from exc
         ids.add(entry_id)
-        result.append({"id": entry_id, "updated": updated, **{key: _field(key, entry[key]) for key in TEXT_FIELDS}})
+        fields = {key: _field(key, entry[key]) for key in TEXT_FIELDS}
+        origin = _origin(entry.get("origin", ""))
+        handle = entry.get("native_handle", "")
+        if (not isinstance(handle, str) or (handle and not NATIVE_HANDLE.fullmatch(handle))
+                or bool(handle) != bool(origin) or (origin and not fields["username"])):
+            raise VaultError("Неверная привязка сайта в сейфе.")
+        result.append({"id": entry_id, "updated": updated, **fields, "origin": origin, "native_handle": handle})
     return result
+
+
+def portable_entries(entries):
+    """Never transfer authorizations or native handles, even from a crafted archive."""
+    return [{key: value for key, value in entry.items() if key not in LOCAL_FIELDS}
+            for entry in _validated_entries(entries)]
 
 
 def encode_entries(entries):
@@ -209,7 +250,7 @@ def _write_entries(profile, entries):
 
 
 def _public_entry(entry):
-    return {key: value for key, value in entry.items() if key != "secret"}
+    return {key: value for key, value in entry.items() if key not in ("secret", "native_handle")}
 
 
 def _lookup(entries, entry_id):
@@ -313,6 +354,44 @@ def _show_secret(secret):
             user.DestroyWindow(hwnd)
 
 
+def _native(profile, operation, entry):
+    # Do not discover code via the user's project, PATH or the imported profile.
+    try:
+        helper = Path(__file__).absolute().with_name("tiit-browser-login.py")
+        if profile in helper.parents or not _safe_file(helper):
+            raise RuntimeError
+        return runpy.run_path(str(helper))[operation](profile, entry)
+    except Exception:
+        if operation == "revoke":
+            raise VaultError("Не удалось отозвать доступ к сайту в Hermes. Запись сохранена. Повторите отключение.") from None
+        raise VaultError("Не удалось подключить сайт в Hermes. Проверьте хранилище Hermes и повторите сохранение.") from None
+
+
+def _set_entry(profile, entries, entry, updates):
+    candidate = {**entry, **updates, "updated": datetime.now(timezone.utc).isoformat()}
+    if candidate["origin"] and not candidate["username"]:
+        raise VaultError("Укажите логин для входа на сайт.")
+    if entry["native_handle"]:
+        # Revoke before changing the site or the password. Never restore a revoked
+        # login automatically if another step fails.
+        _native(profile, "revoke", entry)
+        entry.update(origin="", native_handle="")
+        _write_entries(profile, entries)
+    candidate["native_handle"] = ""
+    if candidate["origin"]:
+        candidate["native_handle"] = _native(profile, "publish", candidate)
+    entry.update(candidate)
+    try:
+        _write_entries(profile, entries)
+    except Exception:
+        if candidate["origin"]:
+            try:
+                _native(profile, "revoke", candidate)
+            except VaultError:
+                raise VaultError("Проверьте доступ к сайту в Hermes. Изменение не завершено.") from None
+        raise
+
+
 def handle_request(profile, request):
     """A narrow local UI contract. Secret display stays within this process."""
     try:
@@ -326,6 +405,7 @@ def handle_request(profile, request):
             allowed.add("id")
         if action in ("create", "update"):
             allowed.update(TEXT_FIELDS)
+            allowed.add("origin")
         if set(request) - allowed:
             raise VaultError("Неизвестные поля команды сейфа.")
         profile = _safe_profile(profile)
@@ -336,6 +416,8 @@ def handle_request(profile, request):
             _show_secret(entry["secret"])
             return {"ok": True}
         updates = {key: _field(key, request[key]) for key in TEXT_FIELDS if key in request}
+        if "origin" in request:
+            updates["origin"] = _origin(request["origin"])
         if action == "create" and not {"label", "secret"}.issubset(updates):
             raise VaultError("Укажите название и секрет.")
         if action == "update" and not updates:
@@ -343,16 +425,17 @@ def handle_request(profile, request):
         with vault_lock(profile):
             entries = export_entries(profile)
             if action == "create":
-                entry = {"id": uuid4().hex, "username": "", "notes": ""}
+                entry = {"id": uuid4().hex, "username": "", "notes": "", "origin": "", "native_handle": ""}
                 entries.append(entry)
             else:
                 entry = _lookup(entries, request.get("id"))
             if action == "delete":
+                if entry["native_handle"]:
+                    _native(profile, "revoke", entry)
                 entries.remove(entry)
                 _write_entries(profile, entries)
                 return {"ok": True}
-            entry.update(updates, updated=datetime.now(timezone.utc).isoformat())
-            _write_entries(profile, entries)
+            _set_entry(profile, entries, entry, updates)
             return {"ok": True, "entry": _public_entry(entry)}
     except VaultError as exc:
         return {"ok": False, "error": str(exc)}

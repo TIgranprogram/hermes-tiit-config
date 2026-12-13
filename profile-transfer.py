@@ -62,6 +62,7 @@ MESSAGES = {
     "invalid_archive": "Архив повреждён или содержит неподдерживаемые данные.",
     "authentication": "Пароль неверен или архив был изменён.",
     "auth_route": "Отключите перенос авторизаций или проверьте адрес провайдера в профиле назначения.",
+    "vault_conflict": "Отключите доступ к сайту у изменённой записи или восстановите профиль без паролей.",
     "confirmation": "Подтвердите восстановление после предварительного просмотра этого ZIP.",
     "busy": "Закройте чаты и фоновые сеансы tiit, затем повторите перенос.",
     "conflict": "В библиотеке есть другой навык с таким расположением. Файлы сохранены.",
@@ -413,7 +414,8 @@ def private_files(profile, include_auth, include_vault):
     if settings:
         data["portable-settings.json"] = pack_json(settings)
     if include_vault:
-        entries = vault_helpers(profile)["export_entries"](profile)
+        vault = vault_helpers(profile)
+        entries = vault["portable_entries"](vault["export_entries"](profile))
         if entries:
             data["vault.json"] = pack_json(entries)
     return data
@@ -657,15 +659,20 @@ def private_plan(profile, private, include_auth, include_vault, vault):
                 changes["config.yaml"] = config
         elif name == "vault.json":
             if include_vault:
-                incoming = json.loads(data)
-                # Validate all entry fields before merging into the destination vault.
-                checked = vault["encode_entries"](incoming)
+                incoming = vault["portable_entries"](json.loads(data))
                 existing = vault["export_entries"](profile)
                 known = {entry["id"]: entry for entry in existing}
-                combined = {**known, **{entry["id"]: entry for entry in incoming}}
+                combined = dict(known)
+                for entry in incoming:
+                    local = known.get(entry["id"])
+                    if local and local["native_handle"]:
+                        # A ZIP cannot grant, replace or revoke an unrelated local permission.
+                        if any(local[key] != value for key, value in entry.items() if key != "updated"):
+                            raise TransferError("vault_conflict")
+                        continue
+                    combined[entry["id"]] = {**entry, "origin": "", "native_handle": ""}
                 if combined != known:
-                    changes[VAULT_FILE] = (checked if len(combined) == len(incoming)
-                                           else vault["encode_entries"](list(combined.values())))
+                    changes[VAULT_FILE] = vault["encode_entries"](list(combined.values()))
         else:
             if name in DATABASES:
                 with restored_db(data, DATABASES[name]):

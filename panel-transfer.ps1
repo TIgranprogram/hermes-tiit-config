@@ -77,6 +77,12 @@ function Invoke-PanelProfileData([hashtable]$Request) {
             '^exists$' { 'ZIP с таким именем уже существует. Выберите другое имя файла.'; break }
             '^conflict$' { 'В профиле уже есть другие данные с совпадающими именами. Операция остановлена.'; break }
             '^auth_route$' { 'Снимите галочку авторизаций или проверьте адрес провайдера в профиле назначения.'; break }
+            '^Укажите HTTPS-адрес' { 'Укажите сайт без пути, например https://example.com.'; break }
+            '^Укажите логин' { 'Укажите логин для входа на сайт.'; break }
+            '^Не удалось подключить сайт' { 'Не удалось подключить сайт. Проверьте хранилище Hermes и повторите сохранение.'; break }
+            '^Не удалось отозвать доступ' { 'Доступ в Hermes ещё действует. Повторите отключение.'; break }
+            '^Проверьте доступ к сайту' { 'Изменение не завершено. Проверьте доступ к сайту в Hermes.'; break }
+            '^vault_conflict$' { 'Отключите вход для конфликтующей записи или импортируйте без паролей.'; break }
             default {
                 if ($Request.action -like 'vault-*') { 'Не удалось выполнить действие с локальной записью. Проверьте поля.' }
                 else { 'Не удалось выполнить операцию. Проверьте ZIP, выбранный режим и пароль.' }
@@ -150,13 +156,15 @@ function Show-PanelProfileTransfer {
     $operation.SelectedIndex = 0
     $operationRow.Controls.Add($operation, 2, 0)
     $grid.Controls.Add($operationRow, 0, 1)
-    $pathRow = New-PanelGrid @(-100, 8, 126) @(-100)
+    $pathRow = New-PanelGrid @(100, 8, -100, 8, 152) @(-100)
+    $pathLabel = New-PanelLabel 'Новый ZIP'
+    $pathRow.Controls.Add($pathLabel, 0, 0)
     $pathBox = New-PanelTransferInput 'transferPath' 'Локальный ZIP'
     $pathBox.ReadOnly = $true
-    $pathRow.Controls.Add($pathBox, 0, 0)
-    $browse = New-PanelButton 'Выбрать ZIP…' {}
+    $pathRow.Controls.Add($pathBox, 2, 0)
+    $browse = New-PanelButton 'Куда сохранить…' {}
     $browse.Name = 'transferBrowse'
-    $pathRow.Controls.Add($browse, 2, 0)
+    $pathRow.Controls.Add($browse, 4, 0)
     $grid.Controls.Add($pathRow, 0, 2)
     $secretRow = New-PanelGrid @(100, 8, -50, 12, 100, 8, -50) @(-100)
     $secretLabel = New-PanelLabel 'Пароль'
@@ -184,7 +192,7 @@ function Show-PanelProfileTransfer {
     $grid.Controls.Add($explanation, 0, 5)
     $summary = New-Object Windows.Forms.TextBox
     $summary.Name = 'transferSummary'
-    $summary.AccessibleName = 'Состав архива перед восстановлением'
+    $summary.AccessibleName = 'Подсказки и состав архива'
     $summary.Dock = 'Fill'
     $summary.Multiline = $true
     $summary.ReadOnly = $true
@@ -207,13 +215,15 @@ function Show-PanelProfileTransfer {
     $actions.Controls.Add($close, 4, 0)
     $grid.Controls.Add($actions, 0, 8)
 
-    $state = @{Preview=$null; Busy=$false}
+    $state = @{Preview=$null; Busy=$false; Saved=$false}
     $catalogState = $skillCatalogState
     $invoke = ${function:Invoke-PanelProfileData}
     $confirm = ${function:Confirm-PanelChat}
     $update = {
         $full = $mode.SelectedIndex -eq 1
         $importing = $operation.SelectedIndex -eq 1
+        $browse.Text = if ($importing) { 'Открыть ZIP…' } else { 'Куда сохранить…' }
+        $pathLabel.Text = if ($importing) { 'Архив ZIP' } else { 'Новый ZIP' }
         $archivePassword.Enabled = $full
         $repeatPassword.Enabled = $full -and !$importing
         $includeAuth.Enabled = $full -and (!$importing -or [bool]$state.Preview.includes_auth)
@@ -221,7 +231,18 @@ function Show-PanelProfileTransfer {
         $includeAuth.Text = 'Авторизации и ключи провайдеров'
         $includeVault.Text = if ($importing) { 'Восстановить записи из «Паролей»' } else { 'Включить записи из «Паролей»' }
         $review.Text = if ($importing) { 'Проверить ZIP' } else { 'Экспортировать' }
-        $review.Enabled = [bool]$pathBox.Text -and !$state.Busy
+        $missing = if (!$pathBox.Text) {
+            if ($importing) { 'Нажмите «Открыть ZIP…» и выберите свой архив.' }
+            else { 'Нажмите «Куда сохранить…» и выберите папку для нового ZIP.' }
+        } elseif ($full -and !$archivePassword.Text) {
+            if ($importing) { 'Введите пароль, который вы задали при экспорте.' }
+            else { 'Придумайте пароль для переноса на другой компьютер.' }
+        } elseif ($full -and !$importing -and !$repeatPassword.Text) {
+            'Введите пароль ещё раз в поле «Повтор пароля».'
+        } elseif ($full -and !$importing -and $archivePassword.Text -cne $repeatPassword.Text) {
+            'Пароли не совпадают. Проверьте оба поля.'
+        }
+        $review.Enabled = !$missing -and !$state.Busy -and !$state.Saved
         $restore.Visible = $importing
         $restore.Enabled = $importing -and [bool]$state.Preview.archive_id -and !$state.Busy
         $explanation.Text = if ($importing) {
@@ -230,11 +251,30 @@ function Show-PanelProfileTransfer {
         } elseif ($full) {
             'Навыки открыты без пароля. Настройки, чаты и память хранятся в защищённой части.'
         } else { 'Любой, у кого есть ZIP, может прочитать навыки, карточки и скрипты.' }
+        if (!$state.Preview -and !$state.Saved) {
+            $status.Text = if ($missing) { $missing }
+                elseif ($importing) { 'Нажмите «Проверить ZIP», чтобы увидеть состав архива.' }
+                else { 'Всё готово. Нажмите «Экспортировать».' }
+            $summary.Text = if ($importing) {
+                'После проверки здесь появится список данных. Восстановление начнётся только после подтверждения.'
+            } else {
+                $steps = @('1. Выберите папку и имя нового файла. Готовый ZIP не нужен.')
+                if ($full) {
+                    $steps += '2. Задайте пароль и повторите его. Сохраните пароль отдельно от архива.'
+                    $steps += '3. При необходимости отметьте авторизации и записи из «Паролей».'
+                    $steps += '4. Нажмите «Экспортировать».'
+                } else { $steps += '2. Нажмите «Экспортировать».' }
+                $steps -join [Environment]::NewLine
+            }
+        }
     }.GetNewClosure()
     $invalidate = {
         $state.Preview = $null
-        $includeAuth.Checked = $false
-        $includeVault.Checked = $false
+        $state.Saved = $false
+        if ($operation.SelectedIndex -eq 1 -or $mode.SelectedIndex -eq 0) {
+            $includeAuth.Checked = $false
+            $includeVault.Checked = $false
+        }
         $summary.Clear()
         $status.Text = ''
         & $update
@@ -244,15 +284,16 @@ function Show-PanelProfileTransfer {
         & $invalidate
     }.GetNewClosure())
     $operation.Add_SelectedIndexChanged({
+        $includeAuth.Checked = $false
+        $includeVault.Checked = $false
         $pathBox.Clear()
         $archivePassword.Clear()
         $repeatPassword.Clear()
         & $invalidate
     }.GetNewClosure())
     $pathBox.Add_TextChanged({ & $invalidate }.GetNewClosure())
-    $archivePassword.Add_TextChanged({
-        if ($operation.SelectedIndex -eq 1) { & $invalidate }
-    }.GetNewClosure())
+    $archivePassword.Add_TextChanged({ & $invalidate }.GetNewClosure())
+    $repeatPassword.Add_TextChanged({ & $invalidate }.GetNewClosure())
     $browse.Add_Click({
         $chooser = if ($operation.SelectedIndex -eq 0) { New-Object Windows.Forms.SaveFileDialog }
             else { New-Object Windows.Forms.OpenFileDialog }
@@ -260,6 +301,18 @@ function Show-PanelProfileTransfer {
             $chooser.Filter = 'Архив ZIP (*.zip)|*.zip'
             $chooser.DefaultExt = 'zip'
             $chooser.AddExtension = $true
+            if ($operation.SelectedIndex -eq 0) {
+                $chooser.Title = 'Выберите место и имя нового архива'
+                $chooser.FileName = 'Hermes-TIIT-{0:yyyy-MM-dd-HHmmss-fff}.zip' -f [DateTime]::Now
+                $chooser.OverwritePrompt = $false
+                $chooser.Add_FileOk({
+                    param($sender, $eventArgs)
+                    if ([IO.File]::Exists($sender.FileName)) {
+                        $eventArgs.Cancel = $true
+                        [void][Windows.Forms.MessageBox]::Show('Этот ZIP уже существует. Укажите новое имя файла.', 'Hermes TIIT')
+                    }
+                })
+            } else { $chooser.Title = 'Откройте архив Hermes TIIT' }
             if ($chooser.ShowDialog($dialog) -eq 'OK') { $pathBox.Text = $chooser.FileName }
         } finally { $chooser.Dispose() }
     }.GetNewClosure())
@@ -296,8 +349,8 @@ function Show-PanelProfileTransfer {
         finally { $state.Busy = $false; $grid.Enabled = $true }
         if (!$reply.ok) {
             if ($Action -eq 'preview') { $state.Preview = $null; $summary.Clear() }
-            $status.Text = $reply.message
             & $update
+            $status.Text = $reply.message
             return
         }
         if ($Action -eq 'preview') {
@@ -313,13 +366,17 @@ function Show-PanelProfileTransfer {
         } else {
             $archivePassword.Clear()
             $repeatPassword.Clear()
+            $state.Saved = $true
             if ($Action -eq 'import') {
                 $state.Preview = $null
                 $summary.Text = if ($reply.backup) { 'Готово. До восстановления сохранена локальная резервная копия.' }
                     elseif (!$full) { 'Навыки перенесены.' } else { 'Профиль восстановлен.' }
                 if ($catalogState) { $catalogState.RefreshAfter = [DateTime]::MinValue }
                 $status.Text = 'Профиль восстановлен.'
-            } else { $status.Text = 'ZIP сохранён на выбранном диске.' }
+            } else {
+                $summary.Text = 'Архив создан.' + [Environment]::NewLine + $pathBox.Text
+                $status.Text = 'ZIP сохранён. Перенесите этот файл на другой компьютер.'
+            }
         }
         & $update
     }.GetNewClosure()
@@ -336,8 +393,8 @@ function Show-PanelProfileTransfer {
 }
 
 function Show-PanelVault {
-    $dialog = New-PanelTransferDialog 'profileVaultDialog' 'Пароли профиля tiit' 410
-    $grid = New-PanelGrid @(-34, 10, -66) @(50, -100, 28, 42)
+    $dialog = New-PanelTransferDialog 'profileVaultDialog' 'Пароли профиля tiit' 510
+    $grid = New-PanelGrid @(-31, 12, -69) @(44, -100, 44, 42)
     $grid.Padding = [Windows.Forms.Padding]::new(14, 10, 14, 10)
     $dialog.Controls.Add($grid)
     $note = New-PanelLabel 'Здесь хранятся записи, которые вы добавили вручную. Пароли и ключи защищены учётной записью Windows.'
@@ -350,7 +407,7 @@ function Show-PanelVault {
     $list.DisplayMember = 'label'
     $list.IntegralHeight = $false
     $grid.Controls.Add($list, 0, 1)
-    $fields = New-PanelGrid @(118, 8, -100) @(44, 44, 44, 44, -100)
+    $fields = New-PanelGrid @(112, 8, -100) @(39, 39, 39, 39, 37, 34, 39, -100)
     $label = New-PanelTransferInput 'vaultLabel' 'Название записи'
     $username = New-PanelTransferInput 'vaultUsername' 'Логин'
     $vaultSecret = New-PanelTransferInput 'vaultSecret' 'Пароль или ключ' -Mask
@@ -363,8 +420,23 @@ function Show-PanelVault {
     $fields.Controls.Add($vaultSecret, 2, 2)
     $fields.Controls.Add((New-PanelLabel 'Заметка'), 0, 3)
     $fields.Controls.Add($notes, 2, 3)
-    $hint = New-PanelLabel 'Оставьте пароль пустым, чтобы сохранить прежнее значение записи.'
-    $fields.Controls.Add($hint, 2, 4)
+    $hint = New-PanelLabel 'Чтобы оставить прежний пароль, не заполняйте поле.'
+    $fields.Controls.Add($hint, 0, 4)
+    $fields.SetColumnSpan($hint, 3)
+    $allowSite = New-Object Windows.Forms.CheckBox
+    $allowSite.Name = 'vaultAllowSite'
+    $allowSite.Dock = 'Fill'
+    $allowSite.Text = 'Разрешить Hermes входить на этот сайт'
+    $fields.Controls.Add($allowSite, 0, 5)
+    $fields.SetColumnSpan($allowSite, 3)
+    $site = New-PanelTransferInput 'vaultOrigin' 'Адрес сайта для входа'
+    $site.Enabled = $false
+    $allowSite.Add_CheckedChanged({ $site.Enabled = $allowSite.Checked }.GetNewClosure())
+    $fields.Controls.Add((New-PanelLabel 'Сайт HTTPS'), 0, 6)
+    $fields.Controls.Add($site, 2, 6)
+    $siteHelp = New-PanelLabel 'Пример — https://example.com без пути. Hermes сохранит локальную копию. Модель увидит сайт, название и логин. После сохранения откройте новый чат.'
+    $fields.Controls.Add($siteHelp, 0, 7)
+    $fields.SetColumnSpan($siteHelp, 3)
     $grid.Controls.Add($fields, 2, 1)
     $status = New-PanelLabel ''
     $status.Name = 'vaultStatus'
@@ -401,6 +473,8 @@ function Show-PanelVault {
         $label.Text = [string]$entry.label
         $username.Text = [string]$entry.username
         $notes.Text = [string]$entry.notes
+        $site.Text = [string]$entry.origin
+        $allowSite.Checked = [bool]$site.Text
         $vaultSecret.Clear()
         $hint.Visible = [bool]$entry.id
         $remove.Enabled = [bool]$entry.id
@@ -438,8 +512,29 @@ function Show-PanelVault {
             $status.Text = 'Укажите название и пароль или ключ для новой записи.'
             return
         }
+        $origin = ''
+        if ($allowSite.Checked) {
+            if (!$username.Text.Trim()) {
+                $status.Text = 'Укажите логин для входа на сайт.'
+                [void]$username.Focus()
+                return
+            }
+            $address = $site.Text.Trim()
+            if ($address -notmatch '\Ahttps://[A-Za-z0-9.-]+(?::[0-9]{1,5})?/?\z') {
+                $status.Text = 'Укажите HTTPS-адрес без пути, например https://example.com.'
+                [void]$site.Focus()
+                return
+            }
+            $origin = $address.TrimEnd('/').ToLowerInvariant()
+            if ($origin -cne [string]$list.SelectedItem.origin) {
+                $consent = 'Разрешить Hermes входить на ' + $origin + '?' + [Environment]::NewLine +
+                    'Hermes сохранит отдельную зашифрованную копию на этом ПК. По умолчанию ключ хранится рядом с ней. ' +
+                    'Модель увидит название, сайт и логин. Пароль в чат не передаётся.'
+                if (!(& $confirm 'Разрешить вход на сайт' $consent)) { return }
+            }
+        }
         $payload = @{action=$(if ($id) { 'vault-update' } else { 'vault-create' })
-            label=$label.Text.Trim();username=$username.Text.Trim();notes=$notes.Text}
+            label=$label.Text.Trim();username=$username.Text.Trim();notes=$notes.Text;origin=$origin}
         if ($id) { $payload.id = $id }
         if ($vaultSecret.Text) { $payload.secret = $vaultSecret.Text }
         $data = & $run $payload

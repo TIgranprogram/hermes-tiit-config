@@ -186,6 +186,37 @@ class ProfileTransferTests(unittest.TestCase):
         self.assertTrue(self.restore("full", include_vault=True)["ok"])
         self.assertEqual((self.receiver / MODULE["VAULT_FILE"]).read_bytes(), imported_blob)
 
+    @unittest.skipUnless(os.name == "nt" and HAS_CRYPTO and HAS_YAML, "Managed Hermes and Windows DPAPI required")
+    def test_browser_permission_stays_local_and_conflicting_link_is_protected(self):
+        vault = MODULE["vault_helpers"](self.sender)
+        origin = "https://demo.example"
+        def bound(identifier, label):
+            return dict(id=identifier * 32, label=label, username="demo", secret="synthetic",
+                        updated="2026-12-13T08:00:00+00:00", notes="", origin=origin,
+                        native_handle="vault_" + identifier * 12)
+        source = bound("a", "source")
+        target = bound("b", "local")
+        self.write(self.sender, MODULE["VAULT_FILE"], vault["encode_entries"]([source]))
+        self.write(self.receiver, MODULE["VAULT_FILE"], vault["encode_entries"]([target]))
+        self.request(self.sender, "export", "full", include_vault=True)
+        _, private = MODULE["decrypted_archive"](self.archive.read_bytes(), self.passphrase, "full", MODULE["PRIVATE_FIXED"])
+        self.assertNotIn(b"native_handle", private["vault.json"])
+        self.assertNotIn(origin.encode(), private["vault.json"])
+        self.assertTrue(self.restore("full", include_vault=True)["ok"])
+        retained, unbound = vault["export_entries"](self.receiver)
+        self.assertEqual(retained, target)
+        self.assertEqual(unbound, {**source, "origin": "", "native_handle": ""})
+        # Even a validly encrypted import containing native IDs cannot grant access.
+        crafted = {"vault.json": MODULE["pack_json"]([source])}
+        changes = MODULE["private_plan"](self.receiver, crafted, False, True, vault)
+        self.assertEqual(changes, {})
+        original = self.write(self.receiver, MODULE["VAULT_FILE"],
+                              vault["encode_entries"]([{**source, "secret": "local version"}])).read_bytes()
+        with self.assertRaises(TRANSFER_ERROR) as conflict:
+            self.restore("full", include_vault=True)
+        self.assertEqual(conflict.exception.code, "vault_conflict")
+        self.assertEqual((self.receiver / MODULE["VAULT_FILE"]).read_bytes(), original)
+
     @PRIVATE_STACK
     def test_failure_rolls_back_changes_and_env_has_no_executable_settings(self):
         self.write(self.sender, "memories/MEMORY.md", "incoming memory\n")
