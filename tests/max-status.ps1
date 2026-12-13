@@ -20,7 +20,15 @@ foreach ($flag in @('', ('--other="' + $folder + '"'), ('--user-data-dir="' + $f
         ('-- ' + $dedicated), ($dedicated + ' --user-data-dir=C:\Other'))) {
     Assert-MaxFixture (!(Test-TiitMaxProcess ($browser + $flag) $folder)) 'Unrelated process accepted.'
 }
-Assert-MaxFixture (Test-TiitMaxProcess $browser '') 'Default browser not recognized before setup.'
+Assert-MaxFixture (!(Test-TiitMaxProcess $browser '')) 'Ordinary browser accepted without dedicated profile.'
+& {
+    $previous = $env:LOCALAPPDATA
+    try {
+        $env:LOCALAPPDATA = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString('N'))
+        function Get-CimInstance { throw 'Must not enumerate browsers before dedicated profile exists.' }
+        Assert-MaxFixture ((Get-TiitMaxStatus) -eq 'missing') 'Missing profile should never inspect the normal browser.'
+    } finally { $env:LOCALAPPDATA = $previous }
+}
 Assert-MaxFixture (!(Test-TiitMaxProcess '' $folder)) 'Unavailable command line must not match.'
 
 foreach ($url in @('https://web.max.ru', 'https://WEB.MAX.RU/', 'https://web.max.ru/path?example=1#section')) {

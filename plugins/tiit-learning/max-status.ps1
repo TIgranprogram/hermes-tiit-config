@@ -4,14 +4,13 @@ using namespace System.Windows.Automation
 # This probe is invoked in a separate process with a timeout. Its only output
 # is one status code. Never query titles, text, chat lists or input values.
 function Test-TiitMaxProcess([string]$Command, [string]$Dedicated) {
-    if (!$Command) { return $false }
+    if (!$Command -or !$Dedicated) { return $false }
     $tokens = @(foreach ($token in [regex]::Matches($Command, '(?:[^\s"]+|"[^"]*")+')) {
         $value = $token.Value.Replace('"', '')
         if ($value -ceq '--') { break }
         $value
     })
     if ($tokens -match '^--type(?:=|$)') { return $false }
-    if (!$Dedicated) { return $true }
     $profiles = @($tokens -match '^--user-data-dir(?:=|$)')
     if ($profiles.Count -ne 1) { return $false }
     return [string]::Equals($profiles[0].TrimEnd('\'), ('--user-data-dir=' + $Dedicated),
@@ -65,11 +64,14 @@ function Get-TiitMaxWindowStates($Walker, $Window) {
 function Get-TiitMaxStatus {
     if (!$env:LOCALAPPDATA) { return 'unknown' }
     $directory = Join-Path $env:LOCALAPPDATA 'Hermes-TIIT\MaxBrowser'
-    $profile = if (Test-Path -LiteralPath $directory -ErrorAction Stop) { $directory } else { '' }
+    if (!(Test-Path -LiteralPath $directory -PathType Container -ErrorAction Stop)) { return 'missing' }
+    foreach ($item in @($directory, (Split-Path -Parent $directory))) {
+        if ((Get-Item -LiteralPath $item -Force -ErrorAction Stop).Attributes -band [IO.FileAttributes]::ReparsePoint) { return 'unknown' }
+    }
     $browsers = Get-CimInstance -ClassName Win32_Process -Filter "Name='chrome.exe' OR Name='msedge.exe'" -Property ProcessId,CommandLine -ErrorAction Stop
     $allowed = @{}
     foreach ($browser in $browsers) {
-        if (Test-TiitMaxProcess $browser.CommandLine $profile) { $allowed[[int]$browser.ProcessId] = $true }
+        if (Test-TiitMaxProcess $browser.CommandLine $directory) { $allowed[[int]$browser.ProcessId] = $true }
     }
     if (!$allowed.Count) { return 'missing' }
     Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes -ErrorAction Stop
@@ -86,7 +88,7 @@ function Get-TiitMaxStatus {
             $states += @(Get-TiitMaxWindowStates $walker $window)
         } catch { $states += 'unknown' }
     }
-    if (!$profile -and (Test-Path -LiteralPath $directory -ErrorAction Stop)) { return 'unknown' }
+    if (!(Test-Path -LiteralPath $directory -PathType Container -ErrorAction Stop)) { return 'unknown' }
     return Resolve-TiitMaxStatus $states
 }
 

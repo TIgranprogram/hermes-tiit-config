@@ -1067,23 +1067,52 @@ MAX_RESULTS = {
 }
 
 
-def _max_request(message):
-    """Only a short direct request, never a quoted example, report or implementation task."""
-    if len(message) > 400 or NO_TOOL_REQUEST.search(message):
-        return False
+MAX_HOST = "web.max.ru"
+WEB_HOSTS = {MAX_HOST, "web.telegram.org", "web.whatsapp.com", "mail.yandex.ru"}
+WEB_ALIASES = {"max": MAX_HOST, "макс": MAX_HOST, "telegram": "web.telegram.org",
+               "телеграм": "web.telegram.org", "whatsapp": "web.whatsapp.com"}
+WEB_SECTIONS = ("Чаты", "Контакты", "Звонки", "Настройки")
+WEB_HOST = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,61}[a-z0-9]")
+WEB_WORDS = set("""
+проверь проверьте проверить посмотри посмотрите скажи скажите пожалуйста я у меня есть ли уже сейчас еще
+в во на для вхожу вход входа вошел вошла вошли зашел зашла зашли авторизован авторизована авторизованы
+авторизация авторизацию авторизации залогинен залогинена залогинены выполнен выполнена сохраняется сохранился статус
+состояние сессия сессии активен активна активный действующий работает доступен доступна доступ
+или нужно надо повторно заново снова войти по qr-коду qr коду могу можно пользоваться web веб
+какие разделы доступны видны видишь покажи фоне фоновом режиме фоновая проверка входить после перезапуска
+браузера закрытия окна компьютера повторного запуска перезагрузки на месте остался осталась сохранилась
+""".split())
+
+
+def _valid_browser_host(host, *, allow_internal=False):
+    return (isinstance(host, str) and len(host) <= 253 and WEB_HOST.fullmatch(host)
+            and not host.endswith(".localhost")
+            and (allow_internal or not host.endswith((".local", ".internal", ".lan")))
+            and not re.fullmatch(r"(?:com\d|lpt\d|con|nul|aux|prn)", host.split(".")[0]))
+
+
+def _web_request(message):
+    """Require a single direct status question, not prose, quoted requests or URLs."""
+    if len(message) > 300 or NO_TOOL_REQUEST.search(message):
+        return None
     text = message.strip().lower().replace("ё", "е")
-    if not re.search(r"\b(?:max|макс)\b", text) or re.search(
-            r'[\r\n\x27\x22«»“”\x60]|https?://|\b(?:как|зачем|куда|почему|ошиб\w*|если|пример\w*|реализ\w*|добав\w*|'
-            r'проект\w*|пиш\w*|напиш\w*|скрипт\w*|тест\w*|коде|кнопк\w*|сообщени\w*|'
-            r'не\s+(?:провер\w*|смотр\w*|открыва\w*|использ\w*|вызыва\w*|запуска\w*|трогай|надо)|'
-            r'без\s+(?:провер\w*|вызов\w*|команд\w*|доступ\w*|запуск\w*|обращени\w*)|'
-            r'инструмент\w*|по памяти|только по контексту|запрещ\w*|никаких)\b', text):
-        return False
-    question = re.search(r"\b(?:проверь(?:те)?|проверить|посмотри(?:те)?|скажи(?:те)?|ли)\b|\?", text)
+    if not re.fullmatch(r"[a-zа-я0-9 ,.-]+[?!.]?", text):
+        return None
+    words = text.rstrip("!?.").replace(",", " ").split()
+    targets = [WEB_ALIASES.get(word, word) for word in words if word in WEB_ALIASES or WEB_HOST.fullmatch(word)]
+    if len(targets) != 1 or any(word not in WEB_WORDS and word not in WEB_ALIASES and word != targets[0]
+                                 for word in words):
+        return None
+    host = targets[0]
+    if not _valid_browser_host(host):
+        return None
+    sections = "разделы" in words
+    if sections and host != MAX_HOST:
+        return None
+    question = re.search(r"\b(?:проверь(?:те)?|проверить|посмотри(?:те)?|скажи(?:те)?|ли|какие|покажи)\b|\?", text)
     subject = re.search(r"\b(?:вход(?:а)?|вош(?:ел|ла|ли)|заш(?:ел|ла|ли)|авторизован[аы]?|"
-                        r"авторизаци[яию]|залогинен[аы]?|войти|сесси[яию]|"
-                        r"(?:могу|можно)\s+(?:ли\s+)?(?:я\s+)?(?:сейчас\s+)?пользоваться)\b", text)
-    return bool(question and subject)
+                        r"авторизаци[яию]|залогинен[аы]?|войти|сесси[яию]|пользоваться|работает)\b", text)
+    return (host, sections) if question and (subject or sections) else None
 
 
 def _local_turn(ctx, platform):
@@ -1118,45 +1147,132 @@ def _probe_max(script):
     return value if not result.returncode and value in MAX_RESULTS else "unknown"
 
 
-def _save_max_status(folder, status):
-    folder.mkdir(exist_ok=True)
-    target = folder / "max-status.json"
+def _save_web_status(root, host, status, source):
+    folder = root if host == MAX_HOST else root / "WebStatus"
+    target = folder / ("max-status.json" if host == MAX_HOST else host + ".json")
     if not _safe_path(target) or (target.exists() and (not target.is_file() or target.stat().st_nlink != 1)):
         return False
+    folder.mkdir(exist_ok=True)
     checked = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
-    with tempfile.NamedTemporaryFile(dir=folder, mode="w", encoding="ascii", delete=False) as stream:
-        temp = Path(stream.name)
-        try:
-            json.dump({"status": status, "checked": checked}, stream)
-            stream.close()
-            os.replace(temp, target)
-        finally:
-            stream.close()
-            temp.unlink(missing_ok=True)
+    stream = tempfile.NamedTemporaryFile(dir=folder, mode="w", encoding="ascii", delete=False)
+    try:
+        with stream:
+            json.dump({"status": status, "checked": checked, "source": source}, stream)
+        os.replace(stream.name, target)
+    finally:
+        Path(stream.name).unlink(missing_ok=True)
     return True
 
 
-def _max_context(script):
-    status, saved, separate = "unknown", False, False
+def _web_mode(root, host):
+    def unique_fields(pairs):
+        if len(pairs) != len(dict(pairs)):
+            raise ValueError
+        return dict(pairs)
+
+    path = root / "browser-connections.json"
+    modes = {}
     try:
-        folder = Path(os.environ.get("LOCALAPPDATA", "")) / "Hermes-TIIT"
-        if folder.is_absolute() and not folder.drive.startswith("\\") and _safe_path(folder):
-            browser = folder / "MaxBrowser"
-            if not _linked(browser) and (not browser.exists() or browser.is_dir()):
-                separate = browser.is_dir()
-                try:
-                    status = _probe_max(script)
-                except (OSError, ValueError, subprocess.SubprocessError):
-                    pass
-            saved = _save_max_status(folder, status)
-    except (ValueError, OSError):
+        stat = path.lstat()
+    except FileNotFoundError:
         pass
-    scope = " в отдельном профиле MAX" if separate else ""
-    return {"context": (
-        f"Результат локальной проверки TIIT сейчас{scope}. {MAX_RESULTS[status]} "
-        "Ответь по этому результату без повторной проверки, снимков, открытия браузера и чтения переписки."
-        + ("" if saved else " Обновить отметку в пульте не удалось.")
-    )}
+    else:
+        if not _safe_path(path) or stat.st_nlink != 1:
+            raise ValueError
+        data = _local_bytes(path, 131072)
+        if not data:
+            raise ValueError
+        rows = json.loads(data.decode("utf-8-sig"), object_pairs_hook=unique_fields)
+        if not isinstance(rows, list):
+            raise ValueError
+        for row in rows:
+            if not isinstance(row, dict) or set(row) != {"host", "mode"}:
+                raise ValueError
+            key = row["host"]
+            if (not _valid_browser_host(key, allow_internal=row["mode"] in ("manual", "disabled")) or key in modes
+                    or (row["mode"] == "removed" and key != MAX_HOST)
+                    or (row["mode"] == "background" and key not in WEB_HOSTS)
+                    or row["mode"] not in ("background", "manual", "disabled", "removed")):
+                raise ValueError
+            modes[key] = row["mode"]
+    if host in modes:
+        return modes[host]
+    if host == MAX_HOST and (root / "MaxBrowser").is_dir():
+        return "manual"
+    return "removed"
+
+
+def _web_probe(script, root, host, mode, sections):
+    if mode == "disabled":
+        return "disabled", "none"
+    if host not in WEB_HOSTS or (mode == "manual" and host != MAX_HOST):
+        return "unknown", "none"
+    browser = root / "MaxBrowser" if host == MAX_HOST else root / "WebProfiles" / host
+    if not _safe_path(browser) or not browser.is_dir():
+        return "missing", "none"
+    if mode == "background":
+        helper = script.with_name("web_session.py")
+        if (not helper.is_absolute() or helper.drive.startswith("\\") or not _safe_path(helper)
+                or not helper.is_file() or helper.stat().st_nlink != 1):
+            return "unknown", "none"
+        probe = runpy.run_path(str(helper))["probe"]
+        try:
+            result = probe(root, host, sections=sections) if sections is not None else probe(root, host)
+        except Exception:
+            return "unknown", "background"
+        if result not in ("active", "login", "missing", "busy", "ambiguous", "available", "unavailable"):
+            return "unknown", "background"
+        if result != "busy" or host != MAX_HOST:
+            return result, "background"
+    if host == MAX_HOST and mode in ("background", "manual"):
+        try:
+            return _probe_max(script), "window"
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return "unknown", "window"
+    return "unknown", "none"
+
+
+def _web_context(script, host, want_sections):
+    root = Path(os.environ.get("LOCALAPPDATA", "")) / "Hermes-TIIT"
+    unavailable = {"context": "TIIT не подтвердил право проверки этого подключения. Проверьте «Подключения». "
+                              "Не открывай браузер и не вызывай инструменты для обхода ограничения."}
+    sections = [] if want_sections else None
+    try:
+        if not _valid_browser_host(host) or not root.is_absolute() or root.drive.startswith("\\") or not _safe_path(root):
+            return unavailable
+        mode = _web_mode(root, host)
+        if mode == "removed":
+            return unavailable
+        status, source = _web_probe(script, root, host, mode, sections)
+        if mode != _web_mode(root, host):
+            return unavailable
+    except Exception:
+        return unavailable
+    try:
+        saved = _save_web_status(root, host, status, source)
+    except (OSError, ValueError):
+        saved = False
+    labels = {
+        "active": "Вход подтверждён по признакам интерфейса.", "login": "Требуется вход пользователя.",
+        "available": "Сайт доступен. Вход не подтверждён.", "unavailable": "Сайт недоступен. Вход не подтверждён.",
+        "ambiguous": "Неоднозначный результат. Вход не подтверждён.", "unknown": "Вход не подтверждён.",
+        "missing": "Выделенный профиль или вкладка не найдены. Вход не подтверждён.",
+        "busy": "Выделенный профиль занят. Вход не проверен.", "disabled": "Подключение отключено. Вход не проверен.",
+    }
+    label = MAX_RESULTS.get(status, labels[status]) if host == MAX_HOST else labels[status]
+    procedure = "max-web-session-check" if host == MAX_HOST else "web-" + host.replace(".", "-") + "-check"
+    origin = {"background": "фоновая проверка в отдельном профиле", "window": "проверка окна в отдельном профиле",
+              "none": "автопроверка не выполнялась"}[source]
+    lines = [f"TIIT, {host}, {origin}. {label}",
+             f"Режим подключения {mode}. Шаблон процедуры {procedure}. Это не свидетельство создания личного навыка."]
+    if want_sections:
+        names = [item for item in WEB_SECTIONS if item in sections] if status == "active" and source == "background" else []
+        lines.append("Подтверждённые разделы: " + ", ".join(names) + "." if names else
+                     "Данных о доступных разделах нет. Не угадывай их названия.")
+    if not saved:
+        lines.append("Обновить отметку в пульте не удалось.")
+    lines.append("Ответь по этому результату без дополнительных вызовов, открытия браузера, снимков и чтения переписки.")
+    return {"context": " ".join(lines)}
 
 
 def _history_helper():
@@ -1222,8 +1338,9 @@ def register(ctx):
             cwd = workspace(platform)
             if cwd is None or not _safe_path(skills):
                 return
-            if WINDOWS and _max_request(user_message) and _local_turn(ctx, platform):
-                return _max_context(max_script)
+            request = _web_request(user_message) if WINDOWS else None
+            if request and _local_turn(ctx, platform):
+                return _web_context(max_script, *request)
             prefix = project_prefix(cwd)
             managed = _library(skills)
             library = managed + _personal_library(skills, managed)

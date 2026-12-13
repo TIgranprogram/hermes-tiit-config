@@ -62,11 +62,14 @@ try {
     $isolatedFallback = "'{0}'" -f $localData.Replace("'", "''")
     if (!$source.Contains($specialFolder)) { throw 'Panel fallback expression changed; update the isolated test shim.' }
     $source = $source.Replace($specialFolder, $isolatedFallback)
-    $webLaunch = 'Start-Process -FilePath $origin -ErrorAction Stop'
-    $webCopy = '[Windows.Forms.Clipboard]::SetText($origin)'
-    Assert-True ($source.Contains($webLaunch) -and $source.Contains($webCopy)) 'Missing browser or clipboard shim.'
-    $source = $source.Replace($webLaunch, '$smokeState.OpenedSite = $origin').Replace($webCopy, '$smokeState.CopiedSite = $origin')
+    $webCopy = '[Windows.Forms.Clipboard]::SetText($copyText)'
+    Assert-True (!$source.Contains('Start-Process -FilePath $origin') -and $source.Contains($webCopy)) 'Missing browser or clipboard shim.'
+    $source = $source.Replace($webCopy, '$smokeState.CopiedSite = $copyText')
     $maxScript = [IO.File]::ReadAllText((Join-Path $repoRoot 'max-browser.ps1'))
+    # Concurrent smoke runs and live profile checks must never share a named mutex.
+    $mutexPrefix = 'Local\HermesTIIT.Web.'
+    Assert-True ($maxScript.Contains($mutexPrefix)) 'Missing browser lock shim.'
+    $maxScript = $maxScript.Replace($mutexPrefix, ('Local\TiitSmoke.' + [guid]::NewGuid().ToString('N') + '.'))
     $launchMax = '$browserProcess = [Diagnostics.Process]::Start($launch)'
     Assert-True ($maxScript.Contains($launchMax)) 'Missing dedicated browser launch shim.'
     $maxScript = $maxScript.Replace($launchMax, '$smokeState.MaxLaunch = $launch; $browserProcess = New-Object Diagnostics.Process')
@@ -1327,11 +1330,13 @@ function Test-PanelUpdatesSmoke {
     }
 }
 function Test-PanelMaxStatus {
-    $smokeState.OpenedSite = $null
+    $smokeState.MaxLaunch = $null
     $expected = Join-Path $env:LOCALAPPDATA 'Hermes-TIIT'
-    if ($maxStateDirectory -cne $expected -or !$maxWatch.Enabled -or !$maxOpenButton.Enabled -or
-        $maxStatusLabel.Text -notmatch 'Проверки ещё нет' -or $smokeState.MaxLaunch -or $webChoice.Items.Count) {
-        throw "Unexpected initial MAX state. $($maxStatusLabel.Text)"
+    $webAddress.Text = 'https://web.max.ru'
+    $webAdd.PerformClick()
+    if ($maxStateDirectory -cne $expected -or !$maxWatch.Enabled -or !$webOpen.Enabled -or
+        $webStatus.Text -notmatch 'Проверки ещё нет' -or $smokeState.MaxLaunch -or $webChoice.Items.Count -ne 1 -or $webBackground.Checked) {
+        throw "Unexpected initial MAX state. $($webStatus.Text)"
     }
     [void][IO.Directory]::CreateDirectory($expected)
     $receipt = Join-Path $expected 'max-status.json'
@@ -1340,50 +1345,63 @@ function Test-PanelMaxStatus {
     $prior = $now.AddSeconds(-90).ToString('o')
     [IO.File]::WriteAllText($receipt, (ConvertTo-Json -Compress -InputObject @{status='active';checked=$prior}))
     $tick.Invoke($maxWatch, @([EventArgs]::Empty))
-    if ($maxStatusLabel.Text -notmatch 'вход подтверждён') { throw "Missing fresh MAX status. $($maxStatusLabel.Text)" }
-    $maxOpenButton.PerformClick()
+    if ($webStatus.Text -notmatch 'вход подтверждён') { throw "Missing fresh MAX status. $($webStatus.Text)" }
+    $webOpen.PerformClick()
     $profile = Join-Path $expected 'MaxBrowser'
     $launch = $smokeState.MaxLaunch
     $command = '--user-data-dir="' + $profile + '" --no-first-run --no-default-browser-check --new-window https://web.max.ru/'
     if (!$launch -or $launch.Arguments -cne $command -or $launch.UseShellExecute -or $launch.FileName -cne
         (Join-Path $env:LOCALAPPDATA 'Google\Chrome\Application\chrome.exe') -or ![IO.Directory]::Exists($profile) -or
-        $maxStatusLabel.Text -notmatch 'устарела' -or $webChoice.Items.Count) {
-        throw "Dedicated browser launch failed or reused the old session status. $($maxStatusLabel.Text)"
+        $webStatus.Text -notmatch 'устарела' -or $webChoice.Items.Count -ne 1) {
+        throw "Dedicated browser launch failed or reused the old session status. Started=$([bool]$launch) profile=$([IO.Directory]::Exists($profile)) $($webStatus.Text) $($webNote.Text)"
     }
     $smokeState.MaxLaunch = $null
     $dedicated = [pscustomobject]@{CommandLine=('chrome.exe ' + $command);MainWindowHandle=[IntPtr]123;StartTime=[DateTime]::Now}
     $dedicated | Add-Member -MemberType ScriptMethod -Name Dispose -Value {}
     $normal = [pscustomobject]@{CommandLine='chrome.exe https://web.max.ru/';MainWindowHandle=[IntPtr]555}
     $smokeState.Browsers = @($normal,$dedicated)
-    $maxOpenButton.PerformClick()
+    $webOpen.PerformClick()
     if ($smokeState.MaxLaunch -or $smokeState.FocusRequest -ne [IntPtr]123) { throw 'Repeated open created a duplicate or focused a regular window.' }
     $smokeState.FocusRequest = $null
     $dedicated.MainWindowHandle = [IntPtr]::Zero
-    $maxOpenButton.PerformClick()
+    $webOpen.PerformClick()
     if ($smokeState.MaxLaunch -or $smokeState.FocusRequest) { throw 'Dedicated browser startup was interrupted.' }
+    $dedicated.CommandLine += ' --headless=new'
+    $dedicated.MainWindowHandle = [IntPtr]123
+    $webOpen.PerformClick()
+    if ($smokeState.MaxLaunch -or $smokeState.FocusRequest -or $webNote.Text -notmatch 'занят') { throw 'Background browser interrupted.' }
     $smokeState.Browsers = @($normal)
-    $outcomes = @{active='вход подтверждён';login='Требуется вход';missing='не найдена';ambiguous='Неоднозначный';unknown='Не удалось определить'}
+    $webCopy.PerformClick()
+    if ($smokeState.CopiedSite -cne 'Проверь вход в MAX' -or $webProcedure.Text -notmatch 'max-web-session-check') { throw 'Wrong MAX request.' }
+    [IO.File]::WriteAllText($browserModesFile,'[]')
+    Update-PanelWebSites
+    if ($webBackground.Checked -or $webChoice.Items.Count -ne 1) { throw 'Legacy MAX profile granted background access or did not merge.' }
+    $click = $webBackground.GetType().GetMethod('OnClick', [Reflection.BindingFlags]'Instance, NonPublic')
+    $click.Invoke($webBackground, @([EventArgs]::Empty))
+    if (!$webBackground.Checked -or (Read-PanelBrowserModes)['web.max.ru'] -ne 'background') { throw 'User consent was not persisted.' }
+    $outcomes = @{active='вход подтверждён';login='Требуется вход';missing='не найдена';ambiguous='Неоднозначный';unknown='Не удалось определить'
+        available='Сайт доступен';unavailable='Сайт недоступен';busy='Профиль занят';disabled='Проверка отключена'}
     foreach ($state in $outcomes.Keys) {
         $stamp = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ss.ffffffZ')
-        $json = ConvertTo-Json -Compress -InputObject @{status=$state;checked=$stamp}
+        $json = ConvertTo-Json -Compress -InputObject @{status=$state;checked=$stamp;source='background'}
         [IO.File]::WriteAllText($receipt, $json)
         $tick.Invoke($maxWatch, @([EventArgs]::Empty))
-        if ($maxStatusLabel.Text -notmatch $outcomes[$state] -or [IO.File]::ReadAllText($receipt) -cne $json -or $smokeState.MaxLaunch) {
-            throw "Incorrect MAX state for $state. $($maxStatusLabel.Text)"
+        if ($webStatus.Text -notmatch $outcomes[$state] -or $webStatus.Text -notmatch 'Фон' -or [IO.File]::ReadAllText($receipt) -cne $json -or $smokeState.MaxLaunch) {
+            throw "Incorrect MAX state for $state. $($webStatus.Text)"
         }
         if ($state -eq 'active') { Save-TestPanelPreview 'MaxStatus' }
     }
     foreach ($date in $now.AddMinutes(-6).ToString('o'),$now.AddHours(2).ToString('o'),'invalid') {
         [IO.File]::WriteAllText($receipt, (ConvertTo-Json -Compress -InputObject @{status='active';checked=$date}))
         $tick.Invoke($maxWatch, @([EventArgs]::Empty))
-        if ($maxStatusLabel.Text -notmatch 'устарела|недоступен') { throw 'Stale or invalid MAX result was trusted.' }
+        if ($webStatus.Text -notmatch 'устарела|недоступен') { throw 'Stale or invalid MAX result was trusted.' }
     }
     [IO.File]::WriteAllText($receipt, '{"status":"synthetic-secret","checked":"bad"}')
     $tick.Invoke($maxWatch, @([EventArgs]::Empty))
-    if ($maxStatusLabel.Text -match 'synthetic-secret|подтверждён') { throw 'Untrusted MAX status displayed.' }
+    if ($webStatus.Text -match 'synthetic-secret|подтверждён') { throw 'Untrusted MAX status displayed.' }
     [IO.File]::Delete($receipt)
     $tick.Invoke($maxWatch, @([EventArgs]::Empty))
-    if ($maxStatusLabel.Text -notmatch 'Проверки ещё нет') { throw 'Old result retained after removing MAX status.' }
+    if ($webStatus.Text -notmatch 'Проверки ещё нет') { throw 'Old result retained after removing MAX status.' }
     $webAddress.Text = 'https://web.max.ru'
     $webAdd.PerformClick()
     $webOpen.PerformClick()
@@ -1391,12 +1409,91 @@ function Test-PanelMaxStatus {
         throw 'Legacy MAX entry accepted a manual mark or bypassed the dedicated profile.'
     }
     $webDelete.PerformClick()
+    Update-PanelWebSites
+    if ((Read-PanelBrowserModes)['web.max.ru'] -cne 'removed') { throw 'MAX was silently restored after deletion.' }
     if ($webChoice.Items.Count -or ![IO.Directory]::Exists($profile)) { throw 'Removing the site affected the browser profile.' }
+}
+function Test-PanelSiteConsent {
+    $click = $webBackground.GetType().GetMethod('OnClick', [Reflection.BindingFlags]'Instance, NonPublic')
+    $statusFolder = Join-Path $maxStateDirectory 'WebStatus'
+    [void][IO.Directory]::CreateDirectory($statusFolder)
+    foreach ($domain in 'web.telegram.org','web.whatsapp.com','mail.yandex.ru') {
+        $webAddress.Text = 'https://' + $domain
+        $webAdd.PerformClick()
+        if ($webBackground.Checked -or !$webBackground.Enabled -or $webCopy.Enabled -or !$webOpen.Enabled) { throw "Unexpected permissions for $domain." }
+        $webOpen.PerformClick()
+        $profile = Join-Path $maxStateDirectory "WebProfiles\$domain"
+        if (![IO.Directory]::Exists($profile) -or !$smokeState.MaxLaunch.Arguments.Contains($profile)) { throw 'No dedicated site profile.' }
+        $click.Invoke($webBackground, @([EventArgs]::Empty))
+        $webCopy.PerformClick()
+        if ($smokeState.CopiedSite -cne "Проверь вход на $domain" -or (Read-PanelBrowserModes)[$domain] -ne 'background' -or
+            $webProcedure.Text -notlike ('*web-' + $domain.Replace('.','-') + '-check')) { throw 'Invalid service-specific instruction.' }
+        $receipt = Join-Path $statusFolder "$domain.json"
+        [IO.File]::WriteAllText($receipt, (ConvertTo-Json -Compress -InputObject @{status='login';checked=[DateTime]::UtcNow.ToString('o');source='background'}))
+        Update-PanelWebStatus
+        if ($webStatus.Text -notmatch 'Фон.*Требуется вход') { throw "Expected background status. $($webStatus.Text)" }
+        if ($domain -eq 'web.telegram.org') { Save-TestPanelPreview 'Telegram' }
+        $webToggle.PerformClick()
+        if ($webOpen.Enabled -or $webCopy.Enabled -or $webBackground.Enabled -or (Read-PanelBrowserModes)[$domain] -ne 'disabled') {
+            throw 'Disabling the selected site did not revoke consent.'
+        }
+        $webToggle.PerformClick()
+        if ($webBackground.Checked -or (Read-PanelBrowserModes)[$domain] -ne 'manual') { throw 'Background permission restored without consent.' }
+        $click.Invoke($webBackground, @([EventArgs]::Empty))
+        $click.Invoke($webBackground, @([EventArgs]::Empty))
+        if ((Read-PanelBrowserModes)[$domain] -ne 'manual') { throw 'Checkbox did not revoke consent.' }
+    }
+    if ($webChoice.Items.Count -ne 3) { throw 'Duplicate or missing service.' }
+    $webChoice.SelectedIndex = 0
+    $webDelete.PerformClick()
+    if ((Read-PanelBrowserModes).ContainsKey('web.telegram.org') -or $webChoice.Items.Count -ne 2) { throw 'Deleting one configuration affected other sites.' }
+    $registry = [IO.File]::ReadAllText($browserModesFile)
+    [IO.File]::WriteAllText($browserModesFile,'[{"host":"fixture.invalid","mode":"background"}]')
+    Update-PanelWebSites
+    if ($webBackground.Enabled -or $webOpen.Enabled -or $webNote.Text -notmatch 'недоступны') { throw 'Invalid registry accepted.' }
+    [IO.File]::WriteAllText($browserModesFile,$registry)
+    Update-PanelWebSites
+    $webDelete.PerformClick()
+    $webDelete.PerformClick()
+}
+function Test-ManualIntranetSites {
+    $before = [IO.File]::ReadAllText($webSitesFile)
+    $modes = [IO.File]::ReadAllText($browserModesFile)
+    $old = '[{"origin":"https://qa.local","verified":"2026-12-01T12:01:02Z"},{"origin":"https://qa.lan","verified":""},{"origin":"https://qa.internal","verified":""},{"origin":"https://web.max.ru","verified":""}]'
+    [IO.File]::WriteAllText($webSitesFile,$old)
+    [IO.File]::WriteAllText($browserModesFile,'[{"host":"web.max.ru","mode":"background"}]')
+    $smokeState.MaxLaunch = $null
+    Update-PanelWebSites
+    if ($webChoice.Items.Count -ne 4 -or $smokeState.MaxLaunch) { throw 'Old intranet sites hid MAX or started a browser.' }
+    foreach ($index in 0..2) {
+        $webChoice.SelectedIndex = $index
+        $domain = $webChoice.SelectedItem.domain
+        if (!$webOpen.Enabled -or !$webMark.Enabled -or $webBackground.Enabled -or $webBackground.Checked -or $webProcedure.Text) {
+            throw 'An intranet site was offered automatic checks or lost manual access.'
+        }
+        if (!$index -and $webStatus.Text -notmatch 'Вы отметили вход') { throw 'Legacy manual login mark missing.' }
+        $webOpen.PerformClick()
+        $profile = Join-Path $maxStateDirectory "WebProfiles\$domain"
+        if ((Read-PanelBrowserModes)[$domain] -cne 'manual' -or !$smokeState.MaxLaunch.Arguments.Contains($profile)) {
+            throw 'Manual intranet launch bypassed its isolated profile.'
+        }
+    }
+    $webChoice.SelectedIndex = 3
+    if (!$webBackground.Checked -or $webChoice.SelectedItem.domain -cne 'web.max.ru' -or [IO.File]::ReadAllText($webSitesFile) -cne $old) {
+        throw 'Manual intranet support changed MAX consent or rewrote old records.'
+    }
+    [IO.File]::WriteAllText($browserModesFile,'[{"host":"qa.local","mode":"background"}]')
+    Update-PanelWebSites
+    if ($webBackground.Enabled -or $webChoice.Items.Count) { throw 'Intranet background check accepted.' }
+    [IO.File]::WriteAllText($webSitesFile,$before)
+    [IO.File]::WriteAllText($browserModesFile,$modes)
+    Update-PanelWebSites
 }
 function Test-PanelWebSites {
     $expected = Join-Path $env:LOCALAPPDATA 'Hermes-TIIT\web-sites.json'
     if ($webSitesFile -cne $expected -or $webChoice.Items.Count -or $webOpen.Enabled) { throw 'Nonempty initial website state.' }
     foreach ($url in 'http://fixture.invalid','https://a:b@fixture.invalid','https://fixture.invalid/?key=x',
+        'https://con.example','https://lpt2.local','https://localhost','https://127.0.0.1','https://[::1]','https://fixture.localhost',
         'https://fixture.invalid#secret','https://fixture.invalid/path','https://fixture.invalid:443','file:///users') {
         $webAddress.Text = $url
         $webAdd.PerformClick()
@@ -1407,18 +1504,18 @@ function Test-PanelWebSites {
     if (!$webOpen.Enabled -or $webChoice.Items.Count -ne 1 -or $smokeState.OpenedSite) { throw "Failed to add site. $($webNote.Text)" }
     $webOpen.PerformClick()
     $webCopy.PerformClick()
-    if ($smokeState.OpenedSite -cne 'https://fixture.invalid' -or $smokeState.CopiedSite -cne $smokeState.OpenedSite) {
+    if ($smokeState.MaxLaunch.Arguments -notlike '*WebProfiles\fixture.invalid" *https://fixture.invalid/' -or
+        $webBackground.Enabled -or $smokeState.CopiedSite -cne 'https://fixture.invalid') {
         throw 'Invalid browser or clipboard target.'
     }
     $webMark.PerformClick()
     $json = [IO.File]::ReadAllText($expected)
     if ($json -cnotmatch '^\[\{"origin":"https://fixture\.invalid","verified":"[0-9T:.Z-]+"\}\]$' -or
-        $webNote.Text -notmatch 'Сеанс мог завершиться') { throw "Unexpected web data shape. $json $($webNote.Text)" }
+        $webStatus.Text -notmatch 'Сеанс мог завершиться') { throw "Unexpected web data shape. $json $($webNote.Text)" }
     Update-PanelWebSites
     $webAddress.Text = 'https://fixture.invalid'
     $webAdd.PerformClick()
     if ($webChoice.Items.Count -ne 1 -or $webMark.Text -ne 'Снять отметку') { throw 'Duplicate site or lost mark.' }
-    $pageTools.AutoScrollPosition = [Drawing.Point]::new(0, 1000)
     Save-TestPanelPreview 'WebSites'
     $pageTools.AutoScrollPosition = [Drawing.Point]::Empty
     $webMark.PerformClick()
@@ -1449,7 +1546,7 @@ function Test-PanelWebSites {
         $webSitesFile = $expected
         [IO.Directory]::Delete($junction)
     }
-    $webAddress.Clear()
+    $webAddress.Text = ''
     Update-PanelWebSites
 }
 function Test-PanelToolsSmoke {
@@ -1490,11 +1587,13 @@ function Test-PanelToolsSmoke {
         if (!$mcpDiscuss.Enabled -or $mcpNote.Text -notmatch 'Выберите сервер в каталоге') { throw 'Missing catalogue guidance.' }
         $mcpChoice.SelectedIndex = 2
         if (!$mcpDiscuss.Enabled -or $mcpNote.Text -notmatch 'Локальный пакет') { throw 'Missing local MCP package guidance.' }
-        $pageTools.AutoScrollPosition = [Drawing.Point]::new(0, 152)
+        $pageTools.AutoScrollPosition = [Drawing.Point]::new(0, 380)
         Save-TestPanelPreview 'Connections'
         $pageTools.AutoScrollPosition = [Drawing.Point]::Empty
         Test-PanelWebSites
         Test-PanelMaxStatus
+        Test-PanelSiteConsent
+        Test-ManualIntranetSites
         $mcpDiscuss.PerformClick()
         if (!$auditState.Process -or $mcpNote.Text -notmatch 'tiit-mcp-fixture-b') { throw "MCP chat failed to start. $($panelMessage.Text)" }
         $smokeState.Tools = 2

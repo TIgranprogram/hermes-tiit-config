@@ -15,7 +15,24 @@ public static class TiitMaxWindow {
     [void][TiitMaxWindow]::SetForegroundWindow($Handle)
 }
 
-function Open-TiitMaxBrowser {
+function Open-TiitMaxBrowser([string]$SiteHost = 'web.max.ru') {
+    if ($SiteHost.Length -gt 253 -or $SiteHost -cnotmatch '\A(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,61}[a-z0-9]\z' -or
+        $SiteHost -match '^(?:con|prn|aux|nul|com\d|lpt\d)\.' -or $SiteHost -match '\.localhost$') {
+        throw 'Нужен адрес сайта без порта и пути.'
+    }
+    $lock = [Threading.Mutex]::new($false, ('Local\HermesTIIT.Web.' + $SiteHost))
+    $acquired = $false
+    try {
+        try { $acquired = $lock.WaitOne(0) } catch [Threading.AbandonedMutexException] { $acquired = $true }
+        if (!$acquired) { throw 'BrowserBusy' }
+        Start-TiitSiteWindow $SiteHost
+    } finally {
+        if ($acquired) { $lock.ReleaseMutex() }
+        $lock.Dispose()
+    }
+}
+
+function Start-TiitSiteWindow([string]$SiteHost) {
     $ErrorActionPreference = 'Stop'
     $base = $env:LOCALAPPDATA
     if (!$base -or $base -notmatch '\A[A-Za-z]:[\\/]' -or $base.Contains('"')) {
@@ -32,11 +49,18 @@ function Open-TiitMaxBrowser {
     $exe = $browser | Select-Object -First 1
     if (!$exe) { throw 'Для отдельного окна MAX установите Chrome или Microsoft Edge.' }
     $path = $base
-    foreach ($part in 'Hermes-TIIT', 'MaxBrowser') {
+    $parts = if ($SiteHost -ceq 'web.max.ru') { 'Hermes-TIIT','MaxBrowser' } else { 'Hermes-TIIT','WebProfiles',$SiteHost }
+    foreach ($part in $parts) {
         $path = Join-Path $path $part
         $folder = [IO.Directory]::CreateDirectory($path)
         if ($folder.Attributes -band [IO.FileAttributes]::ReparsePoint) {
-            throw 'Для профиля MAX нужна локальная папка без перенаправления.'
+            throw 'Для профиля сайта нужна локальная папка без перенаправления.'
+        }
+    }
+    foreach ($name in 'Default','Local State','DevToolsActivePort') {
+        $child = Get-Item -LiteralPath (Join-Path $path $name) -Force -ErrorAction SilentlyContinue
+        if ($child -and ($child.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw 'Перенаправление файлов профиля браузера запрещено.'
         }
     }
     # Only an explicit open request may focus an existing dedicated window.
@@ -45,6 +69,7 @@ function Open-TiitMaxBrowser {
     $browsers = Get-CimInstance -ClassName Win32_Process -Filter "Name='chrome.exe' OR Name='msedge.exe'" -Property CommandLine,ProcessId -OperationTimeoutSec 5
     foreach ($instance in $browsers) {
         if (!(Test-TiitMaxProcess $instance.CommandLine $path)) { continue }
+        if ($instance.CommandLine -match '(?:^|\s)"?--headless(?:=|\s|"|$)') { throw 'BrowserBusy' }
         $process = Get-Process -Id $instance.ProcessId -ErrorAction SilentlyContinue
         if (!$process) { continue }
         try {
@@ -61,9 +86,11 @@ function Open-TiitMaxBrowser {
     $launch.FileName = $exe
     $launch.WorkingDirectory = [IO.Path]::GetDirectoryName($exe)
     $launch.UseShellExecute = $false
-    $launch.Arguments = '--user-data-dir="' + $path + '" --no-first-run --no-default-browser-check --new-window https://web.max.ru/'
+    $launch.Arguments = '--user-data-dir="' + $path + '" --no-first-run --no-default-browser-check --new-window https://' + $SiteHost + '/'
     $browserProcess = [Diagnostics.Process]::Start($launch)
-    $browserProcess.Dispose()
+    try { [void]$browserProcess.WaitForInputIdle(1200) }
+    catch [InvalidOperationException] { Write-Verbose 'Окно передано существующему процессу браузера.' }
+    finally { $browserProcess.Dispose() }
 }
 
 if ($MyInvocation.InvocationName -ne '.') { Open-TiitMaxBrowser }

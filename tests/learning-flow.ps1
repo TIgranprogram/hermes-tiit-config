@@ -238,7 +238,7 @@ try {
         New-Item -ItemType Directory -Path $directory -Force | Out-Null
     }
     $setupSource = [IO.File]::ReadAllText((Join-Path $repoRoot 'setup.ps1'))
-    # Exercise current, 0.10.0 and pre-0.10.0 recovery layouts. Extract
+    # Exercise current and all three prior recovery layouts. Extract
     # only snapshot functions, never run installation against the real profile.
     & {
         $snapshotRoot = Join-Path $testRoot 'snapshot-fixture'
@@ -246,6 +246,7 @@ try {
         $journal = Join-Path $snapshotRoot '.tiit-update-pending'
         $modulePath = Join-Path $testProfile 'plugins\tiit-learning\check_history.py'
         $probePath = Join-Path $testProfile 'plugins\tiit-learning\max-status.ps1'
+        $webPath = Join-Path $testProfile 'plugins\tiit-learning\web_session.py'
         [void][IO.Directory]::CreateDirectory((Split-Path -Parent $modulePath))
         $snapshotScript = Join-Path $snapshotRoot 'snapshot.ps1'
         $start = $setupSource.IndexOf('function Get-TiitUpdatePaths')
@@ -254,26 +255,43 @@ try {
         . $snapshotScript
         Assert-True (@(Get-TiitUpdatePaths)[9] -eq 'plugins\tiit-learning\check_history.py') 'Missing history rollback slot.'
         Assert-True (@(Get-TiitUpdatePaths)[10] -eq 'plugins\tiit-learning\max-status.ps1') 'Missing MAX rollback slot.'
+        Assert-True (@(Get-TiitUpdatePaths)[11] -eq 'plugins\tiit-learning\web_session.py') 'Missing web session rollback slot.'
         New-TiitUpdateSnapshot $testProfile $journal
+        [IO.File]::WriteAllText($webPath, 'partial install')
         [IO.File]::WriteAllText($modulePath, 'partial install')
         [IO.File]::WriteAllText($probePath, 'partial install')
         Restore-TiitUpdateSnapshot $testProfile $journal
         Assert-True (!(Test-Path -LiteralPath $modulePath)) 'An interrupted installation left an untracked module.'
         Assert-True (!(Test-Path -LiteralPath $probePath)) 'An interrupted installation left the MAX probe.'
+        Assert-True (!(Test-Path -LiteralPath $webPath)) 'An interrupted installation left the web adapter.'
         [IO.File]::WriteAllText($modulePath, 'original')
         [IO.File]::WriteAllText($probePath, 'original probe')
+        [IO.File]::WriteAllText($webPath, 'original adapter')
         New-TiitUpdateSnapshot $testProfile $journal
+        [IO.File]::WriteAllText($webPath, 'replacement')
         [IO.File]::WriteAllText($modulePath, 'replacement')
         [IO.File]::WriteAllText($probePath, 'replacement')
         Restore-TiitUpdateSnapshot $testProfile $journal
         Assert-True ([IO.File]::ReadAllText($modulePath) -eq 'original') 'An update lost the prior history helper.'
         Assert-True ([IO.File]::ReadAllText($probePath) -eq 'original probe') 'An update lost the prior MAX probe.'
+        Assert-True ([IO.File]::ReadAllText($webPath) -eq 'original adapter') 'An update lost the prior web adapter.'
         New-TiitUpdateSnapshot $testProfile $journal
         $receiptPath = Join-Path $journal 'receipt.json'
+        $receipt = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($receiptPath))
+        $receipt.layout = 'max-v1'
+        $receipt.files = @($receipt.files[0..10])
+        Remove-Item -LiteralPath (Join-Path $journal '11') -Force
+        [IO.File]::WriteAllText($receiptPath, ($receipt | ConvertTo-Json -Compress))
+        [IO.File]::WriteAllText($probePath, 'interrupted')
+        [IO.File]::WriteAllText($webPath, 'keep adapter')
+        Restore-TiitUpdateSnapshot $testProfile $journal
+        Assert-True ([IO.File]::ReadAllText($probePath) -eq 'original probe' -and [IO.File]::ReadAllText($webPath) -eq 'keep adapter') 'MAX snapshot touched a newer file or lost the MAX probe.'
+        New-TiitUpdateSnapshot $testProfile $journal
         $receipt = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($receiptPath))
         $receipt.layout = 'history-v1'
         $receipt.files = @($receipt.files[0..9])
         Remove-Item -LiteralPath (Join-Path $journal '10') -Force
+        Remove-Item -LiteralPath (Join-Path $journal '11') -Force
         [IO.File]::WriteAllText($receiptPath, ($receipt | ConvertTo-Json -Compress))
         [IO.File]::WriteAllText($modulePath, 'interrupted')
         [IO.File]::WriteAllText($probePath, 'keep')
@@ -288,6 +306,7 @@ try {
         $receipt.files = @($receipt.files[0..8])
         Remove-Item -LiteralPath (Join-Path $journal '9') -Force
         Remove-Item -LiteralPath (Join-Path $journal '10') -Force
+        Remove-Item -LiteralPath (Join-Path $journal '11') -Force
         [IO.File]::WriteAllText($receiptPath, ($receipt | ConvertTo-Json -Compress))
         [IO.File]::WriteAllText($oldSoul, 'partial')
         Restore-TiitUpdateSnapshot $testProfile $journal

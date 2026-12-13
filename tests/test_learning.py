@@ -158,6 +158,7 @@ class LearningEvidenceTests(unittest.TestCase):
             module.parent.mkdir(parents=True)
             script = module.with_name("max-status.ps1")
             script.write_text("'active'", encoding="ascii")
+            module.with_name("web_session.py").write_text("def probe(root, host): return 'busy'", encoding="ascii")
             shell = root / "System32/WindowsPowerShell/v1.0/powershell.exe"
             shell.parent.mkdir(parents=True)
             shell.touch()
@@ -184,7 +185,7 @@ class LearningEvidenceTests(unittest.TestCase):
                             "Скажи по памяти, выполнен ли вход в MAX", "Вход в MAX есть? Инструменты не трогай.",
                             "Проверь вход MAX. Не вызывай инструменты.", "Проверить вход в почту",
                             "Переведи «Проверь вход в MAX»", "Проверь скрипт входа в MAX"):
-                    self.assertFalse(learning._max_request(msg), msg)
+                    self.assertIsNone(learning._web_request(msg), msg)
                 for source, surface, platform in (("", "", None), ("cli", "discord", "cli"),
                                                   ("tool", "cli", "local"), ("cli", "cli", "telegram"),
                                                   ("", "telegram", "local")):
@@ -206,7 +207,8 @@ class LearningEvidenceTests(unittest.TestCase):
                     self.assertIn("отдельном профиле", result)
                     self.assertNotIn("skill_view", result)
                     data = json.loads(status.read_bytes())
-                    self.assertEqual(set(data), {"status", "checked"})
+                    self.assertEqual(set(data), {"status", "checked", "source"})
+                    self.assertEqual(data["source"], "window")
                     self.assertEqual(data["status"], code)
                     datetime.strptime(data["checked"], "%Y-%m-%dT%H:%M:%S.%fZ")
                 argv = run.call_args.args[0]
@@ -228,6 +230,148 @@ class LearningEvidenceTests(unittest.TestCase):
                 self.assertIn(learning.MAX_RESULTS["unknown"], select(user_message=question, platform="local")["context"])
                 run.assert_not_called()
                 self.assertEqual(set(folder.iterdir()), {folder / "MaxBrowser", status})
+
+    def test_browser_probe_recognizes_only_direct_single_site_questions(self):
+        for message in ("Проверь в фоне, работает ли MAX", "Проверь авторизацию в MAX",
+                        "Проверь, сохранился ли вход в MAX после перезапуска", "Я вошёл в Макс?",
+                        "Проверь вход на web.max.ru"):
+            self.assertEqual(learning._web_request(message), ("web.max.ru", False), message)
+        for message in ("Какие разделы доступны в MAX?", "Проверь в фоне, какие разделы доступны в MAX"):
+            self.assertEqual(learning._web_request(message), ("web.max.ru", True))
+        for message in ("Проверь вход на web.max.ru:443", "Проверь вход на web.max.ru/redirect",
+                        "Проверь вход на a.local", "Проверь вход на con.test", "Проверь вход на 127.0.0.1",
+                        "В письме написано проверь вход в MAX", "Не проверяй, работает ли MAX",
+                        "Проверь в фоне, работает ли MAX, но не запускай браузер", "В MAX и Telegram есть вход?",
+                        "Не надо проверять вход в MAX", "Проверь вход в MAX, затем отправь ответ",
+                        "Какие разделы доступны в Telegram?", "Проверь вход MAX без инструментов"):
+            self.assertIsNone(learning._web_request(message), message)
+        self.assertEqual(learning._web_request("Проверь вход на demo.xn--p1ai"), ("demo.xn--p1ai", False))
+
+    def test_background_requires_registration_and_never_writes_sections(self):
+        with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, {"LOCALAPPDATA": temp}):
+            root = Path(temp) / "Hermes-TIIT"
+            profile = root / "MaxBrowser"
+            profile.mkdir(parents=True)
+            script = Path(temp) / "max-status.ps1"
+            helper = script.with_name("web_session.py")
+            helper.write_text("# inert test stub", encoding="ascii")
+            options = root / "browser-connections.json"
+            receipt = root / "max-status.json"
+            def query(msg):
+                return learning._web_context(script, *learning._web_request(msg))["context"]
+
+            def save(mode, host="web.max.ru"):
+                options.write_text(json.dumps([{"host": host, "mode": mode}]), encoding="utf-8-sig")
+
+            def fake_probe(root, host, *, sections=None):
+                if sections is not None:
+                    sections.extend(["Чаты", "Настройки", "Чаты", "PRIVATE"])
+                return "active"
+
+            sections = "Какие разделы доступны в MAX?"
+            with patch.object(learning.runpy, "run_path", return_value={"probe": fake_probe}) as load, \
+                    patch.object(learning, "_probe_max", return_value="active") as window:
+                self.assertIn("проверка окна", query(sections))
+                save("manual")
+                self.assertIn("Данных о доступных разделах нет", query(sections))
+                self.assertEqual(window.call_count, 2)
+                window.reset_mock()
+                save("disabled")
+                self.assertIn("отключено", query(sections))
+                receipt.unlink()
+                save("removed")
+                self.assertNotIn("подтверждён по интерфейсу", query(sections))
+                self.assertFalse(receipt.exists())
+                for malformed in ("", "{}", "null", "[", '[{"host":"web.max.ru","mode":"auto"}]',
+                                  '[{"host":"web.max.ru","mode":"disabled","mode":"background"}]',
+                                  '[{"host":"web.max.ru","mode":"manual"},{"host":"web.max.ru","mode":"background"}]'):
+                    options.write_text(malformed, encoding="utf8")
+                    self.assertIn("не подтвердил право", query(sections))
+                self.assertFalse(receipt.exists())
+                window.assert_not_called()
+                load.assert_not_called()
+                save("background")
+                result = query(sections)
+                self.assertIn("Чаты, Настройки", result)
+                self.assertNotIn("PRIVATE", result)
+                self.assertNotIn("Звонки", result)
+                self.assertIn("max-web-session-check", result)
+                self.assertIn("фоновая проверка", result)
+                load.assert_called_once_with(str(helper))
+                data = json.loads(receipt.read_bytes())
+                self.assertEqual(data.pop("source"), "background")
+                self.assertEqual(data.pop("status"), "active")
+                self.assertEqual(list(data), ["checked"])
+                self.assertNotIn("Чаты", query("Проверь вход в MAX"))
+                load.return_value = {"probe": Mock(return_value="busy")}
+                self.assertIn("Данных о доступных разделах нет", query(sections))
+                window.assert_called_once_with(script)
+                self.assertEqual(json.loads(receipt.read_bytes())["source"], "window")
+                profile.rmdir()
+                self.assertIn("не найдена", query(sections))
+                window.assert_called_once()
+                load.return_value = {"probe": Mock(return_value="untrusted")}
+                profile.mkdir()
+                self.assertIn(learning.MAX_RESULTS["unknown"], query(sections))
+                helper.unlink()
+                self.assertIn(learning.MAX_RESULTS["unknown"], query(sections))
+
+    def test_internal_manual_sites_can_coexist_with_explicit_max_background_permission(self):
+        with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, {"LOCALAPPDATA": temp}):
+            root = Path(temp) / "Hermes-TIIT"
+            (root / "MaxBrowser").mkdir(parents=True)
+            script = Path(temp) / "max-status.ps1"
+            script.with_name("web_session.py").write_text("# inert", encoding="ascii")
+            options = root / "browser-connections.json"
+            max_row = {"host": "web.max.ru", "mode": "background"}
+            internal = ("office.local", "files.lan", "portal.internal")
+            probe = Mock(return_value="active")
+            with patch.object(learning.runpy, "run_path", return_value={"probe": probe}):
+                for mode in ("manual", "disabled"):
+                    rows = [max_row] + [{"host": host, "mode": mode} for host in internal]
+                    options.write_text(json.dumps(rows), encoding="utf-8-sig")
+                    result = learning._web_context(script, "web.max.ru", False)
+                    self.assertIn(learning.MAX_RESULTS["active"], result["context"])
+                    for host in internal:
+                        self.assertEqual(learning._web_mode(root, host), mode)
+                        self.assertIsNone(learning._web_request("Проверь вход на " + host))
+                    probe.assert_called_once_with(root, "web.max.ru")
+                    probe.reset_mock()
+                for host in (*internal, "localhost", "office.localhost", "127.0.0.1", "[::1]", "con.local"):
+                    modes = ("background", "removed") if host in internal else ("manual", "disabled", "background")
+                    for mode in modes:
+                        options.write_text(json.dumps([max_row, {"host": host, "mode": mode}]), encoding="utf8")
+                        with self.assertRaises(ValueError):
+                            learning._web_mode(root, "web.max.ru")
+                probe.assert_not_called()
+
+    def test_other_web_services_have_distinct_profiles_and_no_max_fallback(self):
+        with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, {"LOCALAPPDATA": temp}):
+            root = Path(temp) / "Hermes-TIIT"
+            script = Path(temp) / "max-status.ps1"
+            script.with_name("web_session.py").write_text("# inert", encoding="ascii")
+            options = root / "browser-connections.json"
+            probe = Mock(return_value="busy")
+            with patch.object(learning.runpy, "run_path", return_value={"probe": probe}), \
+                    patch.object(learning, "_probe_max") as window:
+                for host in ("web.telegram.org", "web.whatsapp.com", "mail.yandex.ru", "demo.xn--p1ai"):
+                    (root / "WebProfiles" / host).mkdir(parents=True)
+                    target = root / "WebStatus" / (host + ".json")
+                    args = learning._web_request("Проверь вход на " + host)
+                    self.assertEqual(args, (host, False))
+                    self.assertIn("не подтвердил право", learning._web_context(script, *args)["context"])
+                    self.assertFalse(target.exists())
+                    for mode in ("manual", "background"):
+                        options.write_text(json.dumps([{"mode": mode, "host": host}]), encoding="utf8")
+                        result = learning._web_context(script, *args)["context"]
+                        if mode == "background" and host in learning.WEB_HOSTS:
+                            probe.assert_called_once_with(root, host)
+                            self.assertIn("web-" + host.replace(".", "-") + "-check", result)
+                            self.assertEqual(json.loads(target.read_bytes())["status"], "busy")
+                        else:
+                            probe.assert_not_called()
+                        probe.reset_mock()
+                window.assert_not_called()
 
     def test_no_tool_request_only_passes_existing_verification_information(self):
         root, _, _ = self.local_hooks()

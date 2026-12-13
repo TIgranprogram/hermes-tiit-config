@@ -2581,57 +2581,91 @@ $mcpState.Watch.Add_Tick({
 
 $webSitesFile = Join-Path $localAppData 'Hermes-TIIT\web-sites.json'
 $maxStateDirectory = Join-Path $localAppData 'Hermes-TIIT'
+$browserModesFile = Join-Path $maxStateDirectory 'browser-connections.json'
+$webAdapters = [ordered]@{'web.max.ru'='MAX';'web.telegram.org'='Telegram';'web.whatsapp.com'='WhatsApp';'mail.yandex.ru'='Яндекс Почта'}
 
-function Get-PanelMaxStatus {
+function Get-PanelWebStatus([string]$SiteHost) {
     $none = 'Проверки ещё нет.'
     $invalid = 'Результат недоступен. Повторите проверку.'
     try {
         $folder = [IO.DirectoryInfo]::new($maxStateDirectory)
         if (!$folder.Exists) { return $none }
         if ($folder.Attributes -band [IO.FileAttributes]::ReparsePoint) { return $invalid }
-        $file = [IO.FileInfo]::new((Join-Path $folder.FullName 'max-status.json'))
+        $isMax = $SiteHost -ceq 'web.max.ru'
+        if (!$webAdapters.Contains($SiteHost)) { return 'Только ручная отметка входа.' }
+        if ($isMax) {
+            $file = [IO.FileInfo]::new((Join-Path $folder.FullName 'max-status.json'))
+            $profile = [IO.DirectoryInfo]::new((Join-Path $folder.FullName 'MaxBrowser'))
+        } else {
+            foreach ($name in 'WebStatus','WebProfiles') {
+                $directory = [IO.DirectoryInfo]::new((Join-Path $folder.FullName $name))
+                if ($directory.Exists -and ($directory.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return $invalid }
+            }
+            $file = [IO.FileInfo]::new((Join-Path $folder.FullName "WebStatus\$SiteHost.json"))
+            $profile = [IO.DirectoryInfo]::new((Join-Path $folder.FullName "WebProfiles\$SiteHost"))
+        }
         if (!$file.Exists) { return $none }
         if ($file.Length -gt 512 -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return $invalid }
         $raw = [IO.File]::ReadAllText($file.FullName)
         # Validate the UTC timestamp before ConvertFrom-Json can change its type.
         $stamp = [regex]::Match($raw, '"checked"\s*:\s*"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,7})?Z)"')
-        if (!$stamp.Success -or $raw.TrimStart()[0] -ne '{' -or [regex]::Matches($raw, '"\s*:').Count -ne 2) { return $invalid }
+        if (!$stamp.Success -or $raw.TrimStart()[0] -ne '{') { return $invalid }
         $result = ConvertFrom-Json -InputObject $raw -ErrorAction Stop
-        if ($result.status -isnot [string] -or $result.status -cnotin 'active','login','missing','ambiguous','unknown') { return $invalid }
+        if ($result.status -isnot [string] -or $result.status -cnotin 'active','login','missing','ambiguous','unknown','busy','disabled','available','unavailable') { return $invalid }
+        $fields = [regex]::Matches($raw, '"\s*:').Count
+        $source = if ($fields -eq 2 -and $isMax) { 'Окно' }
+            elseif ($fields -eq 3 -and $result.source -is [string]) {
+                switch -CaseSensitive ($result.source) {
+                    'window' { 'Окно' }
+                    'background' { 'Фон' }
+                    'none' { 'Без проверки' }
+                }
+            }
+        if (!$source -or ($source -eq 'Без проверки' -and $result.status -in 'active','available','login')) { return $invalid }
         $checked = [datetimeoffset]::Parse($stamp.Groups[1].Value, [Globalization.CultureInfo]::InvariantCulture)
         $age = [datetimeoffset]::UtcNow - $checked
         if ($age.TotalSeconds -lt 0) { return $invalid }
         $time = $checked.ToLocalTime().ToString('dd.MM HH:mm:ss')
-        $profile = [IO.DirectoryInfo]::new((Join-Path $folder.FullName 'MaxBrowser'))
         if ($profile.Exists -and ($profile.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return $invalid }
         if ($age.TotalMinutes -ge 5 -or ($profile.Exists -and $profile.CreationTimeUtc -gt $checked.UtcDateTime)) {
-            return "$time · Проверка устарела. Повторите её."
+            return "$time · $source · Проверка устарела. Повторите её."
         }
         $detail = switch -CaseSensitive ($result.status) {
             'active' { 'На момент проверки вход подтверждён.' }
-            'login' { 'Требуется вход в окне MAX.' }
-            'missing' { 'Открытая вкладка MAX не найдена.' }
-            'ambiguous' { 'Неоднозначный результат. Оставьте одну вкладку MAX.' }
+            'login' { 'Требуется вход. Откройте сайт.' }
+            'missing' { 'Вкладка или папка профиля не найдена. Откройте сайт.' }
+            'ambiguous' { 'Неоднозначный результат. Оставьте одну вкладку сайта.' }
             'unknown' { 'Не удалось определить, выполнен ли вход.' }
+            'busy' { 'Профиль занят. Закройте его окно и повторите проверку.' }
+            'disabled' { 'Проверка отключена.' }
+            'available' { 'Сайт доступен. Вход не подтверждён.' }
+            'unavailable' { 'Сайт недоступен. Повторите проверку позже.' }
         }
-        return "$time · $detail"
+        return "$time · $source · $detail"
     } catch { return $invalid }
 }
 
-function Open-PanelMaxBrowser {
+function Open-PanelSite {
+    $site = $webChoice.SelectedItem
+    if (!$site -or $site.mode -eq 'disabled') { return }
     try {
+        $modes = Read-PanelBrowserModes
+        if ($modes[$site.domain] -in 'removed','disabled') { Update-PanelWebSites; return }
+        if (!$modes.ContainsKey($site.domain)) { Update-PanelWebSites 'Register' }
+        if (!$webChoice.SelectedItem -or $webChoice.SelectedItem.domain -cne $site.domain) { return }
         . (Join-Path $panelDirectory 'max-browser.ps1')
-        Open-TiitMaxBrowser
-        $maxStatusLabel.Text = Get-PanelMaxStatus
+        Open-TiitMaxBrowser $site.domain
+        Show-PanelWebSelection
     } catch {
-        $panelMessage.Text = 'Не удалось открыть MAX. Проверьте установку Chrome или Edge и доступ к папке профиля.'
-        $panelHints.SetToolTip($panelMessage, $panelMessage.Text)
+        $webNote.Text = if ($_.Exception.Message -eq 'BrowserBusy') { 'Профиль занят фоновой проверкой. Повторите через минуту.' }
+            else { 'Не удалось открыть сайт. Проверьте установку Chrome или Edge и доступ к папке профиля.' }
     }
 }
 
 function Get-PanelWebOrigin([string]$Address) {
     $value = $Address.Trim().ToLowerInvariant()
     if ($value.Length -gt 262 -or $value -cnotmatch '\Ahttps://(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,61}[a-z0-9]/?\z') { return }
+    if ($value -match '\Ahttps://(?:con|prn|aux|nul|com\d|lpt\d)\.' -or $value -match '\.localhost/?$') { return }
     $uri = [uri]$value
     if ($uri.HostNameType -eq 'Dns' -and !$uri.IsLoopback -and $uri.Host.Length -le 253) {
         return 'https://' + $uri.Host
@@ -2663,6 +2697,46 @@ function Read-PanelWebSites {
     }
 }
 
+function Read-PanelBrowserModes {
+    $modes = @{}
+    $directory = [IO.DirectoryInfo]::new($maxStateDirectory)
+    if (!$directory.Exists) { return $modes }
+    if ($directory.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Invalid folder.' }
+    if ([IO.File]::Exists($browserModesFile)) {
+        $file = Get-Item -LiteralPath $browserModesFile -Force -ErrorAction Stop
+        if ($file.Length -gt 131072 -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Invalid registry.' }
+        $raw = [IO.File]::ReadAllText($browserModesFile).Trim()
+        if (!$raw.StartsWith('[') -or !$raw.EndsWith(']')) { throw 'Invalid registry.' }
+        foreach ($row in (ConvertFrom-Json -InputObject $raw -ErrorAction Stop)) {
+            if ($row.host -isnot [string] -or (Get-PanelWebOrigin ('https://' + $row.host)) -cne ('https://' + $row.host) -or
+                $modes.ContainsKey($row.host) -or $row.mode -isnot [string] -or
+                $row.mode -cnotin 'disabled','removed','manual','background' -or
+                ($row.mode -ceq 'removed' -and $row.host -cne 'web.max.ru') -or
+                ($row.mode -ceq 'background' -and !$webAdapters.Contains($row.host))) { throw 'Invalid mode.' }
+            $modes[$row.host] = $row.mode
+        }
+        if ([regex]::Matches($raw, '"\s*:').Count -ne 2 * $modes.Count) { throw 'Invalid registry fields.' }
+    } elseif ([IO.Directory]::Exists($browserModesFile)) { throw 'Invalid registry.' }
+    $legacy = [IO.DirectoryInfo]::new((Join-Path $maxStateDirectory 'MaxBrowser'))
+    if (!$modes.ContainsKey('web.max.ru') -and $legacy.Exists -and !($legacy.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        $modes['web.max.ru'] = 'manual'
+    }
+    return $modes
+}
+
+function Save-PanelWebList([string]$Path, [array]$Items) {
+    $json = ConvertTo-Json -InputObject $Items -Compress
+    if ($json.Length -gt 131072) { throw 'List too long.' }
+    $folder = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($Path))
+    if ($folder.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Invalid folder.' }
+    $tmp = Join-Path $folder.FullName ([IO.Path]::GetRandomFileName())
+    try {
+        [IO.File]::WriteAllText($tmp, $json, $utf8)
+        if ([IO.File]::Exists($Path)) { [IO.File]::Replace($tmp, $Path, [NullString]::Value) }
+        else { [IO.File]::Move($tmp, $Path) }
+    } finally { if ([IO.File]::Exists($tmp)) { [IO.File]::Delete($tmp) } }
+}
+
 function Update-PanelWebSites([string]$Operation = 'List') {
     $target = $webChoice.SelectedItem.origin
     if ($Operation -eq 'Add') {
@@ -2674,84 +2748,194 @@ function Update-PanelWebSites([string]$Operation = 'List') {
     } elseif ($Operation -ne 'List' -and !$target) { return }
     try {
         $sites = @(Read-PanelWebSites)
+        $modes = Read-PanelBrowserModes
         if ($Operation -ne 'List') {
+            $domain = $target.Substring(8)
             $existing = $sites | Where-Object { $_.origin -ceq $target }
-            if ($Operation -eq 'Add' -and !$existing) {
-                $sites += [pscustomobject]@{origin=$target;verified=''}
-            } elseif ($Operation -eq 'Delete') {
-                $sites = @($sites | Where-Object { $_.origin -cne $target })
-            } elseif ($Operation -eq 'Mark' -and $existing) {
-                $existing.verified = if ($webChoice.SelectedItem.verified) { '' } else { [DateTime]::UtcNow.ToString('o') }
+            $previous = $modes[$domain]
+            if ($Operation -ne 'Add' -and ($previous -eq 'removed' -or (!$existing -and !$previous))) { throw 'Missing site.' }
+            switch ($Operation) {
+                'Delete' {
+                    if ($domain -ceq 'web.max.ru') { $modes[$domain] = 'removed' }
+                    else { $modes.Remove($domain) }
+                    $sites = @($sites | Where-Object { $_.origin -cne $target })
+                }
+                'Add' {
+                    if (!$existing) { $sites += [pscustomobject]@{origin=$target;verified=''} }
+                    if (!$previous -or $previous -eq 'removed') { $modes[$domain] = 'manual' }
+                }
+                'Register' { if (!$previous) { $modes[$domain] = 'manual' } }
+                'Mark' {
+                    if ($domain -ceq 'web.max.ru' -or $previous -eq 'disabled') { throw 'Invalid mark.' }
+                    if (!$existing) {
+                        $existing = [pscustomobject]@{origin=$target;verified=''}
+                        $sites += $existing
+                    }
+                    $existing.verified = if ($webChoice.SelectedItem.verified) { '' } else { [DateTime]::UtcNow.ToString('o') }
+                }
+                'Background' {
+                    if (!$webAdapters.Contains($domain) -or $previous -eq 'disabled') { throw 'Invalid mode.' }
+                    $modes[$domain] = 'background'
+                }
+                'Manual' { $modes[$domain] = 'manual' }
+                'Disable' { $modes[$domain] = 'disabled' }
+                default { throw 'Invalid operation.' }
             }
-            $json = ConvertTo-Json -InputObject $sites -Compress
-            if ($json.Length -gt 131072) { throw 'List too long.' }
-            $folder = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($webSitesFile))
-            if ($folder.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Invalid folder.' }
-            $tmp = Join-Path $folder.FullName ([IO.Path]::GetRandomFileName())
-            try {
-                [IO.File]::WriteAllText($tmp, $json, $utf8)
-                if ([IO.File]::Exists($webSitesFile)) { [IO.File]::Replace($tmp, $webSitesFile, [NullString]::Value) }
-                else { [IO.File]::Move($tmp, $webSitesFile) }
-            } finally { if ([IO.File]::Exists($tmp)) { [IO.File]::Delete($tmp) } }
-            if ($Operation -eq 'Add') { $webAddress.Clear() }
+            # Revoke before removing the site. Never restore lost background rights on an error.
+            if ($Operation -ne 'Mark') {
+                $rows = @(foreach ($key in ($modes.Keys | Sort-Object)) { [pscustomobject]@{host=$key;mode=$modes[$key]} })
+                Save-PanelWebList $browserModesFile $rows
+            }
+            if ($Operation -in 'Add','Mark','Delete') { Save-PanelWebList $webSitesFile $sites }
+            if ($Operation -eq 'Add') { $webAddress.Text = '' }
         }
         $webChoice.Items.Clear()
         $index = 0
-        foreach ($site in $sites) {
-            $i = $webChoice.Items.Add($site)
+        $seen = @{}
+        foreach ($site in ($sites + @(foreach ($key in ($modes.Keys | Sort-Object)) { [pscustomobject]@{origin=('https://' + $key);verified=''} }))) {
+            $domain = $site.origin.Substring(8)
+            if ($seen[$domain] -or $modes[$domain] -eq 'removed') { continue }
+            $seen[$domain] = $true
+            $mode = if ($modes[$domain]) { $modes[$domain] } else { 'manual' }
+            $label = if ($webAdapters.Contains($domain)) { $webAdapters[$domain] + ' · ' + $domain } else { $domain }
+            if ($mode -eq 'disabled') { $label += ' · отключено' }
+            $i = $webChoice.Items.Add([pscustomobject]@{origin=$site.origin;domain=$domain;verified=$site.verified;mode=$mode;label=$label})
             if ($site.origin -ceq $target) { $index = $i }
         }
-        if ($sites.Count) { $webChoice.SelectedIndex = $index }
+        if ($webChoice.Items.Count) { $webChoice.SelectedIndex = $index }
         else { Show-PanelWebSelection }
-        if ($Operation -eq 'Delete') { $webNote.Text = 'Запись удалена с этого ПК. Для выхода из аккаунта откройте сайт в браузере.' }
+        if ($Operation -eq 'Delete') { $webNote.Text = 'Запись удалена. Профиль браузера сохранён. Для выхода из аккаунта откройте сайт.' }
     } catch {
         $webChoice.Items.Clear()
         Show-PanelWebSelection
-        $webNote.Text = 'Список сайтов недоступен. Проверьте локальный файл web-sites.json и права доступа.'
+        $webNote.Text = 'Настройки недоступны. Проверьте web-sites.json, browser-connections.json и права на файлы.'
     }
+}
+
+function Get-PanelWebRequest([string]$Domain) {
+    if ($Domain -ceq 'web.max.ru') { return 'Проверь вход в MAX' }
+    return 'Проверь вход на ' + $Domain
+}
+
+function Update-PanelWebStatus {
+    $site = $webChoice.SelectedItem
+    $webStatus.Text = if (!$site) { 'Выберите сервис или введите HTTPS-адрес и нажмите «Добавить».' }
+        elseif ($site.mode -eq 'disabled') { 'Подключение отключено. Сеанс в браузере сохранён.' }
+        elseif ($webAdapters.Contains($site.domain) -and ($site.mode -eq 'background' -or $site.domain -ceq 'web.max.ru')) {
+            Get-PanelWebStatus $site.domain
+        } elseif ($site.verified) {
+            'Вы отметили вход {0}. Сеанс мог завершиться.' -f ([datetimeoffset]::Parse($site.verified).ToLocalTime().ToString('dd.MM.yyyy HH:mm'))
+        } else { 'Ручной режим. Отметки входа пока нет.' }
 }
 
 function Show-PanelWebSelection {
     $site = $webChoice.SelectedItem
-    $webOpen.Enabled = $webMark.Enabled = $webCopy.Enabled = $webDelete.Enabled = [bool]$site
-    $webMark.Text = if ($site.verified) { 'Снять отметку' } else { 'Отметить вход' }
-    $webNote.Text = if (!$site) {
-        'Добавьте адрес HTTPS. Список хранится только на этом ПК. Для MAX используйте отдельное окно выше.'
-    } elseif ($site.origin -ceq 'https://web.max.ru') {
-        $webMark.Enabled = $false
-        $webMark.Text = 'Автопроверка'
-        'Вход проверяет Hermes. Результат показан в карточке MAX выше. Удаление записи сохранит отдельный профиль браузера.'
-    } elseif ($site.verified) {
-        'Вы отметили вход {0}. Сеанс мог завершиться. Разрешите Hermes работать в этом же окне через computer_use.' -f ([datetimeoffset]::Parse($site.verified).ToLocalTime().ToString('dd.MM.yyyy HH:mm'))
-    } else {
-        'Откройте сайт в браузере, войдите по QR или другим способом и отметьте вход. Пароли и QR сюда не вводите.'
-    }
+    $enabled = $site -and $site.mode -ne 'disabled'
+    $supported = $site -and $webAdapters.Contains($site.domain)
+    $isMax = $site -and $site.domain -ceq 'web.max.ru'
+    $webOpen.Enabled = $enabled
+    $webBackground.Enabled = $enabled -and $supported
+    $webBackground.Checked = $enabled -and $site.mode -eq 'background'
+    $webToggle.Enabled = $webDelete.Enabled = [bool]$site
+    $webToggle.Text = if ($site.mode -eq 'disabled') { 'Включить' } else { 'Отключить' }
+    $webCopy.Enabled = $enabled -and (!$supported -or $isMax -or $webBackground.Checked)
+    $webCopy.Text = if ($site -and !$supported) { 'Скопировать адрес' } else { 'Скопировать запрос' }
+    $webMark.Text = if ($site.verified -and !$isMax) { 'Снять отметку' } else { 'Отметить вход' }
+    $webMark.Enabled = $enabled -and !$isMax -and !$webBackground.Checked
+    $webOpen.Text = if ($isMax) { 'Открыть MAX' } else { 'Открыть сайт' }
+    $webNote.Text = if (!$site) { 'Каждый сайт открывается в отдельном профиле. Первый вход выполняете вы.' }
+        elseif (!$enabled) { 'После включения сайт будет доступен только в видимом окне.' }
+        elseif (!$supported -and $site.verified) { 'Автопроверка не поддерживается. Для работы с этим сайтом откройте его в отдельном окне.' }
+        elseif (!$supported) { 'Для этого сайта нет автоматической проверки. Войдите в отдельном окне и отметьте вход вручную.' }
+        elseif ($webBackground.Checked) { 'После входа закройте окно сайта. Скопируйте запрос и вставьте его в чат Hermes.' }
+        elseif ($isMax) { 'Если появится QR-код, войдите с телефона. Для проверки без фона оставьте MAX открытым в отдельном окне.' }
+        else { 'Войдите вручную. Для проверки через чат разрешите фоновую проверку и закройте окно сайта.' }
+    $webProcedure.Text = if ($isMax) { 'Процедура · max-web-session-check' }
+        elseif ($supported) { 'Шаблон навыка · web-' + $site.domain.Replace('.', '-') + '-check' }
+        else { '' }
+    $panelHints.SetToolTip($webCopy, $(if ($supported) { Get-PanelWebRequest $site.domain } else { 'Скопировать адрес сайта.' }))
+    Update-PanelWebStatus
 }
 
-$connectionsLayout = New-PanelGrid @(-100) @(142, 10, 99, 10, 195, 10, 109, 10, 252)
+$connectionsLayout = New-PanelGrid @(-100) @(370, 10, 99, 10, 195, 10, 109)
 $connectionsLayout.Dock = 'Top'
-$connectionsLayout.Height = 837
-$maxCard = New-PanelCard 'maxCard' @(214, 14, -100) @(32, 46, -100)
-$maxTitle = New-PanelLabel 'MAX Web' -Heading
-$maxCard.Controls.Add($maxTitle, 0, 0)
-$maxCard.SetColumnSpan($maxTitle, 3)
-$maxOpenButton = New-PanelButton 'Открыть MAX' { Open-PanelMaxBrowser }
-$maxOpenButton.Name = 'openMaxButton'
-$maxCard.Controls.Add($maxOpenButton, 0, 1)
-$maxStatusLabel = New-PanelLabel ''
-$maxStatusLabel.Name = 'maxStatus'
-$maxCard.Controls.Add($maxStatusLabel, 2, 1)
-$maxInstructions = New-PanelLabel 'Если появится QR-код, войдите с телефона. Оставьте вкладку MAX активной в отдельном окне. В чате Hermes попросите «Проверь вход в MAX».'
-$maxCard.Controls.Add($maxInstructions, 0, 2)
-$maxCard.SetColumnSpan($maxInstructions, 3)
-$connectionsLayout.Controls.Add($maxCard, 0, 0)
+$connectionsLayout.Height = 803
+$webCard = New-PanelCard 'webSitesCard' @(-100, 10, 164) @(34, 44, 46, 45, 44, 46, 32, -100)
+$webTitle = New-PanelLabel 'Сайты на этом ПК' -Heading
+$webAddress = New-PanelChoice
+$webAddress.AccessibleName = 'Новый сайт или HTTPS-адрес'
+$webAddress.MaxLength = 2048
+foreach ($domain in $webAdapters.Keys) { [void]$webAddress.Items.Add('https://' + $domain) }
+$webAddress.DropDownWidth = 340
+$panelHints.SetToolTip($webAddress, 'Выберите сервис из списка или введите адрес HTTPS без пути и параметров.')
+$webAdd = New-PanelButton 'Добавить' { Update-PanelWebSites 'Add' }
+$webChoice = New-PanelChoice
+$webChoice.AccessibleName = 'Мои подключения'
+$webChoice.DropDownStyle = 'DropDownList'
+$webChoice.DisplayMember = 'label'
+$webChoice.DropDownWidth = 400
+$webChoice.Add_SelectedIndexChanged({ Show-PanelWebSelection })
+$webOpen = New-PanelButton 'Открыть сайт' { Open-PanelSite } -Primary
+$webBackground = New-Object Windows.Forms.CheckBox
+$webBackground.Dock = 'Fill'
+$webBackground.Text = 'Фоновая проверка по запросу в чате'
+$webBackground.Add_Click({
+    if ($webBackground.Checked) { Update-PanelWebSites 'Background' } else { Update-PanelWebSites 'Manual' }
+})
+$panelHints.SetToolTip($webBackground, 'Только для выбранного сайта. Hermes сможет проверить признаки входа в отдельном профиле при закрытом окне по вашей просьбе.')
+$webToggle = New-PanelButton 'Отключить' {
+    if ($webChoice.SelectedItem.mode -eq 'disabled') { Update-PanelWebSites 'Manual' } else { Update-PanelWebSites 'Disable' }
+}
+$webMark = New-PanelButton 'Отметить вход' { Update-PanelWebSites 'Mark' }
+$webDelete = New-PanelButton 'Удалить из списка' { Update-PanelWebSites 'Delete' }
+$panelHints.SetToolTip($webDelete, 'Удалить запись и разрешение. Профиль браузера и вход сохранятся.')
+$webCopy = New-PanelButton 'Скопировать запрос' {
+    $site = $webChoice.SelectedItem
+    if (!$site -or $site.mode -eq 'disabled') { return }
+    $copyText = if ($webAdapters.Contains($site.domain)) { Get-PanelWebRequest $site.domain } else { Get-PanelWebOrigin $site.origin }
+    if (!$copyText) { return }
+    try {
+        [Windows.Forms.Clipboard]::SetText($copyText)
+        $webNote.Text = if ($webAdapters.Contains($site.domain)) { "Вставьте в чат Hermes «$copyText»." } else { 'Адрес скопирован.' }
+    } catch { $webNote.Text = 'Буфер обмена занят. Попробуйте ещё раз.' }
+}
+$webActions = New-PanelGrid @(-50, 8, -50) @(-100)
+$webActions.Controls.Add($webMark, 0, 0)
+$webActions.Controls.Add($webToggle, 2, 0)
+$webNote = New-PanelLabel ''
+$webProcedure = New-PanelLabel ''
+$webStatus = New-PanelLabel ''
+$webStatus.Name = 'webSessionStatus'
+$webStatus.ForeColor = [Drawing.Color]::FromArgb(32,56,93)
+$webStatus.BackColor = [Drawing.Color]::FromArgb(235,242,253)
+$webStatus.Padding = [Windows.Forms.Padding]::new(8, 0, 8, 0)
+$webCard.Controls.Add($webTitle, 0, 0)
+$siteInputs = New-PanelGrid @(95, -100) @(44, 46)
+$siteInputs.Controls.Add((New-PanelLabel 'Новый сайт'), 0, 0)
+$siteInputs.Controls.Add($webAddress, 1, 0)
+$siteInputs.Controls.Add((New-PanelLabel 'Мои сайты'), 0, 1)
+$siteInputs.Controls.Add($webChoice, 1, 1)
+$webCard.Controls.Add($siteInputs, 0, 1)
+$webCard.SetRowSpan($siteInputs, 2)
+$webCard.Controls.Add($webAdd, 2, 1)
+$webCard.Controls.Add($webOpen, 2, 2)
+$webCard.Controls.Add($webBackground, 0, 3)
+$webCard.Controls.Add($webCopy, 2, 3)
+$webCard.Controls.Add($webStatus, 0, 4)
+$webCard.Controls.Add($webNote, 0, 5)
+$webCard.Controls.Add($webProcedure, 0, 6)
+$webCard.Controls.Add($webActions, 0, 7)
+$webCard.Controls.Add($webDelete, 2, 7)
+foreach ($line in $webTitle,$webStatus,$webNote,$webProcedure) { $webCard.SetColumnSpan($line, 3) }
+$connectionsLayout.Controls.Add($webCard, 0, 0)
 $maxWatch = New-Object Windows.Forms.Timer
 $maxWatch.Interval = 3000
-$maxWatch.Add_Tick({ $maxStatusLabel.Text = Get-PanelMaxStatus })
+$maxWatch.Add_Tick({ Update-PanelWebStatus })
 $pageTools.Add_VisibleChanged({
     $maxWatch.Enabled = $pageTools.Visible
-    if ($pageTools.Visible) { $maxStatusLabel.Text = Get-PanelMaxStatus }
+    if ($pageTools.Visible) { Update-PanelWebSites }
 })
+
 $connectionCards = @(
     @{ Name = 'gatewayCard'; Title = 'Мессенджеры'; Button = 'Настроить мессенджеры'; Action = 'Gateway';
         Text = 'Подключите Telegram и другие мессенджеры к профилю Hermes.' }
@@ -2813,54 +2997,10 @@ for ($i = 0; $i -lt $connectionCards.Count; $i++) {
     }
     $connectionsLayout.Controls.Add($card, 0, (2 + 2 * $i))
 }
-$webCard = New-PanelCard 'webSitesCard' @(-100, 10, 170) @(32, 42, 42, 45, -100)
-$webTitle = New-PanelLabel 'Сайты в браузере на этом ПК' -Heading
-$webCard.Controls.Add($webTitle, 0, 0)
-$webCard.SetColumnSpan($webTitle, 3)
-$webAddress = New-Object Windows.Forms.TextBox
-$webAddress.AccessibleName = 'Новый адрес сайта HTTPS'
-$webAddress.Anchor = 'Left, Right'
-$webAddress.MaxLength = 2048
-$webAdd = New-PanelButton 'Добавить сайт' { Update-PanelWebSites 'Add' }
-$webChoice = New-PanelChoice
-$webChoice.AccessibleName = 'Сайты на этом ПК'
-$webChoice.DropDownStyle = 'DropDownList'
-$webChoice.DisplayMember = 'origin'
-$webChoice.Add_SelectedIndexChanged({ Show-PanelWebSelection })
-$webOpen = New-PanelButton 'Открыть сайт' {
-    $origin = Get-PanelWebOrigin $webChoice.SelectedItem.origin
-    if (!$origin) { return }
-    if ($origin -ceq 'https://web.max.ru') { Open-PanelMaxBrowser; return }
-    try { Start-Process -FilePath $origin -ErrorAction Stop }
-    catch { $webNote.Text = 'Не удалось открыть браузер по умолчанию.' }
-}
-$webMark = New-PanelButton 'Отметить вход' { Update-PanelWebSites 'Mark' }
-$webDelete = New-PanelButton 'Удалить из списка' { Update-PanelWebSites 'Delete' }
-$webCopy = New-PanelButton 'Скопировать адрес' {
-    $origin = Get-PanelWebOrigin $webChoice.SelectedItem.origin
-    if (!$origin) { return }
-    try {
-        [Windows.Forms.Clipboard]::SetText($origin)
-        $webNote.Text = 'Адрес скопирован. Вставьте его в чат. Для работы в этом же окне дайте разрешение на computer_use.'
-    } catch { $webNote.Text = 'Буфер обмена занят. Попробуйте ещё раз.' }
-}
-$panelHints.SetToolTip($webCopy, 'Скопировать только адрес сайта. Вход в другом браузере не переносится.')
-$panelHints.SetToolTip($webDelete, 'Удалить локальную запись. Вы останетесь в аккаунте на сайте.')
-$webActions = New-PanelGrid @(-50, 8, -50) @(-100)
-$webActions.Controls.Add($webMark, 0, 0)
-$webActions.Controls.Add($webCopy, 2, 0)
-$webNote = New-PanelLabel ''
-$webCard.Controls.Add($webAddress, 0, 1)
-$webCard.Controls.Add($webAdd, 2, 1)
-$webCard.Controls.Add($webChoice, 0, 2)
-$webCard.Controls.Add($webOpen, 2, 2)
-$webCard.Controls.Add($webActions, 0, 3)
-$webCard.Controls.Add($webDelete, 2, 3)
-$webCard.Controls.Add($webNote, 0, 4)
-$webCard.SetColumnSpan($webNote, 3)
-$connectionsLayout.Controls.Add($webCard, 0, 8)
+
 $pageTools.Controls.Add($connectionsLayout)
 Update-PanelWebSites
+if (!$webChoice.Items.Count) { $webAddress.SelectedIndex = 0 }
 if ($skillsPanelAvailable) {
     . $skillsPanelPath
 } else {

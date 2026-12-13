@@ -128,7 +128,7 @@ function Get-TiitUpdatePaths {
     @('SOUL.md', 'config.yaml', 'distribution.yaml', '.env.EXAMPLE', 'skills\project-start',
         'plugins\tiit-learning\__init__.py', 'plugins\tiit-learning\plugin.yaml',
         '.tiit-experience-launch.json', '.tiit-learning-active', 'plugins\tiit-learning\check_history.py',
-        'plugins\tiit-learning\max-status.ps1')
+        'plugins\tiit-learning\max-status.ps1', 'plugins\tiit-learning\web_session.py')
 }
 
 function Get-TiitUpdateEntry([string]$Path) {
@@ -230,7 +230,8 @@ function Read-TiitUpdateJournal([string]$Journal, [string]$Profile) {
     # New rollback slots are append-only. A legacy journal owns only its prefix.
     $expectedCount = if ($null -eq $data.layout) { 9 }
         elseif ($data.layout -ceq 'history-v1') { 10 }
-        elseif ($data.layout -ceq 'max-v1') { @(Get-TiitUpdatePaths).Count }
+        elseif ($data.layout -ceq 'max-v1') { 11 }
+        elseif ($data.layout -ceq 'web-v1') { @(Get-TiitUpdatePaths).Count }
         else { -1 }
     if ($data.token -cnotmatch '^[a-f0-9]{32}$' -or
         $data.files -isnot [array] -or $data.files.Count -ne $expectedCount -or
@@ -320,7 +321,7 @@ function New-TiitUpdateSnapshot([string]$Profile, [string]$Journal) {
             }
             $fingerprint
         })
-        $receipt = @{ owner = Get-TiitProfileUpdateKey $PSScriptRoot; token = $token; files = $files; layout = 'max-v1' }
+        $receipt = @{ owner = Get-TiitProfileUpdateKey $PSScriptRoot; token = $token; files = $files; layout = 'web-v1' }
         [IO.File]::WriteAllText((Join-Path $staging 'receipt.json'), ($receipt | ConvertTo-Json -Compress))
         [IO.File]::Open($anchor, 'CreateNew', 'Write', 'None').Dispose()
         [IO.Directory]::Move($staging, $Journal)
