@@ -445,7 +445,8 @@ $experienceState = @{
     Queued = $false
 }
 $studyState = @{ Process = $null; Watch = $null }
-$auditState = @{ Process = $null; Watch = $null }
+$auditState = @{ Process = $null; Watch = $null; Action = '' }
+$transferState = @{ Busy = $false }
 $accountState = @{
     Auth = @{ nous = 'Pending'; 'openai-codex' = 'Pending' }
     Selection = $null
@@ -510,6 +511,23 @@ function Start-PanelChange([string[]]$Arguments, [string]$WorkingDirectory, [str
         }
     }.GetNewClosure())
     $watch.Start()
+}
+
+function Start-PanelSkillOpen([ValidateSet('OpenSkillFolder', 'OpenSkillFile')][string]$Action, [string]$SkillId) {
+    $command = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $setupScriptPath,
+        '-Action', $Action, '-SkillId', $SkillId)
+    $startInfo = [Diagnostics.ProcessStartInfo]::new()
+    $startInfo.FileName = Get-PanelPowerShellPath
+    $startInfo.Arguments = ConvertTo-PanelCommandLine $command
+    $startInfo.WorkingDirectory = $panelDirectory
+    $startInfo.UseShellExecute = $false
+    $startInfo.CreateNoWindow = $true
+    $startInfo.RedirectStandardOutput = $true
+    $startInfo.RedirectStandardError = $true
+    $process = [Diagnostics.Process]::Start($startInfo)
+    [void]$process.StandardOutput.ReadToEndAsync()
+    [void]$process.StandardError.ReadToEndAsync()
+    return $process
 }
 
 function Get-PanelPowerShellPath {
@@ -614,16 +632,20 @@ function Resume-PanelWork {
 }
 
 function Start-PanelAction([string]$Action, [string[]]$Options = @(), [switch]$Yolo) {
+    if ($transferState.Busy) { return }
     Stop-PanelWork
+    $fromHistory = $Action -eq 'StudyProject' -and '-ForceStudy' -in $Options
+    $libraryAction = $Action -in 'AuditSkills', 'LibraryChat'
+    if ($libraryAction) { $unattended.Checked = $false }
     try {
         if ($prepareState.Process) { throw 'Дождитесь завершения подготовки Hermes TIIT.' }
         if ($updateState.Running) { throw 'Дождитесь завершения обновления пульта и профиля Hermes.' }
-        if (!$panelEnvironment.HermesAvailable -and $Action -notin 'StudyProject', 'AuditSkills') {
+        if (!$panelEnvironment.HermesAvailable -and $Action -ne 'StudyProject' -and !$libraryAction) {
             throw 'Сначала нажмите «Подготовить Hermes TIIT».'
         }
-        if ($updateState.RestartRequired -and $Action -in 'StudyProject', 'AuditSkills') {
+        if ($updateState.RestartRequired -and ($Action -eq 'StudyProject' -or $libraryAction)) {
             $reason = 'После обновления требуется перезапуск пульта.'
-            if ($Action -eq 'AuditSkills') { Show-PanelDestination 'Restart' $reason }
+            if ($libraryAction -or $fromHistory) { Show-PanelDestination 'Restart' $reason }
             else {
                 Set-PanelActionLink $studyIssueLink 'Restart' $reason
                 $studyFeedback.Text = $reason
@@ -631,11 +653,11 @@ function Start-PanelAction([string]$Action, [string[]]$Options = @(), [switch]$Y
             return
         }
         if ($accountList.Process -and $accountList.Action -in 'Prefer', 'Rename', 'Remove') { throw 'Дождитесь сохранения изменений аккаунта.' }
-        if ($Action -in 'Tools', 'Connect', 'Model', 'Chat', 'StudyProject', 'AuditSkills' -and $pendingChange.Running) {
+        if ($Action -in 'Tools', 'Connect', 'Model', 'Chat', 'StudyProject', 'AuditSkills', 'LibraryChat' -and $pendingChange.Running) {
             throw 'Дождитесь сохранения предыдущей настройки.'
         }
-        if ($Action -in 'Chat', 'StudyProject', 'AuditSkills' -and $accountState.Flow) { throw 'Сначала завершите настройку аккаунта.' }
-        if ($Action -in 'StudyProject', 'AuditSkills' -and ($studyState.Process -or $auditState.Process)) { return }
+        if ($Action -in 'Chat', 'StudyProject', 'AuditSkills', 'LibraryChat' -and $accountState.Flow) { throw 'Сначала завершите настройку аккаунта.' }
+        if (($Action -eq 'StudyProject' -or $libraryAction) -and ($studyState.Process -or $auditState.Process)) { return }
         $workingDirectory = $panelDirectory
         $launchArguments = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $setupScriptPath)
         $launchArguments += @('-Action', $Action) + $Options
@@ -655,10 +677,10 @@ function Start-PanelAction([string]$Action, [string[]]$Options = @(), [switch]$Y
             $workingDirectory = $project.FullName
             if ($Action -eq 'StudyProject') { $launchArguments += @('-ProjectDirectory', $workingDirectory) }
         }
-        if ($Action -in 'StudyProject', 'AuditSkills') {
+        if ($Action -eq 'StudyProject' -or $libraryAction) {
             $problem = Get-PanelChatProblem
             if ($problem) {
-                if ($Action -eq 'AuditSkills') { Show-PanelDestination $problem.Destination $problem.Reason }
+                if ($libraryAction -or $fromHistory) { Show-PanelDestination $problem.Destination $problem.Reason }
                 else {
                     $studyFeedback.Text = $problem.Reason
                     Set-PanelActionLink $studyIssueLink $problem.Destination $problem.Reason
@@ -666,7 +688,7 @@ function Start-PanelAction([string]$Action, [string[]]$Options = @(), [switch]$Y
                 return
             }
         }
-        if ($Action -in 'Chat', 'StudyProject', 'AuditSkills') {
+        if ($Action -in 'Chat', 'StudyProject', 'AuditSkills', 'LibraryChat') {
             $id = $modelId.Text.Trim()
             if ($providerPicker.SelectedItem.NativeOnly) {
                 if ($accountState.Selection.Provider -cne $providerPicker.SelectedItem.Value -or
@@ -685,7 +707,7 @@ function Start-PanelAction([string]$Action, [string[]]$Options = @(), [switch]$Y
             }
 
             if ($Action -eq 'Chat' -and $Yolo) { $launchArguments += '-Yolo' }
-            if ($Action -ne 'AuditSkills') { Remember-Project $workingDirectory }
+            if (!$libraryAction) { Remember-Project $workingDirectory }
         }
 
         $executable = Get-PanelPowerShellPath
@@ -701,7 +723,11 @@ function Start-PanelAction([string]$Action, [string[]]$Options = @(), [switch]$Y
             $previousMode = $env:HERMES_YOLO_MODE
             try {
                 $env:HERMES_YOLO_MODE = '0'
-                [Diagnostics.Process]::Start($workInfo).Dispose()
+                for ($i = $workState.Chats.Count - 1; $i -ge 0; $i--) {
+                    $earlierChat = $workState.Chats[$i]
+                    if ($earlierChat.HasExited) { $workState.Chats.RemoveAt($i); $earlierChat.Dispose() }
+                }
+                $workState.Chats.Add([Diagnostics.Process]::Start($workInfo))
             } finally { $env:HERMES_YOLO_MODE = $previousMode }
             $workMessage.Text = if ($Yolo) { 'Чат запущен без подтверждений. Перейдите в терминал.' }
                 else { 'Чат запущен с подтверждениями. Перейдите в терминал.' }
@@ -728,7 +754,7 @@ function Start-PanelAction([string]$Action, [string[]]$Options = @(), [switch]$Y
             $panelHints.SetToolTip($panelMessage, $panelMessage.Text)
             Update-AccountControls
             $studyState.Watch.Start()
-        } elseif ($Action -eq 'AuditSkills') {
+        } elseif ($libraryAction) {
             $auditInfo = New-Object Diagnostics.ProcessStartInfo
             $auditInfo.FileName = $executable
             $auditInfo.Arguments = $commandLine
@@ -739,7 +765,9 @@ function Start-PanelAction([string]$Action, [string[]]$Options = @(), [switch]$Y
                 $env:HERMES_YOLO_MODE = '0'
                 $auditState.Process = [Diagnostics.Process]::Start($auditInfo)
             } finally { $env:HERMES_YOLO_MODE = $previousMode }
-            $panelMessage.Text = 'Проверка навыков запущена в Hermes.'
+            $auditState.Action = $Action
+            $panelMessage.Text = if ($Action -eq 'LibraryChat') { 'Чат о навыках запущен в Hermes.' }
+                else { 'Проверка навыков запущена в Hermes.' }
             $panelHints.SetToolTip($panelMessage, $panelMessage.Text)
             Update-AccountControls
             $auditState.Watch.Start()
@@ -751,9 +779,10 @@ function Start-PanelAction([string]$Action, [string[]]$Options = @(), [switch]$Y
         if ($Action -eq 'StudyProject') {
             $studyFeedback.Text = $_.Exception.Message
             Set-PanelActionLink $studyIssueLink '' ''
+            if ($fromHistory) { $panelMessage.Text = $_.Exception.Message }
             return
         }
-        if ($Action -eq 'AuditSkills') {
+        if ($libraryAction) {
             $panelMessage.Text = $_.Exception.Message
             $panelHints.SetToolTip($panelMessage, $panelMessage.Text)
             return
@@ -763,6 +792,7 @@ function Start-PanelAction([string]$Action, [string[]]$Options = @(), [switch]$Y
 }
 
 function Start-PanelUpdate([switch]$Startup) {
+    if ($transferState.Busy) { return }
     if ($prepareState.Process) { return }
     if ($studyState.Process -or $auditState.Process) {
         $panelMessage.Text = 'Завершите сеанс Hermes перед обновлением.'
@@ -881,6 +911,7 @@ function Set-PanelExperienceSchedule([bool]$Succeeded) {
 }
 
 function Invoke-PanelExperienceTick {
+    if ($transferState.Busy) { return }
     if ($pageState.Visible) { Update-ExperienceArchiveControl }
     if (!$panelEnvironment.HermesAvailable -or $prepareState.Process -or $updateState.Running -or
         $updateState.RestartRequired -or $experienceState.Running -or $studyState.Process -or
@@ -893,6 +924,7 @@ function Invoke-PanelExperienceTick {
 }
 
 function Start-ExperienceSync([switch]$Automatic) {
+    if ($transferState.Busy) { return }
     if ($prepareState.Process) { return }
     if ($accountList.Process -and $accountList.Action -in 'Prefer', 'Rename', 'Remove') { return }
     if ($updateState.Running) {
@@ -1190,6 +1222,7 @@ function Show-PanelAccountList {
 }
 
 function Request-PanelAccounts([ValidateSet('List', 'Prefer', 'Rename', 'Remove')][string]$Action = 'List', $Target, [string]$Label) {
+    if ($transferState.Busy) { return }
     $provider = [string]$providerPicker.SelectedItem.Value
     if ($provider -cnotin 'nous', 'openai-codex', 'openrouter', 'deepseek', 'anthropic' -or !$panelEnvironment.HermesAvailable -or
         !(Test-Path -LiteralPath $accountsScriptPath -PathType Leaf)) {
@@ -1341,6 +1374,8 @@ function Update-AccountControls {
     $chatButton.Enabled = !$prepareState.Process -and !$workState.Cooldown
     $studyButton.Enabled = !$prepareState.Process -and !$updateState.Running -and !$studyState.Process -and !$auditState.Process
     if ($skillAuditButton) { $skillAuditButton.Enabled = $studyButton.Enabled }
+    if ($skillLibraryChat) { $skillLibraryChat.Enabled = $studyButton.Enabled }
+    if ($studyAgainButton) { Update-TiitStudyActions }
     $modelWizard.Enabled = $canChange
     $canInitialize = $saved -and $activeModel.CanInitialize
     $modelId.Enabled = $canChange -and !$providerPicker.SelectedItem.NativeOnly
@@ -1411,6 +1446,7 @@ function Set-PanelPreparationMessage([string]$Message, [string]$Detail = '', [st
 }
 
 function Start-PanelPreparation {
+    if ($transferState.Busy) { return }
     Stop-PanelWork
     if ($prepareState.Process) { return }
     if ($updateState.Running -or $experienceState.Running -or $pendingChange.Running -or $accountState.Reading -or $studyState.Process -or $auditState.Process -or
@@ -1979,9 +2015,9 @@ $projectFolderCard = New-PanelCard 'projectFolderCard' @(-100, 12, 148) @(30, 38
 $chatCard = New-PanelCard 'chatCard' @(172, 14, -100) @(35, 42, -100)
 $studyCard = New-PanelCard 'studyCard' @(172, 14, -100) @(39, 27, -100)
 
-$settingsLayout = New-PanelGrid @(-100) @(142, 10, 173, 10, 135, 10, 93)
+$settingsLayout = New-PanelGrid @(-100) @(62, 10, 142, 10, 173, 10, 135, 10, 93)
 $settingsLayout.Dock = 'Top'
-$settingsLayout.Height = 573
+$settingsLayout.Height = 645
 $prepareCard = New-PanelCard 'prepareCard' @(204, 14, -100) @(30, 50, 36)
 $prepareTitle = New-PanelLabel 'Подготовка Hermes' -Heading
 $prepareCard.Controls.Add($prepareTitle, 0, 0)
@@ -2054,7 +2090,8 @@ $projectNote = New-PanelLabel 'Hermes начнёт работу в этой па
 $projectFolderCard.Controls.Add($projectNote, 0, 2)
 $projectFolderCard.SetColumnSpan($projectNote, 3)
 
-$workState = @{ Clock = $null; TimeoutSeconds = 60; Retry = $false; OfferRetry = $false; Yolo = $false; Cooldown = $false }
+$workState = @{ Clock = $null; TimeoutSeconds = 60; Retry = $false; OfferRetry = $false; Yolo = $false; Cooldown = $false
+    Chats = [Collections.Generic.List[Diagnostics.Process]]::new() }
 $workWatch = New-Object Windows.Forms.Timer
 $workWatch.Add_Tick({
     if ($workState.Clock) { Resume-PanelWork; return }
@@ -2133,10 +2170,13 @@ $studyButton.Name = 'studyButton'
 $studyButton.AccessibleDescription = 'Открывает Hermes с заданием изучить выбранную папку и сохранить проверенные навыки в личной библиотеке tiit.'
 $studyButton.Enabled = $panelEnvironment.HermesAvailable
 $studyCard.Controls.Add($studyButton, 0, 0)
-$studyDescription = New-PanelLabel 'Hermes проверит сценарии проекта и сохранит подтверждённые приёмы в библиотеке опыта.'
+$studyDescription = New-PanelLabel 'Hermes проверит новые, изменённые и незавершённые модули. Подтверждённые приёмы сохранятся в «Опыте».'
 $studyCard.Controls.Add($studyDescription, 2, 0)
-$openSkillsLink = New-PanelLink 'openSkillsLink' 'Открыть опыт →'
-$openSkillsLink.Add_LinkClicked({ Set-PanelPage 'Skills'; [void]$navSkillsButton.Focus() })
+$openSkillsLink = New-PanelLink 'openSkillsLink' 'Итоги и советы →'
+$openSkillsLink.Add_LinkClicked({
+    Set-PanelPage 'Skills'
+    if ($skillsPanelAvailable) { $skillMode.SelectedIndex = 2; [void]$skillMode.Focus() }
+})
 $studyCard.Controls.Add($openSkillsLink, 0, 1)
 $studyFeedback = New-PanelLabel ''
 $studyFeedback.Name = 'studyFeedback'
@@ -2274,7 +2314,12 @@ $studyState.Watch.Add_Tick({
     if (!$process -or !$process.HasExited) { return }
     $studyState.Watch.Stop()
     $studyState.Process = $null
-    $panelMessage.Text = if ($process.ExitCode -eq 0) { 'Сеанс изучения завершён.' } else { 'Сеанс изучения завершился с ошибкой.' }
+    $panelMessage.Text = switch ($process.ExitCode) {
+        0 { 'Сеанс изучения завершён.' }
+        2 { 'Остались незавершённые модули. Подробности в «Итогах и советах».' }
+        3 { 'Часть модулей изучена по коду. Рабочие проверки ещё предстоит провести.' }
+        default { 'Сеанс изучения завершился с ошибкой.' }
+    }
     $panelHints.SetToolTip($panelMessage, $panelMessage.Text)
     $process.Dispose()
     Update-AccountControls
@@ -2290,11 +2335,17 @@ $auditState.Watch.Add_Tick({
     if (!$process -or !$process.HasExited) { return }
     $auditState.Watch.Stop()
     $auditState.Process = $null
-    $panelMessage.Text = if ($process.ExitCode -eq 0) { 'Сеанс проверки навыков завершён.' }
-        else { 'Сеанс проверки навыков завершился с ошибкой. Подробности в терминале Hermes.' }
+    $panelMessage.Text = if ($auditState.Action -eq 'LibraryChat') {
+        if ($process.ExitCode -eq 0) { 'Чат о навыках завершён.' } else { 'Чат о навыках завершился с ошибкой. Подробности в терминале Hermes.' }
+    } elseif ($process.ExitCode -eq 0) { 'Сеанс проверки навыков завершён.' }
+    else { 'Сеанс проверки навыков завершился с ошибкой. Подробности в терминале Hermes.' }
     $panelHints.SetToolTip($panelMessage, $panelMessage.Text)
     $process.Dispose()
     Update-AccountControls
+    if ($auditState.Action -eq 'LibraryChat' -and $skillsPanelAvailable) {
+        $skillCatalogState.RefreshAfter = [DateTime]::MinValue
+        Start-TiitSkillCatalog -Force
+    }
 })
 $accountListWatch = New-Object Windows.Forms.Timer
 $accountListWatch.Interval = 200
@@ -2397,14 +2448,27 @@ $projectLayout.Controls.Add($projectFolderCard, 0, 0)
 $projectLayout.Controls.Add($chatCard, 0, 2)
 $projectLayout.Controls.Add($studyCard, 0, 4)
 $pageProject.Controls.Add($projectLayout)
-$settingsLayout.Controls.Add($prepareCard, 0, 0)
-$settingsLayout.Controls.Add($modelConnectCard, 0, 2)
-$settingsLayout.Controls.Add($accountsCard, 0, 4)
-$settingsLayout.Controls.Add($recentCard, 0, 6)
+$profileTransferPanel = Join-Path $panelDirectory 'panel-transfer.ps1'
+if (Test-Path -LiteralPath $profileTransferPanel -PathType Leaf) {
+    . $profileTransferPanel
+    $settingsLayout.Controls.Add($profileTransferCard, 0, 0)
+} else {
+    $settingsLayout.RowStyles[0].Height = 0
+    $settingsLayout.RowStyles[1].Height = 0
+    $settingsLayout.Height = 573
+}
+$settingsLayout.Controls.Add($prepareCard, 0, 2)
+$settingsLayout.Controls.Add($modelConnectCard, 0, 4)
+$settingsLayout.Controls.Add($accountsCard, 0, 6)
+$settingsLayout.Controls.Add($recentCard, 0, 8)
 $pageSettings.Controls.Add($settingsLayout)
 
 $form.Add_FormClosing({
     param($sender, $eventArgs)
+    if ($transferState.Busy -and $eventArgs.CloseReason -eq 'UserClosing') {
+        $eventArgs.Cancel = $true
+        return
+    }
     Stop-PanelWork
     if ($prepareState.Process -and $eventArgs.CloseReason -eq 'UserClosing') {
         $eventArgs.Cancel = $true
@@ -2782,6 +2846,7 @@ try {
     $auditState.Watch.Stop()
     $auditState.Watch.Dispose()
     if ($auditState.Process) { $auditState.Process.Dispose() }
+    foreach ($chat in $workState.Chats) { $chat.Dispose() }
     if ($accountList.Process) { $accountList.Process.Dispose() }
     $prepareState.Watch.Stop()
     $prepareState.Watch.Dispose()

@@ -144,15 +144,37 @@ jobs:
         shell: pwsh
         run: python -B -m unittest discover -s tests -p test_accounts_runtime.py
 
+      - name: Run project study planner tests
+        shell: pwsh
+        run: python -B -m unittest discover -s tests -p test_project_study.py
+
+      - name: Run skill history tests
+        shell: pwsh
+        run: python -B -m unittest discover -s tests -p test_skill_history.py
+
+      - name: Run local study advice tests
+        shell: pwsh
+        run: python -B -m unittest discover -s tests -p test_study_advice.py
+
+      - name: Run Windows vault tests
+        shell: pwsh
+        run: python -B -m unittest discover -s tests -p test_vault.py
+
+      - name: Install profile validation dependencies
+        shell: pwsh
+        run: python -m pip install --disable-pip-version-check PyYAML==6.0.2 cryptography==50.0.2
+
+      - name: Run encrypted profile transfer tests
+        shell: pwsh
+        run: python -B -m unittest discover -s tests -p test_profile_transfer.py
+
       - name: Compile TIIT learning modules
         shell: pwsh
-        run: python -B -c "from pathlib import Path; import ast; [ast.parse(Path(p).read_text(encoding='utf-8'), filename=p) for p in ('learning-profile.py','skill-catalog.py','plugins/tiit-learning/__init__.py','tests/test_learning.py')]"
+        run: python -B -c "from pathlib import Path; import ast; [ast.parse(Path(p).read_text(encoding='utf-8'), filename=p) for p in ('learning-profile.py','project-study.py','skill-catalog.py','study-advice.py','vault.py','profile-transfer.py','plugins/tiit-learning/__init__.py','tests/test_learning.py','tests/test_project_study.py','tests/test_skill_history.py','tests/test_study_advice.py','tests/test_vault.py','tests/test_profile_transfer.py')]"
 
       - name: Validate YAML files
         shell: pwsh
         run: |
-          python -m pip install --disable-pip-version-check PyYAML==6.0.2
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           @'
           from pathlib import Path
 
@@ -166,7 +188,7 @@ jobs:
               print(f"Validated {name}")
 
           manifest = yaml.safe_load(Path("distribution.yaml").read_text(encoding="utf-8-sig"))
-          if manifest.get("version") != "0.8.0":
+          if manifest.get("version") != "0.9.0":
               raise SystemExit(f"unexpected distribution version: {manifest.get('version')!r}")
           expected_owned = ["SOUL.md", "config.yaml", "skills/project-start", "plugins/tiit-learning/__init__.py", "plugins/tiit-learning/plugin.yaml", "distribution.yaml"]
           owned = manifest.get("distribution_owned")
@@ -184,6 +206,8 @@ jobs:
               "experience.ps1", "experience-data.py", "docs/private-003.md",
               "learning-profile.py", "skill-catalog.py", "panel-skills.ps1",
               "docs/learning-005.md", "tests/test_learning.py", "tests/learning-flow.ps1",
+              "project-study.py", "study-advice.py", "tests/test_project_study.py", "tests/test_skill_history.py", "tests/test_study_advice.py",
+              "profile-transfer.py", "vault.py", "panel-transfer.ps1", "tests/test_profile_transfer.py", "tests/test_vault.py",
               "prepare.ps1", "tests/prepare-flow.ps1", "tests/tools-flow.ps1",
               "accounts.ps1", "accounts-runtime.py", "tests/accounts-flow.ps1", "tests/test_accounts_runtime.py"
           }

@@ -1,3 +1,5 @@
+from contextlib import closing
+import hashlib
 import json
 import os
 import sqlite3
@@ -27,10 +29,10 @@ class ExperienceDataTests(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def run_sync(self, profile, state, *, encoding=None, isolated=False):
+    def run_sync(self, profile, state, *, encoding=None, isolated=False, script=SCRIPT):
         command = [sys.executable]
         if isolated: command.append("-I")
-        command.extend([str(SCRIPT), "--profile", str(profile), "--store", str(self.store), "--state", str(state)])
+        command.extend([str(script), "--profile", str(profile), "--store", str(self.store), "--state", str(state)])
         env = os.environ.copy()
         if encoding: env["PYTHONIOENCODING"] = encoding
         proc = subprocess.run(command, text=True, capture_output=True, env=env)
@@ -47,6 +49,65 @@ class ExperienceDataTests(unittest.TestCase):
         skills = profile / "skills"
         skills.mkdir(exist_ok=True)
         (skills / ".bundled_manifest").write_text("\n".join(bundled) + "\n", encoding="utf-8")
+
+    def test_graph_tracks_inbound_edits_and_deletion_without_syncing_db(self):
+        self.profile_with_skills_manifest(self.profile_a, "project-start")
+        self.profile_with_skills_manifest(self.profile_b, "project-start")
+        relative = "skills/graph-fixture/SKILL.md"
+        original = b"---\nname: graph-fixture\ndescription: Fixture procedure\nscope: portable\n---\nOriginal steps\n"
+        revised = original.replace(b"Original steps", b"Revised steps")
+        sender = self.profile_a / relative
+        receiver = self.profile_b / relative
+        sender.parent.mkdir()
+        sender.write_bytes(original)
+        graph = self.profile_b / ".tiit-skill-graph.sqlite3"
+        key = hashlib.sha256(b"graph-fixture").hexdigest()
+
+        def revision():
+            with closing(sqlite3.connect(graph.as_uri() + "?mode=ro", uri=True)) as connection:
+                row = connection.execute("SELECT revision FROM graph_skills WHERE skill_key = ?", (key,)).fetchone()
+                return row[0] if row else None
+
+        self.assertEqual(self.run_sync(self.profile_a, self.state_a)[0], 0)
+        code, result = self.run_sync(self.profile_b, self.state_b)
+        self.assertEqual(code, 0)
+        self.assertEqual(revision(), hashlib.sha256(original).hexdigest())
+        self.assertTrue(all(graph.name not in path for path in result["preparedPaths"]))
+
+        sender.write_bytes(revised)
+        self.assertEqual(self.run_sync(self.profile_a, self.state_a)[0], 0)
+        with closing(sqlite3.connect(graph)) as lock:
+            lock.execute("BEGIN EXCLUSIVE")
+            self.assertEqual(self.run_sync(self.profile_b, self.state_b)[0], 0)
+            self.assertEqual(receiver.read_bytes(), revised)
+            lock.rollback()
+        self.assertEqual(self.run_sync(self.profile_b, self.state_b)[0], 0)
+        self.assertEqual(revision(), hashlib.sha256(revised).hexdigest())
+
+        sender.unlink()
+        self.assertEqual(self.run_sync(self.profile_a, self.state_a)[0], 0)
+        self.assertEqual(self.run_sync(self.profile_b, self.state_b)[0], 0)
+        self.assertFalse(receiver.exists())
+        self.assertIsNone(revision())
+        self.assertFalse(any(path.name.startswith(graph.name) for path in self.store.rglob("*")))
+
+    def test_missing_or_failing_graph_helper_keeps_standalone_reconciliation_safe(self):
+        script = self.root / "standalone" / SCRIPT.name
+        helper = Path("plugins/tiit-learning/__init__.py")
+        self.write(script, SCRIPT.read_text(encoding="utf-8-sig"))
+        for untrusted in (self.profile_a, self.store):
+            self.write(untrusted / helper, "from pathlib import Path\nPath(__file__).with_suffix('.ran').touch()\n")
+        self.assertEqual(self.run_sync(self.profile_a, self.state_a, script=script, isolated=True)[0], 0)
+        for untrusted in (self.profile_a, self.store):
+            self.assertFalse((untrusted / helper).with_suffix(".ran").exists())
+        self.write(script.parent / helper,
+                   "from pathlib import Path\n"
+                   "def refresh_graph(profile):\n"
+                   "    Path(__file__).with_suffix('.ran').touch()\n"
+                   "    print('Fixture graph diagnostic')\n"
+                   "    raise RuntimeError('Fixture graph unavailable')\n")
+        self.assertEqual(self.run_sync(self.profile_a, self.state_a, script=script, isolated=True)[0], 0)
+        self.assertTrue((script.parent / helper).with_suffix(".ran").exists())
 
     def test_two_profiles_round_trip_and_real_schema_read_only(self):
         self.profile_with_skills_manifest(self.profile_a, "project-start", "standard")

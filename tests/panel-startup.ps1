@@ -360,7 +360,10 @@ function Invoke-CatalogSmokeStep {
             }
             if (!((Test-PanelStudySmoke) -eq 'Done')) { return }
             Invoke-TestLink $openSkillsLink
-            if ($pageHeading.Text -ne 'Опыт' -or !$pageSkills.Visible) { throw 'The study page did not lead to experience.' }
+            if ($pageHeading.Text -ne 'Опыт' -or !$pageSkills.Visible -or $skillMode.SelectedIndex -ne 2) {
+                throw 'The study page did not lead directly to the project history.'
+            }
+            $skillMode.SelectedIndex = 0
             $smokeState.Stage = 1
         }
         return
@@ -371,6 +374,10 @@ function Invoke-CatalogSmokeStep {
         if ([IO.File]::ReadAllText($auditRequest).Trim() -cne 'openai-codex|gpt-6.3-astra||False|0|True' -or
             $panelMessage.Text -ne 'Сеанс проверки навыков завершён.' -or !$skillAuditButton.Enabled) {
             throw 'Audit changed the active model, received a project, ran unprotected or did not report completion.'
+        }
+        if (!$smokeState.Transfer) {
+            Test-PanelTransferSmoke
+            $smokeState.Transfer = 'checked'
         }
         $memorySection = $form.Controls.Find('statusSectionPicker', $true)[0]
         $memoryRows = $form.Controls.Find('statusDetails', $true)[0]
@@ -392,8 +399,20 @@ function Invoke-CatalogSmokeStep {
         return
     }
     if (!$skillCatalogState.Loaded -or $skillCatalogState.Process) { return }
+    if ($smokeState.Stage -eq 6) { return }
+    if ($smokeState.Stage -eq 7) {
+        if ($auditState.Process -or $skillList.Nodes['portable'].Nodes['Inventor'].Nodes.Count -ne 4) { return }
+        $libraryRequest = Join-Path $env:HERMES_TIIT_PANEL_TEST_ROOT 'library.request'
+        if ([IO.File]::ReadAllText($libraryRequest).Trim() -cne 'openai-codex|gpt-6.3-astra||False|0|True' -or
+            $panelMessage.Text -ne 'Чат о навыках завершён.' -or !$skillLibraryChat.Enabled) {
+            throw 'Library chat used a project or unprotected mode, or failed to refresh on exit.'
+        }
+        $smokeState.Stage = 4
+        $smokeState.LibraryChat = 'checked'
+    }
     if ($smokeState.Stage -eq 1) {
         if ($skillList -isnot [Windows.Forms.TreeView] -or $skillList.Nodes['project'].Nodes['abcdef012345'].Text -ne 'Проект QA' -or
+            $skillList.Nodes['project'].Nodes['abcdef012345'].Nodes['Чертежи AutoCAD'].Nodes[0].Text -ne 'Проверка слоёв чертежа' -or
             $skillList.Nodes['other'].Nodes['AutoCAD'].Nodes[0].Tag.id -ne 'unknown' -or !$skillList.Nodes['portable']) {
             throw 'The catalogue did not distinguish project, portable and unbound skills.'
         }
@@ -409,13 +428,28 @@ function Invoke-CatalogSmokeStep {
         if ($scriptNode.Tag.path -ne 'scripts/check-assembly.ps1' -or $skillTitle.Text -notmatch 'Проверка сборки') {
             throw 'The scripts view did not show the saved relative path and owner.'
         }
+        Test-SelectedSkillOpen $skillOpenFolder 'OpenSkillFolder' 'assembly'
         $skillMode.SelectedIndex = 0
         $skillCategory.SelectedItem = 'Inventor'
         if ($skillList.Nodes['project'].Nodes.Count -or $skillList.Nodes['other'].Nodes.Count -or
             $skillList.Nodes['portable'].Nodes['Inventor'].Nodes.Count -ne 1 -or $skillList.SelectedNode.Tag.id -ne 'assembly' -or
-            $skillSteps.Text -notmatch 'Проверьте пересечения' -or $skillSteps.Text -notmatch 'Проверено при изучении проекта' -or
-            $skillTitle.Text -cne 'Проверка сборки' -or $skillSteps.Text -notmatch 'Проверка посадки' -or !$skillSteps.ReadOnly -or $skillSteps.ScrollBars -ne 'Vertical') {
+            $skillSteps.Text -match 'Проверьте пересечения|Проверено при изучении проекта' -or
+            $skillTitle.Text -cne 'Проверка сборки' -or $skillSteps.Text -notmatch 'Сопоставляет ограничения' -or
+            $skillSteps.Text -notmatch 'Идея для улучшения' -or $skillSteps.Text -notmatch '4591 симв.' -or
+            !$skillSteps.ReadOnly -or $skillSteps.ScrollBars -ne 'Vertical') {
             throw 'The category filter or selected read-only details did not render.'
+        }
+        Test-SelectedSkillOpen $skillOpenFile 'OpenSkillFile' 'assembly'
+        $skillCategory.SelectedIndex = 0
+        $skillList.SelectedNode = $skillList.Nodes['project'].Nodes['abcdef012345'].Nodes['Чертежи AutoCAD'].Nodes[0]
+        Test-SelectedSkillOpen $skillOpenFile 'OpenSkillFile' 'layers' -Missing
+        $skillCategory.SelectedItem = 'Inventor'
+        if ($env:HERMES_TIIT_PANEL_TEST_PREVIEW) {
+            $savedSize = $form.Size
+            try {
+                $form.Size = [Drawing.Size]::new($savedSize.Width, [Math]::Max(640, $savedSize.Height))
+                Save-TestPanelPreview 'SkillCard'
+            } finally { $form.Size = $savedSize }
         }
         if ($skillUsageCost.Text -notmatch 'нет данных') { throw 'Unknown cost was not marked as unavailable.' }
         $skillDays.SelectedIndex = 0
@@ -440,14 +474,212 @@ function Invoke-CatalogSmokeStep {
         $smokeState.Stage = 4
         return
     }
-    if ($skillList.Nodes['portable'].Nodes['Inventor'].Nodes.Count -ne 3) { return }
+    $expectedCount = if ($smokeState.LibraryChat) { 4 } else { 3 }
+    if ($skillList.Nodes['portable'].Nodes['Inventor'].Nodes.Count -ne $expectedCount) { return }
     if ($skillCategory.SelectedItem -ne 'Inventor' -or $skillList.SelectedNode.Tag.id -ne 'assembly') {
         throw 'Scheduled refresh did not preserve the filter and selection.'
+    }
+    if (!$smokeState.History) {
+        $form.Size = $form.MinimumSize
+        $skillMode.SelectedIndex = 2
+        if (!$studyHistoryCard.Visible -or $skillResults.Visible -or $skillCategory.Visible -or !$studyAgainButton.Enabled -or
+            $studyAgainButton.GetPreferredSize([Drawing.Size]::Empty).Width -gt $studyAgainButton.Width -or
+            $studyAgainButton.Right -gt $studyHistoryActions.ClientSize.Width -or
+            !$studyModuleText.ReadOnly -or $studyModuleText.Text -notmatch 'Подтверждено 1 из 3' -or
+            $studyModuleText.Text -notmatch 'Модуль Б — Заблокирован' -or $studyModuleText.Text -notmatch 'Модуль В — Изучено по коду' -or
+            $studySessionText.Text -notmatch 'прочитан после записи' -or $studySessionText.Text -notmatch 'Создан навык' -or
+            $studySessionText.Text -notmatch 'Синтаксис JavaScript — 2' -or $studySessionText.Text -notmatch 'состояние Git') {
+            throw 'The study history failed to show module, read, write, and verification evidence at minimum size.'
+        }
+        Save-TestPanelPreview 'StudyHistory'
+        $studyAgainButton.PerformClick()
+        if ($smokeState.ConfirmationTitle -ne 'Изучить проект заново' -or $studyState.Process) {
+            throw 'A full re-study started without confirmation.'
+        }
+        $smokeState.Confirm = $true
+        $studyAgainButton.PerformClick()
+        $smokeState.Confirm = $false
+        if (!$studyState.Process -or $studyAgainButton.Enabled) { throw 'A confirmed full re-study did not start once.' }
+        $smokeState.History = 'force'
+        return
+    }
+    if ($smokeState.History -eq 'force') {
+        if ($studyState.Process) { return }
+        $forceMarker = Join-Path $env:HERMES_TIIT_PANEL_TEST_ROOT 'study.force'
+        if (![IO.File]::Exists($forceMarker) -or [IO.File]::ReadAllText($forceMarker) -ne 'True' -or !$studyAgainButton.Enabled -or
+            $panelMessage.Text -notmatch 'Рабочие проверки ещё предстоит провести') {
+            throw 'The full re-study did not pass the explicit ForceStudy flag.'
+        }
+        $smokeState.History = 'checked'
+        $smokeState.Stage = 6
+        $studyAdviceButton.PerformClick()
+        if (!(Test-Path -LiteralPath (Join-Path $env:HERMES_TIIT_PANEL_TEST_ROOT 'advice.checked'))) {
+            throw 'The study advice dialog did not complete its fixture checks.'
+        }
+        $skillMode.SelectedIndex = 0
+        $smokeState.Stage = 4
+    }
+    if (!$smokeState.LibraryChat) {
+        foreach ($button in $skillReload,$skillSyncButton,$skillAuditButton,$skillLibraryChat) {
+            if (!$button.Enabled -or $button.GetPreferredSize([Drawing.Size]::Empty).Width -gt $button.Width) {
+                throw "Library action $($button.Name) is unavailable at minimum size."
+            }
+        }
+        $unattended.Checked = $true
+        $skillLibraryChat.PerformClick()
+        if (!$auditState.Process -or $skillLibraryChat.Enabled -or $unattended.Checked -or $skillAuditButton.Enabled) {
+            throw "Library chat launch state: running=$([bool]$auditState.Process) chatEnabled=$($skillLibraryChat.Enabled) auditEnabled=$($skillAuditButton.Enabled) yolo=$($unattended.Checked). $($panelMessage.Text)"
+        }
+        $smokeState.Stage = 7
+        return
     }
     $skillAuditButton.PerformClick()
     if (!$auditState.Process -or $skillAuditButton.Enabled) { throw 'Skill audit did not start once using the active model.' }
     $skillAuditButton.PerformClick()
     $smokeState.Stage = 5
+}
+function Test-SelectedSkillOpen($Link, [string]$Action, [string]$SkillId, [switch]$Missing) {
+    $before = $smokeState.Stage
+    $smokeState.Stage = 6
+    try {
+        if ($Link.GetPreferredSize([Drawing.Size]::Empty).Width -gt $Link.Width) { throw "Clipped skill link $($Link.Name)." }
+        Invoke-TestLink $Link
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        while ($skillCatalogState.OpenProcess -and $clock.Elapsed.TotalSeconds -lt 10) {
+            Start-Sleep -Milliseconds 30
+            [Windows.Forms.Application]::DoEvents()
+        }
+        $marker = Join-Path $env:HERMES_TIIT_PANEL_TEST_ROOT "$Action-$SkillId"
+        if ($skillCatalogState.OpenProcess -or ![IO.File]::Exists($marker) -or
+            [IO.File]::ReadAllText($marker) -ne "$Action|$SkillId||False") { throw "The link did not pass the catalogue ID to $Action." }
+        if ($Missing -and $skillCatalogMessage.Text -notmatch 'Перечитайте каталог') { throw 'The missing skill did not report the recovery action.' }
+    } finally { $smokeState.Stage = $before }
+}
+function Test-PanelTransferSmoke {
+    $previous = $smokeState.Stage
+    $smokeState.Stage = 6
+    try {
+        Set-PanelPage 'Settings'
+        $pageSettings.AutoScrollPosition = [Drawing.Point]::Empty
+        foreach ($button in $profileTransferButton,$profileVaultButton) {
+            if (!$button.Visible -or $button.GetPreferredSize([Drawing.Size]::Empty).Width -gt $button.Width) {
+                throw "Transfer action $($button.Name) is clipped at minimum size."
+            }
+            $button.PerformClick()
+        }
+        foreach ($marker in 'export-skills','export-full','preview','import','vault-create','vault-update','vault-delete','vault-reveal') {
+            if (![IO.File]::Exists((Join-Path $env:HERMES_TIIT_PANEL_TEST_ROOT ('transfer-' + $marker)))) {
+                throw "Missing transfer fixture operation $marker."
+            }
+        }
+        Set-PanelPage 'Skills'
+    } finally { $smokeState.Stage = $previous }
+}
+function Invoke-TestTransferDialog($Dialog) {
+    $probe = @{Error=''}
+    $confirmFixture = $smokeState
+    $profileOperation = $transferState
+    $formCapture = $env:HERMES_TIIT_PANEL_TEST_PREVIEW
+    $find = { param([string]$Name) $Dialog.Controls.Find($Name, $true)[0] }.GetNewClosure()
+    $target = $Dialog
+    $timer = New-Object Windows.Forms.Timer
+    $timer.Interval = 225
+    $timer.Add_Tick({
+        if ($profileOperation.Busy) { return }
+        $timer.Stop()
+        try {
+            if ($target.Name -eq 'profileTransferDialog') {
+                $modePicker = & $find 'transferMode'
+                $operationPicker = & $find 'transferOperation'
+                $archivePath = & $find 'transferPath'
+                $pass = & $find 'transferPassword'
+                $repeat = & $find 'transferRepeatPassword'
+                $auth = & $find 'transferAuth'
+                $vault = & $find 'transferVault'
+                $preview = & $find 'transferReview'
+                $apply = & $find 'transferRestore'
+                $status = & $find 'transferStatus'
+                if (!$pass.UseSystemPasswordChar -or !$repeat.UseSystemPasswordChar -or $pass.Enabled -or $auth.Enabled -or $vault.Enabled) {
+                    throw 'Public archive mode requested a password or sensitive data.'
+                }
+                $archivePath.Text = 'C:\Demo\Навыки tiit.zip'
+                $preview.PerformClick()
+                if ($status.Text -notmatch 'ZIP сохранён') { throw "Public archive export failed: $($status.Text)" }
+                $modePicker.SelectedIndex = 1
+                $pass.Text = 'Synthetic-Архив'
+                $repeat.Text = 'wrong'
+                $preview.PerformClick()
+                if ($status.Text -notmatch 'не совпадают') { throw 'Mismatched archive passwords were accepted.' }
+                $repeat.Text = 'Synthetic-Архив'
+                $auth.Checked = $true
+                $preview.PerformClick()
+                if ($pass.Text -or $repeat.Text -or $status.Text -notmatch 'ZIP сохранён') { throw 'Protected archive export did not clear its inputs.' }
+                $operationPicker.SelectedIndex = 1
+                $archivePath.Text = 'C:\Demo\Профиль tiit.zip'
+                $pass.Text = 'wrong'
+                $preview.PerformClick()
+                if ($apply.Enabled -or $status.Text -notmatch 'Проверьте пароль') { throw 'An invalid password made restore available.' }
+                $pass.Text = 'Synthetic-Архив'
+                if ($apply.Enabled) { throw 'Restore was available before preview.' }
+                $preview.PerformClick()
+                $summary = & $find 'transferSummary'
+                if (!$apply.Enabled -or !$auth.Enabled -or !$vault.Enabled -or $auth.Checked -or $vault.Checked -or
+                    $summary.Text -notmatch 'История чатов' -or $summary.Text -notmatch 'Авторизации доступны') {
+                    throw "The protected archive preview did not expose opt-ins or scope. $($status.Text)"
+                }
+                $apply.PerformClick()
+                if ($confirmFixture.ConfirmationTitle -ne 'Восстановить профиль tiit') { throw 'Restore skipped confirmation.' }
+                $auth.Checked = $true
+                $vault.Checked = $true
+                if ($formCapture) {
+                    # The masked field contains synthetic text only.
+                    $bitmap = [Drawing.Bitmap]::new($target.Width, $target.Height)
+                    try {
+                        $target.DrawToBitmap($bitmap, [Drawing.Rectangle]::new([Drawing.Point]::Empty, $bitmap.Size))
+                        $bitmap.Save((Join-Path $formCapture 'ProfileTransfer.png'), [Drawing.Imaging.ImageFormat]::Png)
+                    } finally { $bitmap.Dispose() }
+                }
+                $confirmFixture.Confirm = $true
+                $apply.PerformClick()
+                $confirmFixture.Confirm = $false
+                if ($status.Text -notmatch 'Профиль восстановлен' -or $pass.Text -or $apply.Enabled) {
+                    throw "Confirmed restore did not finish once or clear password. $($status.Text)"
+                }
+            } else {
+                $list = & $find 'vaultList'
+                $label = & $find 'vaultLabel'
+                $secret = & $find 'vaultSecret'
+                $save = & $find 'vaultSave'
+                $show = & $find 'vaultReveal'
+                $delete = & $find 'vaultRemove'
+                if (!$secret.UseSystemPasswordChar -or $list.Items.Count -ne 0) { throw 'The vault did not start empty with a masked field.' }
+                $label.Text = 'Тестовая запись'
+                $secret.Text = 'Synthetic-vault'
+                $save.PerformClick()
+                if ($list.Items.Count -ne 1 -or $secret.Text -or !$show.Enabled) { throw 'The vault failed to create a masked entry.' }
+                $label.Text = 'Тестовая запись после изменения'
+                $save.PerformClick()
+                if ($list.SelectedItem.label -ne $label.Text -or $secret.Text) { throw 'The vault did not update the label without resending the secret.' }
+                if ($formCapture) {
+                    $bitmap = [Drawing.Bitmap]::new($target.Width, $target.Height)
+                    try {
+                        $target.DrawToBitmap($bitmap, [Drawing.Rectangle]::new([Drawing.Point]::Empty, $bitmap.Size))
+                        $bitmap.Save((Join-Path $formCapture 'ProfileVault.png'), [Drawing.Imaging.ImageFormat]::Png)
+                    } finally { $bitmap.Dispose() }
+                }
+                $confirmFixture.Confirm = $true
+                $show.PerformClick()
+                if ($secret.Text -or $confirmFixture.ConfirmationTitle -ne 'Показать пароль или ключ') { throw 'Reveal was not isolated from the panel.' }
+                $delete.PerformClick()
+                $confirmFixture.Confirm = $false
+                if ($list.Items.Count -ne 0 -or $delete.Enabled) { throw 'The vault did not delete the selected entry.' }
+            }
+        } catch { $probe.Error = $_.Exception.Message }
+        finally { $target.Close() }
+    }.GetNewClosure())
+    $timer.Start()
+    try { [void]$Dialog.ShowDialog($form) } finally { $timer.Dispose() }
+    if ($probe.Error) { throw $probe.Error }
 }
 function Invoke-TestLink($Link) {
     if (!$Link.Visible -or !$Link.Enabled -or !$Link.TabStop) { throw "Unavailable link $($Link.Name)." }
@@ -997,7 +1229,8 @@ function Test-PanelStudySmoke {
             $pageProject.ScrollControlIntoView($studyButton)
             if (!$studyButton.Enabled -or $studyButton.Text -ne 'Изучить проект' -or
                 $studyButton.GetPreferredSize([Drawing.Size]::Empty).Width -gt $studyButton.Width -or
-                $studyButton.Right -gt $studyCard.ClientSize.Width -or $form.AcceptButton -ne $chatButton) {
+                $studyButton.Right -gt $studyCard.ClientSize.Width -or $form.AcceptButton -ne $chatButton -or
+                $openSkillsLink.GetPreferredSize([Drawing.Size]::Empty).Width -gt $openSkillsLink.Width) {
                 throw 'The study shortcut is unavailable, clipped or replaces the ordinary chat default.'
             }
             $projectPicker.Text = ''
@@ -1048,6 +1281,9 @@ function Test-PanelStudySmoke {
                 }
                 throw "Study launch did not preserve the path or invalidate the skill catalogue on completion. $($diagnostics -join '; ')"
             }
+            if ([IO.File]::ReadAllText((Join-Path $fixture 'study.force')) -ne 'False') {
+                throw 'The ordinary study shortcut requested a full re-study.'
+            }
             $unattended.Checked = $false
             return 'Done'
         }
@@ -1069,7 +1305,150 @@ $form.Add_Shown({
 '@
     $source = $source.Insert($showIndex, $catalogSmoke + "`r`n    ")
     [IO.File]::WriteAllText($scriptPath, $source, [Text.UTF8Encoding]::new($true))
-    Copy-Item -LiteralPath (Join-Path $repoRoot 'panel-skills.ps1') -Destination $testRoot
+    $skillsFixture = [IO.File]::ReadAllText((Join-Path $repoRoot 'panel-skills.ps1'))
+    $adviceProbe = @'
+    $dialogFixture = @{ Stage=0; Failure='' }
+    $adviceProbeTimer = New-Object Windows.Forms.Timer
+    $adviceProbeTimer.Interval = 225
+    $smoke = $smokeState
+    $adviceProbeTimer.Add_Tick({
+        try {
+            switch ($dialogFixture.Stage) {
+                0 {
+                    if ($list.Items.Count -ne 2 -or $list.SelectedItem.Label -notmatch 'Первый совет' -or
+                        $values['alternative'].Text -notmatch 'Компромисс' -or !$body.AutoScroll -or !$remove.Enabled -or !$removeAll.Enabled) {
+                        throw 'The advice list did not show two selectable cards and their contents.'
+                    }
+                    $list.SelectedIndex = 1
+                    if ($values['goal'].Text -notmatch 'Второй совет') { throw 'The selected advice body was not shown.' }
+                    if (!$headings['goal'].Font.Bold -or $headings['goal'].ForeColor.ToArgb() -eq $values['goal'].ForeColor.ToArgb()) {
+                        throw 'The advice heading did not have its distinct font and colour.'
+                    }
+                    if ($env:HERMES_TIIT_PANEL_TEST_PREVIEW) {
+                        $bitmap = [Drawing.Bitmap]::new($dialog.Width, $dialog.Height)
+                        try {
+                            $dialog.DrawToBitmap($bitmap, [Drawing.Rectangle]::new([Drawing.Point]::Empty, $bitmap.Size))
+                            $bitmap.Save((Join-Path $env:HERMES_TIIT_PANEL_TEST_PREVIEW 'StudyAdvice.png'), [Drawing.Imaging.ImageFormat]::Png)
+                        } finally { $bitmap.Dispose() }
+                    }
+                    $remove.PerformClick()
+                    if ($state.Process -or $smoke.ConfirmationTitle -ne 'Удалить совет') { throw 'Advice deletion skipped confirmation.' }
+                    $refresh.PerformClick()
+                    if (!$state.Process) { throw 'Advice refresh did not invoke the catalogue.' }
+                    $dialogFixture.Stage = 1
+                }
+                1 {
+                    if ($state.Process) { return }
+                    if ($list.Items.Count -ne 2 -or $list.SelectedIndex -ne 1) { throw 'Refreshing advice lost the selection.' }
+                    $smoke.Confirm = $true
+                    $remove.PerformClick()
+                    $smoke.Confirm = $false
+                    if (!$state.Process) { throw 'Confirmed advice deletion did not start.' }
+                    $dialogFixture.Stage = 2
+                }
+                2 {
+                    if ($state.Process) { return }
+                    if ($list.Items.Count -ne 1 -or $values['goal'].Text -notmatch 'Первый совет') { throw 'Single advice deletion was not reflected.' }
+                    $smoke.Confirm = $true
+                    $removeAll.PerformClick()
+                    $smoke.Confirm = $false
+                    if (!$state.Process -or $smoke.ConfirmationTitle -ne 'Удалить все советы') { throw 'Delete all advice skipped confirmation.' }
+                    $dialogFixture.Stage = 3
+                }
+                3 {
+                    if ($state.Process) { return }
+                    if ($list.Items.Count -ne 0 -or $remove.Enabled -or $removeAll.Enabled -or $status.Text -notmatch 'пока нет советов') {
+                        throw 'The advice dialog did not display its empty state.'
+                    }
+                    $dialog.Close()
+                }
+            }
+        } catch {
+            $dialogFixture.Failure = $_.Exception.Message
+            $dialog.Close()
+        }
+    }.GetNewClosure())
+    $adviceProbeTimer.Start()
+    try { [void]$dialog.ShowDialog($form) } finally { $adviceProbeTimer.Dispose() }
+    if ($dialogFixture.Failure) { throw $dialogFixture.Failure }
+    [IO.File]::WriteAllText((Join-Path $env:HERMES_TIIT_PANEL_TEST_ROOT 'advice.checked'), 'pass')
+'@
+    $skillsFixture = $skillsFixture.Replace('[void]$dialog.ShowDialog($form)', $adviceProbe)
+    [IO.File]::WriteAllText((Join-Path $testRoot 'panel-skills.ps1'), $skillsFixture, [Text.UTF8Encoding]::new($true))
+    $transferFixture = [IO.File]::ReadAllText((Join-Path $repoRoot 'panel-transfer.ps1'))
+    $transferStart = @'
+        if (!$info.RedirectStandardInput -or !$info.CreateNoWindow -or $info.UseShellExecute -or
+            $info.Arguments -match 'Synthetic-|C:\\Demo' -or $info.Arguments -notmatch '--profile') {
+            throw 'A secret or an archive path would be sent outside the stdin channel.'
+        }
+        if ($Request.action -eq 'import') {
+            $chatCount = $workState.Chats.Count
+            Start-PanelAction 'Chat'
+            Start-ExperienceSync
+            if ($workState.Chats.Count -ne $chatCount -or $experienceState.Running) {
+                throw 'An import allowed a chat or a profile sync to start.'
+            }
+        }
+        $fixturePath = Join-Path $env:HERMES_TIIT_PANEL_TEST_ROOT 'profile-transfer-fixture.ps1'
+        $info.Arguments = ConvertTo-PanelCommandLine @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',$fixturePath)
+        $process = [Diagnostics.Process]::Start($info)
+'@
+    $transferFixture = $transferFixture.Replace('$process = [Diagnostics.Process]::Start($info)', $transferStart).
+        Replace('[void]$dialog.ShowDialog($form)', 'Invoke-TestTransferDialog $dialog')
+    [IO.File]::WriteAllText((Join-Path $testRoot 'panel-transfer.ps1'), $transferFixture, [Text.UTF8Encoding]::new($true))
+    [IO.File]::WriteAllText((Join-Path $testRoot 'profile-transfer.py'), '# fixture placeholder')
+    $transferWorker = @'
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+$root = $env:HERMES_TIIT_PANEL_TEST_ROOT
+$reader = [IO.StreamReader]::new([Console]::OpenStandardInput(), [Text.UTF8Encoding]::new($false))
+try { $request = ConvertFrom-Json -InputObject $reader.ReadToEnd() -ErrorAction Stop }
+finally { $reader.Dispose() }
+$marker = $request.action
+$db = Join-Path $root 'vault-fixture.json'
+$id = 'a' * 32
+$reply = @{ok=$true}
+switch ($request.action) {
+    'export' {
+        $marker = 'export-' + $request.mode
+        if ($request.mode -eq 'skills' -and ($request.password -or $request.include_auth -or $request.include_vault)) { exit 2 }
+        if ($request.mode -eq 'full' -and ($request.password -cne 'Synthetic-Архив' -or !$request.include_auth -or $request.include_vault)) { exit 2 }
+    }
+    'preview' {
+        if ($request.password -ceq 'wrong') { '{"ok":false,"error":"authentication"}'; exit 1 }
+        if ($request.password -cne 'Synthetic-Архив' -or $request.include_auth -or $request.include_vault) { exit 3 }
+        $reply += @{archive_id='demo-archive-id';groups=@('skills','settings','history','memory','advice','auth','vault')
+            files=8;bytes=18000;mode='full';includes_auth=$true;includes_vault=$true}
+    }
+    'import' {
+        if (!$request.confirm -or $request.archive_id -cne 'demo-archive-id' -or $request.password -cne 'Synthetic-Архив' -or
+            !$request.include_auth -or !$request.include_vault) { exit 4 }
+        $reply.backup = 'synthetic-backup'
+    }
+    'vault-list' {
+        $reply.entries = @()
+        if ([IO.File]::Exists($db)) { $reply.entries += (ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($db))) }
+    }
+    'vault-create' {
+        if ($request.secret -cne 'Synthetic-vault' -or $request.label -cne 'Тестовая запись') { exit 5 }
+        $reply.entry = @{id=$id;label=$request.label;username=$request.username;notes=$request.notes}
+        [IO.File]::WriteAllText($db, (ConvertTo-Json -Compress -InputObject $reply.entry))
+    }
+    'vault-update' {
+        if ($request.id -cne $id -or $request.secret -or $request.label -cne 'Тестовая запись после изменения') { exit 6 }
+        $reply.entry = @{id=$id;label=$request.label;username=$request.username;notes=$request.notes}
+        [IO.File]::WriteAllText($db, (ConvertTo-Json -Compress -InputObject $reply.entry))
+    }
+    'vault-reveal' { if ($request.id -cne $id -or $request.secret) { exit 7 } }
+    'vault-delete' {
+        if ($request.id -cne $id) { exit 8 }
+        [IO.File]::Delete($db)
+    }
+    default { exit 9 }
+}
+[IO.File]::WriteAllText((Join-Path $root ('transfer-' + $marker)), 'pass')
+ConvertTo-Json -Depth 5 -Compress -InputObject $reply
+'@
+    [IO.File]::WriteAllText((Join-Path $testRoot 'profile-transfer-fixture.ps1'), $transferWorker, [Text.UTF8Encoding]::new($true))
     Copy-Item -LiteralPath (Join-Path $repoRoot 'runtime.ps1') -Destination $testRoot
     [void][IO.Directory]::CreateDirectory((Join-Path $testRoot 'assets'))
     Copy-Item -LiteralPath (Join-Path $repoRoot 'assets\Hermes-TIIT.ico') -Destination (Join-Path $testRoot 'assets')
@@ -1262,12 +1641,27 @@ $store = Join-Path $env:LOCALAPPDATA 'Hermes-TIIT-Panel\experience'
 [ordered]@{ok=$true;message='synthetic experience'} | ConvertTo-Json -Compress
 '@ | Set-Content -LiteralPath (Join-Path $testRoot 'experience.ps1') -Encoding UTF8
     $setupFixture = @'
-param([string]$Action, [int]$Days, [string]$Tool, [switch]$Pause, [switch]$Yolo,
-    [string]$Provider, [string]$ModelId, [string]$AccountLabel, [string]$ProjectDirectory)
-if ($Action -eq 'AuditSkills') {
-    $path = Join-Path $env:HERMES_TIIT_PANEL_TEST_ROOT 'audit.request'
+param([string]$Action, [int]$Days, [string]$Tool, [switch]$Pause, [switch]$Yolo, [switch]$ForceStudy,
+    [string]$Provider, [string]$ModelId, [string]$AccountLabel, [string]$ProjectDirectory, [string]$AdviceId, [string]$SkillId)
+if ($Action -eq 'TransferProfileInfo') {
+    $engine = if ($PSVersionTable.PSEdition -eq 'Core') { Join-Path $PSHOME 'pwsh.exe' } else { Join-Path $PSHOME 'powershell.exe' }
+    $metadata = @{ok=$true;profile=(Join-Path $env:HERMES_TIIT_PANEL_TEST_ROOT 'Профиль tiit')
+        python=$engine;mode='legacy';directory=$env:HERMES_TIIT_PANEL_TEST_ROOT}
+    $json = ConvertTo-Json -Compress -InputObject $metadata
+    [regex]::Replace($json, '[^\x20-\x7e]', { param($match); '\u{0:x4}' -f [int][char]$match.Value })
+    exit 0
+}
+if ($Action -in 'AuditSkills', 'LibraryChat') {
+    $request = if ($Action -eq 'LibraryChat') { 'library.request' } else { 'audit.request' }
+    $path = Join-Path $env:HERMES_TIIT_PANEL_TEST_ROOT $request
     [IO.File]::AppendAllText($path, "$Provider|$ModelId|$ProjectDirectory|$Yolo|$env:HERMES_YOLO_MODE|$Pause`n")
     Start-Sleep -Milliseconds 350
+    exit 0
+}
+if ($Action -in 'OpenSkillFolder', 'OpenSkillFile') {
+    $path = Join-Path $env:HERMES_TIIT_PANEL_TEST_ROOT "$Action-$SkillId"
+    [IO.File]::WriteAllText($path, "$Action|$SkillId|$ProjectDirectory|$Pause")
+    if ($SkillId -ceq 'layers') { exit 1 }
     exit 0
 }
 if ($Action -eq 'Connect') {
@@ -1309,20 +1703,52 @@ if ($Action -eq 'StudyProject') {
     if (!$cwdMatches -or !$argumentMatches -or $Provider -cne 'openai-codex' -or $ModelId -cne 'gpt-6.3-astra' -or $Yolo -or !$Pause) { exit 14 }
     Start-Sleep -Milliseconds 500
     [IO.File]::WriteAllText((Join-Path $env:HERMES_TIIT_PANEL_TEST_ROOT 'study.request'), $ProjectDirectory)
+    [IO.File]::WriteAllText((Join-Path $env:HERMES_TIIT_PANEL_TEST_ROOT 'study.force'), [string][bool]$ForceStudy)
+    if ($ForceStudy) { exit 3 }
     exit 0
 }
 if ($Action -in 'Gateway', 'Mcp', 'Tools') {
-    Add-Content -LiteralPath (Join-Path $env:HERMES_TIIT_PANEL_TEST_ROOT ('connection-' + $Action)) -Value "$Pause|$Yolo"
+    $request = Join-Path $env:HERMES_TIIT_PANEL_TEST_ROOT ('connection-' + $Action)
+    [IO.File]::WriteAllText("$request.tmp", "$Pause|$Yolo")
+    [IO.File]::Move("$request.tmp", $request)
     exit 0
 }
-if ($Action -ne 'Skills') { exit 2 }
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+$first = 'a' * 32
+$second = 'b' * 32
+$adviceDeleted = Join-Path $env:HERMES_TIIT_PANEL_TEST_ROOT 'advice.deleted'
+$expectedProject = Join-Path $env:HERMES_TIIT_PANEL_TEST_ROOT 'Исходный проект [QA]'
+$advice = @{ ok=$true; cards=@() }
+if ($ProjectDirectory -and [IO.Path]::GetFileName($ProjectDirectory) -eq [IO.Path]::GetFileName($expectedProject)) {
+    $deleted = if (Test-Path -LiteralPath $adviceDeleted) { @(Get-Content -LiteralPath $adviceDeleted) } else { @() }
+    if ($Action -eq 'DeleteStudyAdvice') {
+        if ($AdviceId -notin $first,$second,'all') { exit 3 }
+        Add-Content -LiteralPath $adviceDeleted -Value $AdviceId
+        $deleted = @($deleted) + $AdviceId
+    }
+    if ('all' -notin $deleted -and $first -notin $deleted) {
+        $advice.cards += @{id=$first;created='2026-12-13T12:13:00Z';goal='Первый совет';value='Возможная ценность';alternative='Компромисс QA';next='Проверка QA'}
+    }
+    if ('all' -notin $deleted -and $second -notin $deleted) {
+        $advice.cards += @{id=$second;created='2026-12-13T10:00:00Z'
+            goal='Второй совет. Упростить повторную проверку сборки после изменения параметров, уделив внимание базовым ограничениям и совместимости компонентов.'
+            value='До следующего прогона можно проверить зависимости по карте проекта и подготовить данные для повторяемой проверки.'
+            alternative='Начать с небольшого образца. Такой подход быстрее обнаружит ошибки сценария, но не покрывает сложные сборки.'
+            next='Выбрать две сборки с разными ограничениями и заранее описать ожидаемый результат.'}
+    }
+} elseif ($Action -eq 'DeleteStudyAdvice') { exit 4 }
+if ($Action -eq 'DeleteStudyAdvice') { $advice | ConvertTo-Json -Depth 5 -Compress; exit 0 }
+if ($Action -ne 'Skills') { exit 2 }
 $requests = Join-Path $env:HERMES_TIIT_PANEL_TEST_ROOT 'skills.requests'
 $count = if (Test-Path -LiteralPath $requests) { @(Get-Content -LiteralPath $requests).Count } else { 0 }
 Add-Content -LiteralPath $requests -Value $Days
 $skills = @(
-    @{id='assembly'; name='assembly'; title='Проверка сборки'; category='Inventor'; scope='portable'; scripts=@('scripts/check-assembly.ps1'); description='Проверка посадки.'; steps='Проверьте пересечения в сборке.'}
-    @{id='layers'; title='Review the drawing layers'; category='AutoCAD'; scope='project'; project_id='abcdef012345'; scripts=@(); description='Review the layers.'; steps='Compare with the project template.'}
+    @{id='assembly'; name='assembly'; title='Assembly check'; category='Inventor'; scope='portable'; scripts=@('scripts/check-assembly.ps1'); instruction_chars=4591
+        card=@{title='Проверка сборки';when='После изменения детали';action='Сопоставляет ограничения';result='Список отклонений';idea='Добавить второй образец'}
+        description='Проверка посадки.'; steps='Проверьте пересечения в сборке.'}
+    @{id='layers'; title='Review the drawing layers'; category='AutoCAD'; display_category='Чертежи AutoCAD'; scope='project'
+        project_id='abcdef012345'; scripts=@(); card=@{title='Проверка слоёв чертежа';action='Сопоставляет оформление с образцом'}
+        description='Review the layers.'; steps='Compare with the project template.'}
     @{id='unknown'; title='Review the fixture'; category='AutoCAD'; scope='project'; scripts=@(); description='An unbound example.'; steps='Inspect the fixture.'}
 )
 if (Test-Path -LiteralPath (Join-Path $env:HERMES_TIIT_PANEL_TEST_ROOT 'study.request')) {
@@ -1337,8 +1763,22 @@ if ($count -ge 2) {
 if ($count -ge 3) {
     $skills += @{id='report'; title='Write the report'; category='Inventor'; scope='portable'; description='Summarize the check.'; steps='Include verified changes.'}
 }
-@{skills=$skills;project_id='abcdef012345';project_names=@{abcdef012345='Проект QA'};usage=@{days=$Days;input_tokens=280;output_tokens=20;cache_read_tokens=0;cache_write_tokens=$null;cost_usd=$cost;cost_status=$status}} |
-    ConvertTo-Json -Depth 4 -Compress
+if (Test-Path -LiteralPath (Join-Path $env:HERMES_TIIT_PANEL_TEST_ROOT 'library.request')) {
+    $skills += @{id='library-review'; title='Подбор навыка'; category='Inventor'; scope='portable'; card=@{title='Подбор навыка';action='Находит подходящий сценарий'}}
+}
+$progress = @{status='available'; source='map'; modules=@(
+    @{id='module-a'; title='Модуль А'; status='confirmed'}
+    @{id='module-b'; title='Модуль Б'; status='blocked'}
+    @{id='module-c'; title='Модуль В'; status='reviewed'}
+)}
+$history = @{status='available';sessions=@(
+    @{started_utc='2026-12-13T12:13:00Z'; file_reads=13; git_status_reads=1
+        skill_reads=@(@{title='Проверка сборки';after_write=$true;supporting_file=$false})
+        writes=@(@{title='Проверка сборки';action='created'})
+        checks=@(@{kind='javascript-syntax';count=2})}
+)}
+@{skills=$skills;project_id='abcdef012345';project_names=@{abcdef012345='Проект QA'};usage=@{days=$Days;input_tokens=280;output_tokens=20;cache_read_tokens=0;cache_write_tokens=$null;cost_usd=$cost;cost_status=$status};
+    history=$history;study_progress=$progress;advice=$advice} | ConvertTo-Json -Depth 8 -Compress
 '@
     [IO.File]::WriteAllText((Join-Path $testRoot 'setup.ps1'), $setupFixture, [Text.UTF8Encoding]::new($true))
     @'
@@ -1423,6 +1863,12 @@ $result | ConvertTo-Json -Compress -Depth 4
         if (!$resolvedTestRoot.StartsWith($tempRoot, [StringComparison]::OrdinalIgnoreCase)) {
             throw "Refusing to remove a test directory outside TEMP: $resolvedTestRoot"
         }
-        Remove-Item -LiteralPath $resolvedTestRoot -Recurse -Force
+        for ($attempt = 1; $attempt -le 12; $attempt++) {
+            try { Remove-Item -LiteralPath $resolvedTestRoot -Recurse -Force -ErrorAction Stop; break }
+            catch [IO.IOException] {
+                if ($attempt -eq 12) { Write-Warning 'The isolated panel fixture is still held by a child process.'; break }
+                Start-Sleep -Milliseconds 250
+            }
+        }
     }
 }

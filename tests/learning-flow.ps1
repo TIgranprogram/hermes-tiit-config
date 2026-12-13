@@ -39,7 +39,7 @@ function Invoke-ChatFixture([string]$Mode, [string]$ProviderId = 'openai-codex',
 
     $startInfo = New-Object Diagnostics.ProcessStartInfo
     $startInfo.FileName = $engine
-    if ($Action -in 'StudyProject', 'AuditSkills') {
+    if ($Action -in 'StudyProject', 'AuditSkills', 'LibraryChat') {
         $startInfo.Arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}" -Action {1} -ProjectDirectory "{2}" -Provider {3} -ModelId fixture-model -Yolo' -f (Join-Path $distribution 'setup.ps1'), $Action, $workspace, $ProviderId
     } else {
         $startInfo.Arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}" -Action Chat -Provider {1} -ModelId fixture-model' -f (Join-Path $distribution 'setup.ps1'), $ProviderId
@@ -54,6 +54,7 @@ function Invoke-ChatFixture([string]$Mode, [string]$ProviderId = 'openai-codex',
     $startInfo.EnvironmentVariables['TMP'] = $state
     $startInfo.EnvironmentVariables['LOCALAPPDATA'] = $state
     $startInfo.EnvironmentVariables['HERMES_YOLO_MODE'] = '1'
+    if ($Action -eq 'LibraryChat') { $startInfo.EnvironmentVariables['TIIT_LEARNING_OFF'] = 'fixture-inherited' }
     $startInfo.EnvironmentVariables['TIIT_LEARNING_TEST_ENGINE'] = $engine
     $startInfo.EnvironmentVariables['TIIT_LEARNING_TEST_DISTRIBUTION'] = $distribution
     $startInfo.EnvironmentVariables['TIIT_LEARNING_TEST_STATE'] = $state
@@ -74,20 +75,29 @@ function Invoke-ChatFixture([string]$Mode, [string]$ProviderId = 'openai-codex',
             $tracePath = Join-Path $state $name
             if (Test-Path -LiteralPath $tracePath) { [IO.File]::ReadAllText($tracePath) }
         }
-        Assert-True ($process.ExitCode -eq 0) ("$Mode chat failed ({0}): {1} {2}`n{3}" -f $process.ExitCode, $stdout.Result, $stderr.Result, $trace)
+        $expectedExit = if ($Mode -eq 'study-incomplete') { 2 } else { 0 }
+        Assert-True ($process.ExitCode -eq $expectedExit) ("$Mode chat failed ({0}): {1} {2}`n{3}" -f $process.ExitCode, $stdout.Result, $stderr.Result, ($trace -join "`n"))
     } finally {
         $process.Dispose()
     }
     $snapshotPath = Join-Path $state 'chat-start.json'
     $expectSync = $Action -ne 'AuditSkills'
-    Assert-True ((Test-Path -LiteralPath (Join-Path $state 'before-chat.started') -PathType Leaf) -eq $expectSync) "${Mode}: unexpected startup sync state."
+    $expectBefore = $Action -in 'Chat', 'StudyProject'
+    Assert-True ((Test-Path -LiteralPath (Join-Path $state 'before-chat.started') -PathType Leaf) -eq $expectBefore) "${Mode}: unexpected startup sync state."
     Assert-True (Test-Path -LiteralPath $snapshotPath -PathType Leaf) "${Mode}: Hermes did not start."
     $snapshot = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($snapshotPath))
-    Assert-True ($snapshot.local -and $snapshot.requested -eq $expectSync -and $snapshot.correctFolder -and $snapshot.correctModel) "${Mode}: local profile, startup sync request, workspace or model did not reach Hermes. $($snapshot | ConvertTo-Json -Compress)"
-    Assert-True ($snapshot.correctStudy -and !$snapshot.oneShot -and !$snapshot.yolo) "${Mode}: study prompt transport changed or ordinary chat gained study/one-shot/yolo flags."
-    Assert-True ($snapshot.imported -eq ($expectSync -and $Mode -ne 'offline')) "${Mode}: skill visibility at Hermes startup did not match sync outcome."
+    Assert-True ($snapshot.local -and $snapshot.requested -eq $expectBefore -and $snapshot.correctFolder -and $snapshot.correctModel) "${Mode}: local profile, startup sync request, workspace or model did not reach Hermes. $($snapshot | ConvertTo-Json -Compress)"
+    Assert-True ($snapshot.correctStudy -and $snapshot.oneShot -eq ($Action -eq 'StudyProject') -and !$snapshot.yolo) "${Mode}: unexpected prompt transport or chat flags."
+    Assert-True ($snapshot.imported -eq ($expectBefore -and $Mode -ne 'offline')) "${Mode}: skill visibility at Hermes startup did not match sync outcome."
     if ($snapshot.queryPath) {
         Assert-True (!(Test-Path -LiteralPath $snapshot.queryPath)) "${Mode}: rendered query-file remained after Hermes exited."
+    }
+    if ($Action -eq 'StudyProject') {
+        $projectId = $startInfo.EnvironmentVariables['TIIT_LEARNING_TEST_PROJECT_ID']
+        $status = & $python -I -B -X utf8 (Join-Path $distribution 'project-study.py') --status --profile $profile --project-directory $workspace --project-id $projectId
+        $progress = ConvertFrom-Json -InputObject ($status -join '')
+        $expected = if ($Mode -eq 'study-incomplete') { 'incomplete' } else { 'confirmed' }
+        Assert-True ($progress.modules.Count -eq 1 -and $progress.modules[0].status -eq $expected) "${Mode}: unexpected study progress."
     }
     if (!$expectSync) {
         Assert-True (!(Test-Path -LiteralPath (Join-Path $state 'sync-called'))) 'Audit tried to sync the library.'
@@ -103,6 +113,9 @@ function Invoke-ChatFixture([string]$Mode, [string]$ProviderId = 'openai-codex',
     Assert-True (Test-Path -LiteralPath $queued -PathType Leaf) "${Mode}: no post-exit sync request."
     $queue = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($queued))
     Assert-True ($queue.order -eq 'after Hermes') "${Mode}: post-exit sync was requested before Hermes completed."
+    if ($Action -eq 'LibraryChat') {
+        Assert-True ($queue.learningOff -ceq 'fixture-inherited' -and $queue.yolo -ceq '1') 'Library chat flags leaked into post-exit sync.'
+    }
     # The detached process still holds its working directory until it exits,
     # even after publishing the marker used for the ordering assertion.
     $worker = Get-Process -Id $queue.process -ErrorAction SilentlyContinue
@@ -160,7 +173,8 @@ function Invoke-AccountFixture([string]$Mode, [string]$Script, [string[]]$Option
     [void][IO.Directory]::CreateDirectory($profile)
     [IO.File]::WriteAllText((Join-Path $profile 'distribution.yaml'), 'name: tiit')
     $environment = @{
-        Path = "$fakeBin;$env:Path"
+        Path = $fixturePath
+        LOCALAPPDATA = $state
         TIIT_LEARNING_TEST_ENGINE = $engine
         TIIT_LEARNING_TEST_DISTRIBUTION = $distribution
         TIIT_LEARNING_TEST_STATE = $state
@@ -169,7 +183,54 @@ function Invoke-AccountFixture([string]$Mode, [string]$Script, [string[]]$Option
     $result = Invoke-TiitPrepareScript $engine (Join-Path $distribution $Script) 25 $environment $Options
     Assert-True ($result.Code -eq $ExpectedCode) "$Mode returned exit $($result.Code). $($result.ErrorText)"
     Assert-True (!(Test-Path -LiteralPath (Join-Path $state 'unexpected-hermes'))) "$Mode ran an unexpected Hermes command."
-    [pscustomobject]@{ Directory = $state; Text = $result.Text }
+    [pscustomobject]@{ Directory = $state; Text = $result.Text; ErrorText = $result.ErrorText }
+}
+
+function Invoke-SkillOpenFixture([string]$Mode, [string]$Action, [string]$Id, [string]$Viewer = '') {
+    $state = Join-Path $testRoot $Mode
+    $profile = Join-Path $state 'profile'
+    $skills = Join-Path $profile 'skills'
+    $folder = Join-Path $skills 'workflow\portable-fixture'
+    if ($Mode -eq 'skill hidden') { $folder = Join-Path $skills 'project-start' }
+    $junction = $null
+    if ($Mode -eq 'skill junction') {
+        $outside = Join-Path $state 'outside fixture'
+        $folder = Join-Path $outside 'portable-fixture'
+        [void][IO.Directory]::CreateDirectory($folder)
+        [void][IO.Directory]::CreateDirectory($skills)
+        $junction = Join-Path $skills 'workflow'
+        New-Item -ItemType Junction -Path $junction -Target $outside | Out-Null
+    }
+    [void][IO.Directory]::CreateDirectory($folder)
+    if ($Mode -ne 'skill missing') {
+        [IO.File]::WriteAllText((Join-Path $folder 'SKILL.md'), "---`nname: portable-fixture`ndescription: Synthetic fixture`nscope: portable`n---`nInstructions")
+    }
+    [IO.File]::WriteAllText((Join-Path $folder 'different.py'), 'Fixture code must not be executed.')
+    [IO.File]::WriteAllText((Join-Path $skills '.usage.json'), '{"portable-fixture":{"created_by":"agent"}}')
+    try {
+        $expectedCode = if ($Viewer) { 0 } else { 1 }
+        $expectedViewer = if ($Viewer) { Join-Path $state $Viewer }
+        foreach ($application in @((Join-Path $state 'System32\notepad.exe'), (Join-Path $state 'Windows\explorer.exe'), $expectedViewer)) {
+            if ($application) {
+                [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($application))
+                [IO.File]::WriteAllText($application, 'No executable code in the isolated viewer fixture.')
+            }
+        }
+        $open = Invoke-AccountFixture $Mode 'setup.ps1' @('-Action', $Action, '-SkillId', $Id) $expectedCode
+        $launchFile = Join-Path $state 'skill-viewer.json'
+        Assert-True ([string]::IsNullOrWhiteSpace($open.Text)) "$Mode printed private catalog data."
+        if (!$Viewer) {
+            Assert-True (!(Test-Path -LiteralPath $launchFile)) "$Mode reached a viewer despite refusal."
+            Assert-True ($open.ErrorText -ceq 'Не удалось открыть навык. Перечитайте каталог в разделе «Опыт».') "$Mode exposed an unexpected error message."
+            return
+        }
+        $launch = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($launchFile))
+        $target = if ($Action -eq 'OpenSkillFile') { Join-Path $folder 'SKILL.md' } else { $folder }
+        Assert-True ($launch.viewer -ceq $expectedViewer -and $launch.arguments -ceq ('"' + $target + '"') -and
+            $launch.workingDirectory -ceq ([IO.Path]::GetDirectoryName($expectedViewer)) -and !$launch.useShellExecute) "$Mode passed incorrect arguments to the viewer."
+    } finally {
+        if ($junction) { [IO.Directory]::Delete($junction) }
+    }
 }
 
 try {
@@ -182,10 +243,35 @@ $fixtureCommand = (Get-Command hermes -CommandType Application | Select-Object -
 if ($fixtureCommand -ine (Join-Path (Split-Path -Parent $PSScriptRoot) 'fixture bin\hermes.cmd')) { throw "Fixture Hermes was not selected: $fixtureCommand" }
 '@
     $setupSource = $setupSource.Replace('    Initialize-TiitProcessEnvironment', "$isolationCheck`r`n    Initialize-TiitProcessEnvironment")
+    $viewerLaunch = '$viewerProcess = [Diagnostics.Process]::Start($viewerStartInfo)'
+    $viewerStub = @'
+[IO.File]::WriteAllText((Join-Path $env:TIIT_LEARNING_TEST_STATE 'skill-viewer.json'), (@{
+    viewer = $viewerStartInfo.FileName
+    arguments = $viewerStartInfo.Arguments
+    workingDirectory = $viewerStartInfo.WorkingDirectory
+    useShellExecute = $viewerStartInfo.UseShellExecute
+} | ConvertTo-Json -Compress))
+$viewerProcess = Get-Process -Id $PID -ErrorAction Stop
+'@
+    Assert-True ($setupSource.Contains($viewerLaunch)) 'The isolated setup cannot intercept the skill viewer.'
+    $setupSource = $setupSource.Replace($viewerLaunch, $viewerStub)
+    foreach ($directory in 'Windows', 'LocalApplicationData', 'ProgramFiles', 'ProgramFilesX86') {
+        $setupSource = $setupSource.Replace("[Environment]::GetFolderPath('$directory')",
+            ('(Join-Path $env:TIIT_LEARNING_TEST_STATE ''{0}'')' -f $directory))
+    }
+    $setupSource = $setupSource.Replace('[Environment]::SystemDirectory', '(Join-Path $env:TIIT_LEARNING_TEST_STATE ''System32'')')
+    $catalogRead = '$catalog = ConvertFrom-Json -InputObject $catalogText -ErrorAction Stop'
+    $staleCatalog = @'
+if ($env:TIIT_LEARNING_TEST_MODE -in 'skill missing', 'skill junction') { $catalog = @{skills = @(@{id = $Id})} }
+'@
+    Assert-True ($setupSource.Contains($catalogRead)) 'The isolated setup cannot substitute a stale skill catalog.'
+    $setupSource = $setupSource.Replace($catalogRead, "$catalogRead`r`n$staleCatalog")
     [IO.File]::WriteAllText((Join-Path $distribution 'setup.ps1'), $setupSource, $utf8)
     Copy-Item -LiteralPath (Join-Path $repoRoot 'runtime.ps1') -Destination $distribution
     Copy-Item -LiteralPath (Join-Path $repoRoot 'status.ps1') -Destination $distribution
     Copy-Item -LiteralPath (Join-Path $repoRoot 'skill-catalog.py') -Destination $distribution
+    Copy-Item -LiteralPath (Join-Path $repoRoot 'project-study.py') -Destination $distribution
+    Copy-Item -LiteralPath (Join-Path $repoRoot 'study-advice.py') -Destination $distribution
     Copy-Item -LiteralPath (Join-Path $repoRoot 'plugins') -Destination $distribution -Recurse
     Copy-Item -LiteralPath (Join-Path $repoRoot 'prompts') -Destination $distribution -Recurse
     @'
@@ -221,7 +307,8 @@ if ($arguments[0] -eq 'profile' -and $arguments[1] -eq 'show') {
     exit 0
 }
 if ($arguments[0] -eq 'profile' -and $arguments[1] -eq 'info') {
-    "Source: $env:TIIT_LEARNING_TEST_DISTRIBUTION"
+    if ($env:TIIT_LEARNING_TEST_MODE -eq 'skill foreign') { "Source: $state" }
+    else { "Source: $env:TIIT_LEARNING_TEST_DISTRIBUTION" }
     exit 0
 }
 if (($arguments -join ' ') -eq '-p tiit config get model --json') {
@@ -248,26 +335,42 @@ $inputIndex = [Array]::IndexOf([string[]]$arguments, '--in')
 $providerIndex = [Array]::IndexOf([string[]]$arguments, '--provider')
 $modelIndex = [Array]::IndexOf([string[]]$arguments, '--model')
 $queryIndex = [Array]::IndexOf([string[]]$arguments, '--query-file')
-$studyMode = $env:TIIT_LEARNING_TEST_MODE -eq 'study-project'
+$studyMode = $env:TIIT_LEARNING_TEST_MODE -in 'study-project', 'study-incomplete'
 $auditMode = $env:TIIT_LEARNING_TEST_MODE -eq 'audit-skills'
+$libraryMode = $env:TIIT_LEARNING_TEST_MODE -eq 'library-chat'
 $promptOkay = !$studyMode -and !$auditMode -and $queryIndex -lt 0
 $cwdOkay = $inputIndex -ge 0 -and $inputIndex + 1 -lt $arguments.Count -and $arguments[$inputIndex + 1] -eq $env:TIIT_LEARNING_TEST_HERMES_CWD
 $inputFolder = if ($inputIndex -ge 0) { $arguments[$inputIndex + 1] }
 $promptPath = $null
-if (($studyMode -or $auditMode) -and $queryIndex -ge 0 -and $queryIndex + 1 -lt $arguments.Count) {
+$receiptToken = $null
+if ($libraryMode) {
+    $expected = @('-p', 'tiit', '--cli', 'chat', '--in', $skills, '--toolsets', 'skills', '--ignore-rules',
+        '--provider', $env:TIIT_LEARNING_TEST_PROVIDER, '--model', 'fixture-model')
+    $promptOkay = (($arguments -join [char]0) -ceq ($expected -join [char]0) -and
+        $env:HERMES_YOLO_MODE -eq '0' -and $env:TIIT_LEARNING_OFF -eq '1')
+    $cwdOkay = ($env:TIIT_LEARNING_TEST_HERMES_CWD -ceq $skills)
+} elseif ($studyMode -and $queryIndex -ge 0 -and $arguments[$queryIndex + 1] -eq 'fixture-stdin') {
+    [Console]::InputEncoding = [Text.UTF8Encoding]::new($false)
+    $task = [Console]::In.ReadToEnd()
+    $formatIndex = [Array]::IndexOf([string[]]$arguments, '--format')
+    $cwdOkay = $inputFolder -eq '.' -and $env:TIIT_LEARNING_TEST_HERMES_CWD -like '*fixture проект *'
+    $promptOkay = ($env:HERMES_YOLO_MODE -eq '0' -and $env:TIIT_LEARNING_OFF -eq '1' -and
+        !$task.Contains($state) -and $formatIndex -ge 0 -and $arguments[$formatIndex + 1] -eq 'stream-json')
+    $required = @('Изучение модулей проекта TIIT', 'skills_list', 'skill_view', 'skill_manage',
+        '60 знаков', 'проект', "project_id: ""$env:TIIT_LEARNING_TEST_PROJECT_ID""",
+        'project-overview', 'scripts/', 'независимо подтверди', 'сохраняются')
+    foreach ($requiredText in $required) {
+        if (!$task.Contains($requiredText)) { $promptOkay = $false }
+    }
+    if ($task -match 'TIIT_STUDY_RECEIPT ([a-f0-9]{32})') { $receiptToken = $Matches[1] }
+    if (!$receiptToken) { $promptOkay = $false }
+} elseif ($auditMode -and $queryIndex -ge 0 -and $queryIndex + 1 -lt $arguments.Count) {
     $promptPath = [IO.Path]::GetFullPath($arguments[$queryIndex + 1])
     if ($promptPath.StartsWith(($state + '\'), [StringComparison]::OrdinalIgnoreCase) -and (Test-Path -LiteralPath $promptPath -PathType Leaf)) {
         $task = [IO.File]::ReadAllText($promptPath)
         $promptOkay = $env:HERMES_YOLO_MODE -eq '0' -and !$task.Contains($state)
-        $required = if ($studyMode) {
-            @('Составь карту', 'Для каждого раздела', 'skills_list', 'skill_view', 'skill_manage',
-                'Повторно прочитай каталог', 'отчёт покрытия', 'оставь без изменений', 'установки зависимостей',
-                'платного оценочного прогона', 'названием, подтверждённым', "project_id: `"$env:TIIT_LEARNING_TEST_PROJECT_ID`"",
-                'scripts/', 'параметризуемую версию', 'независимо подтверди', 'после завершения записи')
-        } else {
-            @('всю представленную личную библиотеку', 'дублирующиеся', 'категории и проектную привязку',
-                'дождись отдельного решения', 'Проверка макета', 'Сверить единицы измерения')
-        }
+        $required = @('всю представленную личную библиотеку', 'дублирующиеся', 'категории и проектную привязку',
+            'дождись отдельного решения', 'Проверка макета', 'Сверить единицы измерения')
         foreach ($requiredText in $required) {
             if (!$task.Contains($requiredText)) { $promptOkay = $false }
         }
@@ -294,12 +397,30 @@ if (($studyMode -or $auditMode) -and $queryIndex -ge 0 -and $queryIndex + 1 -lt 
     yolo = ($arguments -contains '--yolo')
 } | ConvertTo-Json -Compress | Set-Content -LiteralPath (Join-Path $state 'chat-start.json') -Encoding UTF8
 [IO.File]::WriteAllText((Join-Path $state 'chat-completed'), 'completed')
+if ($studyMode) {
+    $events = @(
+        @{type='tool_use'; name='read_file'; tool_call_id='r1'; input=@{path='README.md'}}
+        @{type='tool_result'; name='read_file'; tool_call_id='r1'; is_error=$false; output='{"path":"README.md"}'}
+        @{type='tool_use'; name='skills_list'; tool_call_id='r2'; input=@{}}
+        @{type='tool_result'; name='skills_list'; tool_call_id='r2'; is_error=$false; output='{"skills":[]}'}
+    )
+    foreach ($event in $events) { [Console]::Out.WriteLine(($event | ConvertTo-Json -Depth 4 -Compress)) }
+    $reply = 'Study ended with no module receipt.'
+    if ($env:TIIT_LEARNING_TEST_MODE -eq 'study-project' -and $receiptToken) {
+        $row = @{id='project-overview'; status='verified'; scenario='Fixture scenario read'; evidence=@('README.md')
+            gaps='No missing fixture workflow'; library='There are no matching fixture skills'; blocker=''; saved=@()}
+        $reply = "TIIT_STUDY_RECEIPT $receiptToken " + (ConvertTo-Json -InputObject @($row) -Depth 4 -Compress)
+    }
+    [Console]::Out.WriteLine((@{type='result'; exit_code=0; text=$reply} | ConvertTo-Json -Compress))
+}
 exit 0
 '@ | Set-Content -LiteralPath (Join-Path $fakeBin 'hermes-stub.ps1') -Encoding UTF8
     @'
 @echo off
 set "TIIT_LEARNING_TEST_HERMES_CWD=%CD%"
-"%TIIT_LEARNING_TEST_ENGINE%" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%~dp0hermes-stub.ps1" %* 2>>"%TIIT_LEARNING_TEST_STATE%\hermes-errors"
+rem Windows PowerShell 5.1's -File parser reserves a bare dash.
+set "TIIT_FIXTURE_ARGS=%*"
+"%TIIT_LEARNING_TEST_ENGINE%" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%~dp0hermes-stub.ps1" %TIIT_FIXTURE_ARGS:--query-file -=--query-file fixture-stdin% 2>>"%TIIT_LEARNING_TEST_STATE%\hermes-errors"
 exit /b %errorlevel%
 '@ | Set-Content -LiteralPath (Join-Path $fakeBin 'hermes.cmd') -Encoding ASCII
     @'
@@ -311,7 +432,7 @@ if (!$BeforeChat) {
     $order = if (Test-Path -LiteralPath (Join-Path $state 'chat-completed') -PathType Leaf) { 'after Hermes' } else { 'too early' }
     $marker = Join-Path $state 'after-chat.queued'
     $partial = $marker + '.tmp'
-    $record = @{ order = $order; process = $PID } | ConvertTo-Json -Compress
+    $record = @{ order = $order; process = $PID; learningOff = $env:TIIT_LEARNING_OFF; yolo = $env:HERMES_YOLO_MODE } | ConvertTo-Json -Compress
     [IO.File]::WriteAllText($partial, $record)
     [IO.File]::Move($partial, $marker)
     exit 0
@@ -332,12 +453,29 @@ exit 0
     Invoke-ChatFixture 'offline'
     Invoke-ChatFixture 'other-provider' 'qwen-oauth'
     Invoke-ChatFixture 'study-project' 'openai-codex' 'StudyProject'
+    Invoke-ChatFixture 'study-incomplete' 'openai-codex' 'StudyProject'
     Invoke-ChatFixture 'audit-skills' 'openai-codex' 'AuditSkills'
+    Invoke-ChatFixture 'library-chat' 'openai-codex' 'LibraryChat'
+    $null = Invoke-AccountFixture 'library-missing' 'setup.ps1' @('-Action', 'LibraryChat') 1
+    Invoke-SkillOpenFixture 'skill folder' 'OpenSkillFolder' 'workflow/portable-fixture' 'Windows\explorer.exe'
+    Invoke-SkillOpenFixture 'skill notepad' 'OpenSkillFile' 'workflow/portable-fixture' 'System32\notepad.exe'
+    Invoke-SkillOpenFixture 'skill code file' 'OpenSkillFile' 'workflow/portable-fixture' 'LocalApplicationData\Programs\Microsoft VS Code\Code.exe'
+    Invoke-SkillOpenFixture 'skill machine code' 'OpenSkillFile' 'workflow/portable-fixture' 'ProgramFiles\Microsoft VS Code\Code.exe'
+    Invoke-SkillOpenFixture 'skill invalid' 'OpenSkillFolder' '../portable-fixture'
+    Invoke-SkillOpenFixture 'skill foreign' 'OpenSkillFile' 'workflow/portable-fixture'
+    Invoke-SkillOpenFixture 'skill hidden' 'OpenSkillFile' 'project-start'
+    Invoke-SkillOpenFixture 'skill missing' 'OpenSkillFile' 'workflow/portable-fixture'
+    Invoke-SkillOpenFixture 'skill junction' 'OpenSkillFolder' 'workflow/portable-fixture'
     $missingStudyFolder = Join-Path $testRoot 'missing selected project'
     $emptyStudyFolder = Join-Path $testRoot 'empty selected project'
     [void][IO.Directory]::CreateDirectory($emptyStudyFolder)
     Invoke-StudyInputFailure 'study-missing-folder' $missingStudyFolder 'Выбранная папка проекта недоступна.'
     Invoke-StudyInputFailure 'study-empty-folder' $emptyStudyFolder 'Выбранная папка проекта пуста.'
+    $deleteAdvice = Invoke-AccountFixture 'delete-advice' 'setup.ps1' @(
+        '-Action', 'DeleteStudyAdvice', '-AdviceId', 'all', '-ProjectDirectory', $emptyStudyFolder
+    ) 0
+    $deleted = ConvertFrom-Json -InputObject $deleteAdvice.Text
+    Assert-True ($deleted.ok -and $deleted.cards.Count -eq 0) 'Advice could not be cleared for an empty selected project.'
 
     $saveOptions = @('-Action', 'SaveModel', '-Provider', 'openai-codex', '-ModelId', 'fixture-model')
     $account = Invoke-AccountFixture 'save-saved' 'setup.ps1' $saveOptions 0

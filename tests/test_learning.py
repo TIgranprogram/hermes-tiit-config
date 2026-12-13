@@ -6,6 +6,7 @@ are inputs to validation, not a simulated model or evidence-generation algorithm
 import importlib.util
 import json
 import os
+import runpy
 import shutil
 import sqlite3
 import subprocess
@@ -14,7 +15,9 @@ import tempfile
 from argparse import Namespace
 from datetime import datetime, timedelta, timezone
 import unittest
+from contextlib import nullcontext
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 
@@ -78,6 +81,224 @@ class LearningEvidenceTests(unittest.TestCase):
             self.assertIn(learning._digest(text.encode())[:12], hint)
         path.unlink()
         self.assertIsNone(select(user_message="Проверка парсера"))
+
+    def test_automatic_skill_card_uses_safe_russian_fields_or_existing_summary(self):
+        prefix = "tiit-learned-0123456789ab-"
+        proposal = json.loads(answer(0))
+        valid = dict(proposal, card_when="При выпуске новой версии", card_action="Сверяет работу парсера",
+                     card_result="Понятно, какие входы обработаны", card_idea="Добавить проверку пустого ввода")
+
+        def metadata(data):
+            _, _, content, _ = learning._build_skill(json.dumps(data), prefix, {0: "fixture"})
+            return learning._frontmatter(content.encode("utf-8"))
+
+        for key in ("card_when", "card_action", "card_result", "card_idea"):
+            self.assertEqual(metadata(valid)[key], valid[key])
+        unsafe = dict(proposal, card_when=r"Открой D:\private\secret.txt", card_action=proposal["steps"][0],
+                      card_result="Check output", card_idea="Секретный токен: fixture-secret")
+        for actual in (metadata(proposal), metadata(unsafe)):
+            self.assertEqual(actual["card_when"], proposal["conditions"])
+            self.assertEqual(actual["card_action"], proposal["description"])
+            self.assertEqual(actual["card_result"], proposal["verification"])
+            self.assertNotIn("card_idea", actual)
+
+    def test_hints_rank_nested_personal_skills_with_explicit_scope_and_omit_external_text(self):
+        root, hooks, reviewer = self.local_hooks()
+        skills = root / "skills"
+        prefix = learning.project_prefix(root)
+        project_id = prefix.removeprefix("tiit-learned-").removesuffix("-")
+        name, _, body, _ = learning._build_skill(answer(0), prefix, {0: "ok"})
+
+        def write(location, text):
+            path = skills / location / "SKILL.md"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-8")
+
+        def ordinary(locator, scope, title):
+            write(locator, f"---\nname: {locator.split('/')[-1]}\ntitle: {title}\n{scope}---\n"
+                           "EXTERNAL_BODY_SENTINEL\n")
+
+        nested = "software-development/session-ui/restore-saved-analysis"
+        write(name, body)
+        ordinary(nested, f'scope: "project"\nproject_id: \'{project_id}\'\n', "Повторное открытие разбора материалов")
+        ordinary("workflow/render/vector-check", "scope: portable\n", "Экспорт векторного PDF")
+        ordinary("workflow/other-project", "scope: project\nproject_id: 0123456789ab\n", "Повторное открытие разбора материалов")
+        ordinary("workflow/unbound", f"project_id: {project_id}\n", "Повторное открытие разбора материалов")
+        ordinary("workflow/ambiguous", f"scope: portable\nscope: project\nproject_id: {project_id}\n", "Повторное открытие разбора материалов")
+        ordinary("workflow/hub-skill", "scope: portable\n", "Повторное открытие разбора материалов")
+        ordinary("workflow/bundled-skill", "scope: portable\n", "Повторное открытие разбора материалов")
+        ordinary("workflow/hub-skill/subpackage", "scope: portable\n", "Повторное открытие разбора материалов")
+        ordinary(f"{nested}/scripts/script-skill", "scope: portable\n", "Повторное открытие разбора материалов")
+        (skills / ".bundled_manifest").write_text("bundled-skill:checksum\n", encoding="utf-8")
+        (skills / ".hub").mkdir()
+        (skills / ".hub" / "lock.json").write_text('{"installed":{"hub-skill":{}}}', encoding="utf-8")
+
+        select = hooks["pre_llm_call"]
+        user_message = "Как проверить повторное открытие разбора материалов?"
+        context = select(user_message=user_message, task_id="task", turn_id="turn", platform="cli")["context"]
+        self.assertIn(nested, context)
+        self.assertIn(name, select(user_message="Проверка парсера")["context"])
+        self.assertIn("workflow/render/vector-check", select(user_message="Экспорт векторного PDF")["context"])
+        self.assertIsNone(select(user_message="Как искать материал в другом продукте?"))
+        history = successful_history()
+        history[0]["content"] = user_message
+        hooks["post_llm_call"](side_question_token="fixture", conversation_history=history,
+                               assistant_response="Проверка прошла", platform="cli")
+        prompt = reviewer.call_args.args[1]
+        self.assertIn(nested, prompt)
+        for private in ("other-project", "unbound", "ambiguous", "hub-skill", "bundled-skill", "script-skill",
+                        "EXTERNAL_BODY_SENTINEL", "Повторное открытие разбора материалов"):
+            self.assertNotIn(private, context)
+            self.assertNotIn(private, prompt)
+
+    def test_post_hook_cannot_overwrite_unmanaged_file_at_managed_name(self):
+        root, hooks, reviewer = self.local_hooks()
+        prefix = learning.project_prefix(root)
+        name, _, _, _ = learning._build_skill(answer(0), prefix, {0: "ok"})
+        path = root / "skills" / name / "SKILL.md"
+        path.parent.mkdir(parents=True)
+        original = f"---\nname: {name}\n---\n\nДругой автор цитирует {learning.SKILL_MARKER}\n".encode()
+        path.write_bytes(original)
+        modules = {
+            "agent.prompt_builder": SimpleNamespace(clear_skills_system_prompt_cache=Mock()),
+            "tools.skill_usage": SimpleNamespace(is_locked=lambda _: False, record_created=Mock(), skill_file_lock=lambda _: nullcontext()),
+            "tools.skills_guard": SimpleNamespace(scan_skill=Mock(), should_allow_install=Mock(return_value=(True, ""))),
+            "tools.skills_tool": SimpleNamespace(clear_skills_cache=Mock()),
+        }
+        with patch.dict(sys.modules, modules):
+            for previous in ("", learning._digest(original)):
+                reviewer.return_value = answer(0, previous=previous, improvement="Пройден новый тест" if previous else "")
+                hooks["post_llm_call"](side_question_token=previous or "create", conversation_history=successful_history(),
+                                       assistant_response="Проверка прошла", platform="cli")
+                self.assertEqual(path.read_bytes(), original)
+            modules["tools.skills_guard"].scan_skill.assert_not_called()
+
+            path.unlink()
+            path.parent.rmdir()
+            reviewer.return_value = answer(0)
+            with patch.object(learning, "_queue_sync"):
+                hooks["post_llm_call"](side_question_token="valid-create", conversation_history=successful_history(),
+                                       assistant_response="Проверка прошла", platform="cli")
+                created = path.read_bytes()
+                self.assertIn(learning.SKILL_MARKER.encode(), created)
+                updated = json.loads(answer(0, previous=learning._digest(created), improvement="Пройден новый тест"))
+                updated.update(source=name, steps=["Запустить набор с новым тестом"])
+                reviewer.return_value = json.dumps(updated)
+                hooks["post_llm_call"](side_question_token="valid-update", conversation_history=successful_history(),
+                                       assistant_response="Проверка прошла", platform="cli")
+                self.assertIn("Запустить набор с новым тестом", path.read_text(encoding="utf-8"))
+
+    def test_graph_ranks_verified_application_and_reconciles_local_changes(self):
+        root, hooks, _ = self.local_hooks()
+        skills = root / "skills"
+        selected = learning.project_prefix(root).removeprefix("tiit-learned-").removesuffix("-")
+        other = "fedcba987654"
+        a, b = "workflow/a-check", "workflow/b-check"
+
+        def write(name):
+            path = skills / name / "SKILL.md"
+            path.parent.mkdir(parents=True)
+            path.write_text("---\nname: " + path.parent.name + "\ntitle: Сверка векторного PDF\nscope: portable\n---\n",
+                            encoding="utf-8")
+            return path
+
+        first, second = write(a), write(b)
+        (skills / ".bundled_manifest").write_text("fixture:checksum\n", encoding="utf-8")
+        scripts = second.parent / "scripts"
+        scripts.mkdir()
+        script = scripts / "verify.py"
+        script.write_text("fixture only", encoding="utf-8")
+        select = hooks["pre_llm_call"]
+        query = "Как выполнить сверку векторного PDF?"
+
+        def first_hint():
+            context = select(user_message=query, platform="cli")["context"]
+            return a if context.index(a) < context.index(b) else b
+
+        self.assertEqual(first_hint(), a)
+        before = learning.graph_stats(root)
+        self.assertEqual((before["skills"], before["scripts"], before["verified"]), (2, 1, 0))
+        graph = root / learning.GRAPH_FILE
+        unchanged = graph.stat().st_mtime_ns
+        self.assertTrue(learning.refresh_graph(root))
+        self.assertEqual(unchanged, graph.stat().st_mtime_ns)
+
+        messages = successful_history()
+        messages[0]["content"] = query
+        messages[1:1] = [
+            {"role": "assistant", "tool_calls": [{"id": "view", "function": {"name": "skill_view", "arguments": json.dumps({"name": b})}}]},
+            {"role": "tool", "tool_call_id": "view", "content": json.dumps({"success": True, "path": b + "/SKILL.md",
+                                                                               "skill_dir": str(second.parent)})},
+        ]
+        post = hooks["post_llm_call"]
+        common = dict(side_question_token=None, platform="cli", session_id="fixture")
+        post(conversation_history=messages[:3], assistant_response=f"Прочитал {b}", **common)
+        post(conversation_history=messages, assistant_response=f"Прочитал {b}", **common)
+        self.assertEqual(learning.graph_stats(root)["verified"], 0)
+        for turn in ("first", "replay"):
+            post(conversation_history=messages, assistant_response=f"Использовал {b}", turn_id=turn, **common)
+        self.assertEqual(learning.graph_stats(root)["verified"], 1)
+        self.assertEqual(first_hint(), b)
+        self.assertEqual(learning._graph_weights(root, other), {})
+
+        memories = root / "memories"
+        memories.mkdir()
+        memory = memories / "MEMORY.md"
+        memory.write_text(f"Приватная вымышленная строка с {b}. [tiit-skill:{other}:{a}]", encoding="utf-8")
+        self.assertTrue(learning.refresh_graph(root))
+        self.assertEqual(learning.graph_stats(root)["memory_edges"], 1)
+        self.assertEqual(learning._graph_weights(root, other), {learning._graph_key(a): 0.1})
+        contents = graph.read_bytes()
+        for raw in (a.encode(), b.encode(), b"fixture", b"verify.py", "Приватная вымышленная строка".encode()):
+            self.assertNotIn(raw, contents)
+
+        script.write_text("changed fixture", encoding="utf-8")
+        self.assertEqual(first_hint(), a)
+        self.assertEqual(learning.graph_stats(root)["verified"], 0)
+        first.rename(first.with_name("archived.md"))
+        self.assertTrue(learning.refresh_graph(root))
+        self.assertEqual((learning.graph_stats(root)["skills"], learning.graph_stats(root)["memory_edges"]), (1, 0))
+        self.assertNotEqual(before["snapshot"], learning.graph_stats(root)["snapshot"])
+        graph.write_bytes(b"broken database")
+        self.assertIn(b, select(user_message=query)["context"])
+
+    def test_graph_counts_the_exact_documented_syntax_check_after_a_native_view(self):
+        root, hooks, _ = self.local_hooks()
+        folder = root / "skills" / "workflow" / "model-pair"
+        folder.mkdir(parents=True)
+        skills = root / "skills"
+        (skills / ".bundled_manifest").write_text("fixture:checksum\n", encoding="utf-8")
+        source = folder / "SKILL.md"
+        source.write_text("---\nname: model-pair\ntitle: Проверка выбора моделей\nscope: portable\n---\n"
+                          "Проверь синтаксис командой `node --check tests/model-pair.mjs`.\n", encoding="utf-8")
+        self.assertTrue(learning.refresh_graph(root))
+
+        def invoke(command, exit_code=0, *, viewed_first=True, viewed_command=True):
+            view = [
+                {"role": "assistant", "tool_calls": [{"id": "view", "function": {"name": "skill_view", "arguments": '{"name":"model-pair"}'}}]},
+                {"role": "tool", "tool_call_id": "view", "content": json.dumps({
+                    "success": True, "skill_dir": str(folder), "path": r"workflow\model-pair\SKILL.md",
+                    "content": source.read_text(encoding="utf-8") if viewed_command else "Старая инструкция без проверки.",
+                })},
+            ]
+            terminal = successful_history()[1:]
+            terminal[0]["tool_calls"][0]["function"]["arguments"] = json.dumps({"command": command})
+            terminal[1]["content"] = json.dumps({"exit_code": exit_code, "output": ""})
+            history = [{"role": "user", "content": "Как проверить пары моделей в проекте?"}]
+            history.extend(view + terminal if viewed_first else terminal + view)
+            hooks["post_llm_call"](side_question_token=None, conversation_history=history, assistant_response="Проверка прошла",
+                                   platform="cli", session_id="fixture-graph-session")
+
+        exact = "node --check tests/model-pair.mjs"
+        invoke(exact, exit_code=1)
+        invoke(exact, viewed_first=False)
+        invoke(exact, viewed_command=False)
+        invoke("node --check tests/other.mjs")
+        invoke(exact + " && git status --short && echo done")
+        self.assertEqual(learning.graph_stats(root)["verified"], 0)
+        for _ in range(2):
+            invoke(exact + " && git status --short")
+        self.assertEqual(learning.graph_stats(root)["verified"], 1)
 
     def test_review_tracks_actual_attempt_not_callback_id(self):
         root, hooks, reviewer = self.local_hooks()
@@ -237,6 +458,96 @@ class LearningEvidenceTests(unittest.TestCase):
 
 
 class SkillCatalogTests(unittest.TestCase):
+    def test_same_named_local_projects_have_separate_advice_and_old_skills_stay_unassigned(self):
+        with tempfile.TemporaryDirectory(prefix="tiit-local-projects-") as temp:
+            base = Path(temp)
+            first = base / "a" / "demo"
+            second = base / "b" / "demo"
+            profile = base / "profile"
+            for path in (first, second, profile):
+                path.mkdir(parents=True)
+            expected = tuple(learning._digest(os.path.normcase(str(path.resolve())).encode())[:12] for path in (first, second))
+            self.assertNotEqual(*expected)
+            self.assertEqual(tuple(catalog.project_id_for_directory(path) for path in (first, second)), expected)
+
+            legacy = "tiit-learned-" + learning._digest(b"demo")[:12] + "-"
+            name, _, contents, _ = learning._build_skill(answer(0), legacy, {0: "ok"})
+            skills_dir = profile / "skills"
+            skill_file = skills_dir / name / "SKILL.md"
+            skill_file.parent.mkdir(parents=True)
+            skill_file.write_bytes(contents.encode())
+            all_skills = learning._library(skills_dir)
+            self.assertEqual([skill.name for skill in all_skills], [name])
+            for project in (first, second):
+                self.assertEqual(learning._applicable(all_skills, learning.project_prefix(project)), [])
+
+            advice = runpy.run_path(str(ROOT / "study-advice.py"))
+            values = {"goal": "Учебная цель", "value": "Учебная польза", "alternative": "Другой способ", "next": "Проверить формат"}
+            card = advice["save_advice"](profile, expected[0], "a" * 32, values)
+            args = [sys.executable, "-I", "-B", "-X", "utf8", str(ROOT / "skill-catalog.py"),
+                    "--profile", str(profile), "--project-directory", str(second)]
+            private_env = dict(os.environ, LOCALAPPDATA=str(base))
+
+            def catalogue(*options):
+                result = subprocess.run([*args, *options], capture_output=True, timeout=10, check=True, env=private_env)
+                return json.loads(result.stdout)
+
+            self.assertEqual(catalogue("--days", "7")["advice"]["cards"], [])
+            self.assertEqual(catalogue("--delete-advice", card["id"])["cards"], [])
+            self.assertEqual(catalogue("--delete-advice", "all")["cards"], [])
+            self.assertEqual(advice["list_advice"](profile, expected[0]), [card])
+            self.assertEqual(skill_file.read_bytes(), contents.encode())
+
+    def test_local_project_alias_uses_canonical_root(self):
+        with tempfile.TemporaryDirectory(prefix="tiit-project-alias-") as temp:
+            base = Path(temp)
+            project = base / "original"
+            project.mkdir()
+            alias = base / "different-name"
+            try:
+                alias.symlink_to(project, target_is_directory=True)
+            except OSError:
+                if os.name != "nt":
+                    raise
+                subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(alias), str(project)],
+                               check=True, capture_output=True, timeout=8)
+            self.assertEqual(learning.project_prefix(alias), learning.project_prefix(project))
+            self.assertEqual(catalog.project_id_for_directory(alias), catalog.project_id_for_directory(project))
+
+    def test_network_origin_stays_portable_and_local_git_origins_do_not_join_workspaces(self):
+        git = shutil.which("git")
+        if not git:
+            self.skipTest("Git CLI is unavailable")
+        with tempfile.TemporaryDirectory(prefix="tiit-project-origins-") as temp:
+            base = Path(temp)
+            first = base / "a" / "demo"
+            second = base / "b" / "demo"
+            git_env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+            for root in (first, second):
+                (root / "sub").mkdir(parents=True)
+                subprocess.run([git, "init", "--quiet", str(root)], check=True, timeout=8, env=git_env)
+
+            def origin(root, url):
+                subprocess.run([git, "-C", str(root), "config", "--local", "remote.origin.url", url],
+                               check=True, timeout=8, env=git_env)
+
+            def identity(path):
+                return catalog.project_id_for_directory(path)
+
+            before = (identity(first), identity(second))
+            self.assertNotEqual(*before)
+            for url in ((base / "shared.git").as_uri(), "file://server/share/shared.git", "ext::helper repo"):
+                origin(first, url)
+                origin(second, url)
+                self.assertEqual((identity(first / "sub"), identity(second / "sub")), before)
+
+            origin(first, "https://example.invalid/team/demo.git")
+            origin(second, "git@example.invalid:team/demo.git")
+            network = learning._digest(b"example.invalid/team/demo")[:12]
+            self.assertEqual((identity(first / "sub"), identity(second / "sub")), (network, network))
+            origin(second, "https://example.invalid/team/other.git")
+            self.assertNotEqual(identity(second / "sub"), network)
+
     def test_catalog_shares_project_identity_and_resolves_safe_project_names(self):
         with tempfile.TemporaryDirectory(prefix="tiit-project-identity-") as temp:
             base = Path(temp)

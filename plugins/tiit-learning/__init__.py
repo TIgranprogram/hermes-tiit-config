@@ -8,9 +8,9 @@ import sqlite3
 import subprocess
 import tempfile
 import time
+import unicodedata
 from contextlib import closing
 from dataclasses import dataclass
-from functools import lru_cache
 from pathlib import Path
 from threading import Lock
 from urllib.parse import urlsplit
@@ -18,12 +18,32 @@ from urllib.parse import urlsplit
 PLUGIN = "tiit-learning"
 LOG = logging.getLogger(__name__)
 SKILL_MARKER = "<!-- tiit-learning:v1 -->"
+MANAGED_SKILL_LIMIT = 8192
 PURPOSE = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 SKILL_NAME = re.compile(r"tiit-learned-([a-f0-9]{12})-([a-z0-9]+(?:-[a-z0-9]+)*)")
+SKILL_PATH_PART = re.compile(r"[^\W_][\w.-]{0,63}")
+PROJECT_ID = re.compile(r"[a-f0-9]{12}")
+SUPPORT_DIRS = {"references", "templates", "assets", "scripts"}
+IGNORED_DIRS = {"venv", "node_modules", "site-packages", "__pycache__"}
 AUDIT_WORKSPACE = re.compile(r"tiit-audit-[a-f0-9]{32}")
 DEFAULT_CATEGORY = "Работа с программными проектами"
 EXPERIENCE_POINTER = ".tiit-experience-launch.json"
 TURN_CLAIMS = ".tiit-learning-turns.sqlite3"
+GRAPH_FILE = ".tiit-skill-graph.sqlite3"
+DOCUMENTED_SYNTAX = re.compile(r"node --check ((?:\./)?[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*\.[cm]?js)")
+TRAILING_GIT_STATUS = {"git status --short", "git status --short --branch", "git status --branch --short"}
+MEMORY_SKILL_LINK = re.compile(r"\[tiit-skill:([a-f0-9]{12}):([^\]\r\n]{1,160})\]")
+GRAPH_SCHEMA = (
+    "CREATE TABLE IF NOT EXISTS graph_meta (snapshot TEXT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS graph_skills (skill_key TEXT PRIMARY KEY, revision TEXT NOT NULL, "
+    "project_id TEXT NOT NULL, scope TEXT NOT NULL, category_key TEXT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS graph_scripts (skill_key TEXT REFERENCES graph_skills ON DELETE CASCADE, "
+    "script_key TEXT, PRIMARY KEY (skill_key, script_key))",
+    "CREATE TABLE IF NOT EXISTS graph_memory (project_id TEXT, skill_key TEXT REFERENCES graph_skills ON DELETE CASCADE, "
+    "link_key TEXT, PRIMARY KEY (project_id, skill_key, link_key))",
+    "CREATE TABLE IF NOT EXISTS graph_verified (project_id TEXT, skill_key TEXT REFERENCES graph_skills ON DELETE CASCADE, "
+    "revision TEXT NOT NULL, check_key TEXT, PRIMARY KEY (project_id, skill_key, check_key))",
+)
 SEARCH_STOP = {"прове", "проек", "работ", "нужно", "созда", "измени", "найти", "using", "proje", "check", "verif"}
 PRODUCT_TERMS = {"@inventor", "@autocad"}
 CHECK_COMMAND = re.compile(
@@ -83,6 +103,8 @@ null, если ничего проверенного не добавилось. 
 допустимых свидетельств, previous — показанная ревизия навыка либо пустая строка при создании.
 При создании source, previous и improvement — пустые строки. Все текстовые поля однострочные.
 purpose: 1–38 символов, title и category: до 80, description: до 160, steps: 1–10 коротких строк.
+Поля card_when, card_action, card_result и необязательное card_idea — русские фразы до 320
+знаков о применении, назначении, результате и возможном улучшении, без команд, путей и списка шагов.
 Выбери существующую предметную категорию, если подходит; создай новую, только если подходящей
 нет. Название и категория на языке пользователя. scope=portable только для способа, который
 можно применить в других проектах той же области без проектных допущений. Чтобы обновить
@@ -112,7 +134,7 @@ def _digest(data):
 
 
 def _json(text):
-    if not isinstance(text, str):
+    if not isinstance(text, (str, bytes)):
         return None
     try:
         return json.loads(text)
@@ -193,29 +215,41 @@ def current_evidence(history):
     return evidence
 
 
-@lru_cache(maxsize=64)
+def _network_origin(root):
+    env = os.environ.copy()
+    for key in ("GIT_CONFIG", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS", "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR"):
+        env.pop(key, None)
+    try:
+        git = subprocess.run(
+            ["git", "-C", str(root), "config", "--local", "--no-includes", "--get", "remote.origin.url"],
+            capture_output=True, text=True, timeout=2, check=False, env=env,
+        )
+        remote = git.stdout.strip()
+        if git.returncode or not remote or any(ord(char) < 32 or char == "\\" for char in remote):
+            return None
+        if "://" in remote:
+            parsed = urlsplit(remote)
+            if parsed.scheme in {"http", "https", "ssh", "git+ssh", "ssh+git", "git", "ftp", "ftps"} and parsed.hostname:
+                path = parsed.path.strip("/").removesuffix(".git")
+                if path and not any(char.isspace() for char in parsed.hostname):
+                    return parsed.hostname + "/" + path
+        elif match := re.fullmatch(r"(?:[^@\s/:]+@)?([\w.-]{2,}):([^:].*)", remote):
+            path = match[2].strip("/").removesuffix(".git")
+            if path:
+                return match[1] + "/" + path
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    return None
+
+
 def project_prefix(cwd):
-    root = next((p for p in (cwd, *cwd.parents) if (p / ".git").exists()), cwd)
-    identity = root.name.casefold()
-    if (root / ".git").exists():
-        try:
-            env = os.environ.copy()
-            for key in ("GIT_CONFIG", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS", "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR"):
-                env.pop(key, None)
-            git = subprocess.run(
-                ["git", "-C", str(root), "config", "--local", "--no-includes", "--get", "remote.origin.url"],
-                capture_output=True, text=True, timeout=2, check=False, env=env,
-            )
-            remote = git.stdout.strip()
-            if "://" in remote:
-                parsed = urlsplit(remote)
-                if parsed.hostname:
-                    identity = (parsed.hostname + "/" + parsed.path.strip("/")).removesuffix(".git")
-            elif match := re.fullmatch(r"(?:[^@]+@)?([\w.-]+):([^\\]+)", remote):
-                if len(match[1]) > 1:
-                    identity = (match[1] + "/" + match[2].strip("/")).removesuffix(".git")
-        except (OSError, ValueError, subprocess.SubprocessError):
-            pass
+    try:
+        cwd = cwd.resolve()
+    except RuntimeError as exc:
+        raise ValueError("Could not resolve the project directory") from exc
+    repo = next((path for path in (cwd, *cwd.parents) if (path / ".git").exists()), None)
+    root = repo or cwd
+    identity = (_network_origin(repo) if repo else None) or os.path.normcase(str(root))
     return "tiit-learned-" + _digest(identity.encode("utf-8"))[:12] + "-"
 
 
@@ -232,44 +266,289 @@ def _safe_path(path):
 
 
 def _managed_bytes(path, name):
-    if not _safe_path(path) or not path.is_file() or path.stat().st_size > 8192:
-        return None
-    data = path.read_bytes()
-    if data.startswith(f"---\nname: {name}\n".encode()) and SKILL_MARKER.encode() in data:
+    data = _local_bytes(path, MANAGED_SKILL_LIMIT)
+    if data and data.startswith(f"---\nname: {name}\n".encode()) and data.partition(b"\n---\n")[2].startswith(
+        f"\n{SKILL_MARKER}\n\n## Условия применения\n".encode("utf-8")
+    ):
         return data
     return None
 
 
+def _local_bytes(path, limit, *, prefix=False):
+    try:
+        if not _safe_path(path) or not path.is_file():
+            return None
+        with path.open("rb") as stream:
+            data = stream.read(limit + 1)
+        return data if prefix or len(data) <= limit else None
+    except OSError:
+        return None
+
+
+def _frontmatter(data):
+    """Read the top-level scalar fields used for skill discovery and explicit binding."""
+    data = data.removeprefix(b"\xef\xbb\xbf").replace(b"\r\n", b"\n")
+    if not data.startswith(b"---\n"):
+        return {}
+    header, boundary, _ = data[4:].partition(b"\n---\n")
+    if not boundary or len(header) > 4096:
+        return {}
+    try:
+        header = header.decode("utf-8")
+    except UnicodeError:
+        return {}
+    fields = {}
+    for line in header.splitlines():
+        key, separator, raw = line.partition(":")
+        if not separator or not re.fullmatch(r"[a-z][a-z0-9_]*", key):
+            continue
+        if key in fields:
+            fields[key] = None
+            continue
+        raw = raw.strip()
+        if raw.startswith('"'):
+            match = re.fullmatch(r'("(?:[^"\\]|\\.)*")(?:\s+#.*)?', raw)
+            value = _json(match[1]) if match else None
+        elif raw.startswith("'"):
+            match = re.fullmatch(r"'((?:[^']|'')*)'(?:\s+#.*)?", raw)
+            value = match[1].replace("''", "'") if match else None
+        else:
+            value = re.split(r"\s+#", raw, maxsplit=1)[0]
+        fields[key] = value.strip() if isinstance(value, str) else None
+    return fields
+
+
+def _profile_provenance(skills):
+    """Return exclusions and, without a bundled manifest, positively owned names."""
+    manifest = _local_bytes(skills / ".bundled_manifest", 32768)
+    bundled = set()
+    if manifest:
+        try:
+            bundled = {line.split(":", 1)[0].strip().casefold() for line in manifest.decode("utf-8-sig").splitlines() if line.strip()}
+        except UnicodeError:
+            pass
+    manifest_known = bool(bundled) and all(SKILL_PATH_PART.fullmatch(name) for name in bundled)
+    excluded = bundled | {"project-start"}
+    hub_path = skills / ".hub" / "lock.json"
+    if hub_path.exists() or not _safe_path(hub_path):
+        lock = _json(_local_bytes(hub_path, 262144))
+        if not isinstance(lock, dict) or not isinstance(lock.get("installed"), dict):
+            return None, set()
+        for key, item in lock["installed"].items():
+            excluded.add(key.casefold())
+            if isinstance(item, dict):
+                names = (item.get("name"), item.get("install_path"))
+                excluded.update(Path(name.replace("\\", "/")).name.casefold() for name in names if isinstance(name, str))
+    if manifest_known:
+        return excluded, None
+    usage = _json(_local_bytes(skills / ".usage.json", 262144))
+    owned = {
+        key.casefold() for key, value in usage.items()
+        if isinstance(value, dict) and value.get("created_by") in ("agent", "learn")
+    } if isinstance(usage, dict) else set()
+    return excluded, owned
+
+
 def _library(skills):
-    if not skills.is_dir():
+    if not _safe_path(skills) or not skills.is_dir():
+        return []
+    excluded, _ = _profile_provenance(skills)
+    if excluded is None:
         return []
     result = []
     for root in sorted(skills.glob("tiit-learned-*")):
         name = root.name
         match = SKILL_NAME.fullmatch(name)
-        if not match or not (data := _managed_bytes(root / "SKILL.md", name)):
+        if not match or name in excluded or not (data := _managed_bytes(root / "SKILL.md", name)):
             continue
-        text = data.decode("utf-8")
-        header = text.split("\n---\n", 1)[0].splitlines()[1:]
-        fields = {}
-        for line in header:
-            key, separator, value = line.partition(": ")
-            if separator:
-                fields[key] = _json(value) if value.startswith('"') else value
+        fields = _frontmatter(data)
+        if fields.get("name") != name or ("project_id" in fields and fields["project_id"] != match[1]):
+            continue
         description = _safe_text(fields.get("description"), 180) or match[2].replace("-", " ")
         title = _safe_text(fields.get("title"), 90) or description[:80]
         category = _safe_text(fields.get("category"), 90) or DEFAULT_CATEGORY
         scope = "portable" if fields.get("scope") == "portable" else "project"
-        result.append(Skill(name, match[1], match[2], title, category, description, scope, _digest(data), text))
+        result.append(Skill(name, match[1], match[2], title, category, description, scope, _digest(data), data.decode("utf-8")))
+    return result
+
+
+def _personal_library(skills, managed):
+    """Discover readable skills in the profile only. Their bodies never enter a hook prompt."""
+    excluded, owned = _profile_provenance(skills)
+    if excluded is None:
+        return []
+    managed_names = {skill.name for skill in managed}
+    result = []
+    for directory, dirs, files in os.walk(skills, followlinks=False):
+        root = Path(directory)
+        has_skill = "SKILL.md" in files
+        dirs[:] = sorted(
+            child for child in dirs if SKILL_PATH_PART.fullmatch(child) and child.casefold() not in excluded
+            and child.casefold() not in IGNORED_DIRS and not _linked(root / child)
+            and not (has_skill and child in SUPPORT_DIRS)
+        )
+        if not has_skill or root == skills:
+            continue
+        relative = root.relative_to(skills)
+        locator = relative.as_posix()
+        base = root.name.casefold()
+        if len(locator) > 160 or locator in managed_names or base in excluded or PRIVATE.search(locator):
+            continue
+        if any(OPAQUE.search(piece) for piece in re.split(r"[-/]", locator)):
+            continue
+        data = _local_bytes(root / "SKILL.md", 32768, prefix=True)
+        fields = _frontmatter(data) if data else {}
+        declared = (fields.get("name") or root.name).casefold()
+        if declared in excluded or (owned is not None and not {base, declared, locator.casefold()} & owned):
+            continue
+        scope = fields.get("scope")
+        project_id = fields.get("project_id") or ""
+        managed_name = SKILL_NAME.fullmatch(root.name)
+        if scope == "project":
+            if not PROJECT_ID.fullmatch(project_id) or (managed_name and project_id != managed_name[1]):
+                continue
+        elif scope != "portable" or ("project_id" in fields and not PROJECT_ID.fullmatch(project_id)):
+            continue
+        title = _safe_text(fields.get("title") or fields.get("name"), 90) or root.name.replace("-", " ")
+        category = _safe_text(fields.get("category"), 90) or " ".join(relative.parts[:-1]).replace("-", " ")
+        description = _safe_text(fields.get("description"), 180) or ""
+        result.append(Skill(locator, project_id, root.name, title, category, description, scope, _digest(data), ""))
     return result
 
 
 def _applicable(library, prefix):
-    return [skill for skill in library if skill.name.startswith(prefix) or skill.scope == "portable"]
+    project_id = prefix.removeprefix("tiit-learned-").removesuffix("-")
+    return [skill for skill in library if skill.project_id == project_id or skill.scope == "portable"]
 
 
 def _catalog_revision(library):
     return tuple((skill.name, skill.revision) for skill in library)
+
+
+def _graph_connect(profile, mode):
+    path = profile / GRAPH_FILE
+    paths = (path, *(path.with_name(path.name + suffix) for suffix in ("-journal", "-wal", "-shm")))
+    if not _safe_path(profile) or not profile.is_dir() or any(
+        not _safe_path(candidate) or (candidate.exists() and not candidate.is_file()) for candidate in paths
+    ):
+        raise ValueError("Invalid graph location")
+    database = sqlite3.connect(f"{path.as_uri()}?mode={mode}", uri=True, timeout=0.15)
+    database.execute("PRAGMA foreign_keys = ON")
+    return database
+
+
+def _graph_key(value):
+    return _digest(value.encode("utf-8", "surrogatepass"))
+
+
+def _graph_rows(profile, library):
+    skills = profile / "skills"
+    nodes = []
+    scripts = []
+    for skill in library:
+        key = _graph_key(skill.name)
+        nodes.append((key, skill.revision, skill.project_id, skill.scope, _graph_key(skill.category.casefold())))
+        root = skills / skill.name / "scripts"
+        if not _safe_path(root) or not root.is_dir():
+            continue
+        for directory, dirs, files in os.walk(root, followlinks=False):
+            folder = Path(directory)
+            dirs[:] = [d for d in dirs if not d.startswith(".") and not _linked(folder / d)]
+            for name in files:
+                script = folder / name
+                if not name.startswith(".") and _safe_path(script) and script.is_file():
+                    metadata = script.stat()
+                    stamp = (script.relative_to(root).as_posix(), metadata.st_size, metadata.st_mtime_ns)
+                    scripts.append((key, _graph_key(json.dumps(stamp))))
+    links = set()
+    by_name = {skill.name: skill for skill in library}
+    memory = _local_bytes(profile / "memories" / "MEMORY.md", 262144)
+    if memory:
+        for match in MEMORY_SKILL_LINK.finditer(memory.decode("utf-8-sig", errors="replace")):
+            project_id, locator = match.groups()
+            skill = by_name.get(locator)
+            if skill and (skill.scope == "portable" or skill.project_id == project_id):
+                links.add((project_id, _graph_key(locator), _graph_key(match[0])))
+    return sorted(nodes), sorted(scripts), sorted(links)
+
+
+def _sync_graph(profile, library):
+    nodes, scripts, links = _graph_rows(profile, library)
+    path = profile / GRAPH_FILE
+    if not nodes and not path.exists():
+        return False
+    snapshot = _graph_key(json.dumps((nodes, scripts, links), separators=(",", ":")))
+    if path.is_file():
+        try:
+            with closing(_graph_connect(profile, "ro")) as db:
+                if db.execute("SELECT snapshot FROM graph_meta").fetchone() == (snapshot,):
+                    return True
+        except sqlite3.OperationalError:
+            # Another process may still be creating the first snapshot.
+            pass
+    with closing(_graph_connect(profile, "rwc")) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        for statement in GRAPH_SCHEMA:
+            db.execute(statement)
+        if db.execute("SELECT snapshot FROM graph_meta").fetchone() == (snapshot,):
+            return True
+        previous = {row[0] for row in db.execute("SELECT skill_key FROM graph_skills")}
+        db.executemany("DELETE FROM graph_skills WHERE skill_key = ?", ((key,) for key in previous - {row[0] for row in nodes}))
+        db.executemany(
+            "INSERT INTO graph_skills VALUES (?, ?, ?, ?, ?) ON CONFLICT(skill_key) DO UPDATE SET "
+            "revision=excluded.revision, project_id=excluded.project_id, scope=excluded.scope, category_key=excluded.category_key",
+            nodes,
+        )
+        db.execute("DELETE FROM graph_verified WHERE EXISTS (SELECT 1 FROM graph_skills AS s WHERE "
+                   "s.skill_key=graph_verified.skill_key AND (s.revision<>graph_verified.revision OR "
+                   "(s.scope<>'portable' AND s.project_id<>graph_verified.project_id)))")
+        modified_scripts = set(scripts).symmetric_difference(db.execute("SELECT skill_key, script_key FROM graph_scripts"))
+        db.executemany("DELETE FROM graph_verified WHERE skill_key=?", ((key,) for key in {row[0] for row in modified_scripts}))
+        db.execute("DELETE FROM graph_scripts")
+        db.executemany("INSERT INTO graph_scripts VALUES (?, ?)", scripts)
+        db.execute("DELETE FROM graph_memory")
+        db.executemany("INSERT INTO graph_memory VALUES (?, ?, ?)", links)
+        db.execute("DELETE FROM graph_meta")
+        db.execute("INSERT INTO graph_meta VALUES (?)", (snapshot,))
+    return True
+
+
+def refresh_graph(profile):
+    """Reconcile derived graph edges with current local files. Safe to call after private sync."""
+    try:
+        profile = Path(profile).absolute()
+        skills = profile / "skills"
+        if not _safe_path(skills):
+            return False
+        managed = _library(skills)
+        return _sync_graph(profile, managed + _personal_library(skills, managed))
+    except (OSError, ValueError, sqlite3.Error):
+        return False
+
+
+def graph_stats(profile):
+    """Return local graph counts and its snapshot hash, without identifiers or content."""
+    try:
+        with closing(_graph_connect(Path(profile).absolute(), "ro")) as db:
+            row = db.execute("SELECT snapshot FROM graph_meta").fetchone()
+            if row:
+                counts = {kind: db.execute(f"SELECT COUNT(*) FROM graph_{table}").fetchone()[0]
+                          for kind, table in (("skills", "skills"), ("scripts", "scripts"),
+                                              ("memory_edges", "memory"), ("verified", "verified"))}
+                return {"snapshot": row[0], **counts}
+    except (OSError, ValueError, sqlite3.Error):
+        pass
+    return None
+
+
+def _graph_weights(profile, project_id):
+    with closing(_graph_connect(profile, "ro")) as db:
+        weights = {key: min(count, 3) * 0.25 for key, count in db.execute(
+            "SELECT skill_key, COUNT(*) FROM graph_verified WHERE project_id = ? GROUP BY skill_key", (project_id,),
+        )}
+        for (key,) in db.execute("SELECT DISTINCT skill_key FROM graph_memory WHERE project_id = ?", (project_id,)):
+            weights[key] = weights.get(key, 0) + 0.1
+    return weights
 
 
 def _terms(text):
@@ -306,11 +585,16 @@ def _rank(library, text):
         if requested_products and skill_products and not requested_products & skill_products:
             continue
         hits = query & (category | details)
+        # Ordinary descriptions are broad. A shared isolated word is weak evidence
+        # unless the user names a short skill title or its identifier directly.
+        exact = not skill.content and query in (_terms(skill.title), _terms(skill.purpose))
+        if not skill.content and len(hits) < 2 and not exact:
+            continue
         score = sum(
             4 if word in PRODUCT_TERMS else (3 if word in category else 2) / frequency[word]
             for word in hits
         )
-        ranked.append((score, skill))
+        ranked.append((max(score, 2) if exact else score, skill))
     return sorted(ranked, key=lambda row: (-row[0], row[1].name))
 
 
@@ -337,26 +621,109 @@ def _viewed_skills(history):
     return seen
 
 
-def _review_context(skills, library, prefix, evidence, query_text, viewed):
+def _documented_syntax_checks(history, start):
+    pending = {}
+    checked = []
+    for index, message in enumerate(history[start:], start):
+        if message.get("role") == "assistant":
+            for call in message.get("tool_calls") or ():
+                function = call.get("function") or {}
+                args = _json(function.get("arguments"))
+                if (function.get("name") != "terminal" or not call.get("id") or not isinstance(args, dict)
+                        or args.get("background") is True or not isinstance(args.get("command"), str)):
+                    continue
+                head, separator, tail = args["command"].partition("&&")
+                head = head.strip()
+                match = DOCUMENTED_SYNTAX.fullmatch(head)
+                if (match and ".." not in Path(match[1]).parts
+                        and (not separator or tail.strip() in TRAILING_GIT_STATUS)):
+                    pending[call["id"]] = head
+        elif message.get("role") == "tool" and (call_id := message.get("tool_call_id")) in pending:
+            command = pending.pop(call_id)
+            result = _json(message.get("content"))
+            if (isinstance(result, dict) and type(result.get("exit_code")) is int and result["exit_code"] == 0
+                    and not any(result.get(key) for key in ("error", "status", "cwd_fallback", "environment_recreated"))
+                    and not SKIPPED_CHECK.search(str(result.get("output", "")))
+                    and (not result.get("verification_evidence") or (
+                        isinstance(result["verification_evidence"], dict) and result["verification_evidence"].get("status") == "passed"
+                    ))):
+                checked.append((index, call_id, command))
+            else:
+                checked = [check for check in checked if check[2] != command]
+    return checked
+
+
+def _graph_applications(profile, prefix, history, evidence, response, session_id):
+    if not session_id:
+        return
+    start = next((i for i in range(len(history) - 1, -1, -1) if history[i].get("role") == "user"), None)
+    if start is None:
+        return
+    checks = [(i, history[i].get("tool_call_id")) for i, _ in evidence if history[i].get("role") == "tool"]
+    documented = _documented_syntax_checks(history, start)
+    if not checks and not documented:
+        return
+    skills = profile / "skills"
+    managed = _library(skills)
+    library = managed + _personal_library(skills, managed)
+    applicable = {skill.name: skill for skill in _applicable(library, prefix)}
+    original = str(history[start].get("content", ""))
+    applied = [line for line in str(response).splitlines() if re.search(
+        r"\b(?:применил[аи]?|использовал[аи]?|по навыку|applied|used)\b", line, re.IGNORECASE,
+    )]
+    project_id = prefix.removeprefix("tiit-learned-").removesuffix("-")
+    pending = set()
+    verified = {}
+    for index, message in enumerate(history[start:], start):
+        if message.get("role") == "assistant":
+            for call in message.get("tool_calls") or ():
+                function = call.get("function") or {}
+                args = _json(function.get("arguments"))
+                if (function.get("name") == "skill_view" and call.get("id") and isinstance(args, dict)
+                        and isinstance(args.get("name"), str) and not args.get("file_path")):
+                    pending.add(call["id"])
+        elif message.get("role") == "tool" and message.get("tool_call_id") in pending:
+            pending.remove(message["tool_call_id"])
+            result = _json(message.get("content"))
+            if not isinstance(result, dict) or result.get("success") is not True:
+                continue
+            relative = str(result.get("path", "")).replace("\\", "/")
+            name = relative.removesuffix("/SKILL.md")
+            if not relative.endswith("/SKILL.md") or name not in applicable or not isinstance(result.get("skill_dir"), str):
+                continue
+            local_dir = skills / name
+            if not _safe_path(local_dir) or Path(result["skill_dir"]).absolute() != local_dir.absolute():
+                continue
+            named = re.compile(r"(?<![\w/.-])" + re.escape(name) + r"(?![\w/.-])")
+            check = None
+            if named.search(original) or any(named.search(line) for line in applied):
+                check = next((call for i, call in checks if index < i and isinstance(call, str) and call), None)
+            viewed_content = result.get("content")
+            if check is None and documented and isinstance(viewed_content, str):
+                source = _local_bytes(local_dir / "SKILL.md", 32768)
+                if source:
+                    check = next((call for i, call, command in documented if index < i
+                                  and f"`{command}`" in viewed_content and f"`{command}`".encode("ascii") in source), None)
+            if check is not None:
+                verified.setdefault(name, _graph_key(json.dumps((session_id, check))))
+    if verified and _sync_graph(profile, library):
+        with closing(_graph_connect(profile, "rw")) as db, db:
+            db.executemany("INSERT OR IGNORE INTO graph_verified VALUES (?, ?, ?, ?)", (
+                (project_id, _graph_key(name), applicable[name].revision, check) for name, check in verified.items()
+            ))
+
+
+def _review_context(library, personal_skills, prefix, evidence, query_text, viewed):
     base = REVIEW + "\nДопустимые свидетельства (используй указанный номер):\n"
     allowed = "\n".join(f"{i}: {description}" for i, description in list(evidence.items())[-5:])
     personal = "\nПодходящие личные навыки (справочные данные):\n"
     readonly = "\nДругие навыки, доступные только для чтения:\n"
-    other = []
-    # Hermes recognizes SKILL.md directories at any category depth; show names of
-    # read-only skills without copying arbitrary skill content to the reviewer.
-    for directory, dirs, files in os.walk(skills, followlinks=False):
-        root = Path(directory)
-        dirs[:] = sorted(d for d in dirs if not d.startswith(".") and not _linked(root / d))
-        if "SKILL.md" not in files:
-            continue
-        name = root.name
-        if len(other) < 15 and len(name) <= 64 and PURPOSE.fullmatch(name) and not name.startswith("tiit-learned-"):
-            other.append(name)
-    categories = sorted({skill.category for skill in library}, key=lambda name: (-len(_terms(name) & _terms(query_text)), name))
+    applicable = _applicable(library, prefix)
+    other = [skill.name for score, skill in _rank(_applicable(personal_skills, prefix), query_text) if score >= 2][:4]
+    categories = sorted({skill.category for skill in applicable}, key=lambda name: (-len(_terms(name) & _terms(query_text)), name))
     labels = "\nПредметные категории: " + (", ".join(categories) or "нет")[:320]
     prompt = base + allowed + labels + readonly + (", ".join(other) or "нет")[:130] + personal
-    ranked = [skill for _, skill in _rank(_applicable(library, prefix), query_text)]
+    ranked = [skill for _, skill in _rank(applicable, query_text)]
     ranked.sort(key=lambda skill: skill.name not in viewed)
     remaining = 3970 - len(prompt)
     for skill in ranked:
@@ -401,6 +768,16 @@ def _purpose(value):
     if len(value) <= 38:
         return value
     return value[:29].rstrip("-") + "-" + _digest(value.encode("ascii"))[:8]
+
+
+def _card_text(value):
+    value = _safe_text(value, 320)
+    if not value or not re.search(r"[А-Яа-яЁё]", value):
+        return None
+    if (any(unicodedata.category(char).startswith("C") for char in value)
+            or re.search(r"[/\\`]|(?<!\S)--?[A-Za-z]\w*|\bauthorization\s*[:=]", value, re.IGNORECASE)):
+        return None
+    return value
 
 
 def _build_skill(reply, prefix, evidence, *, library=(), viewed=()):
@@ -467,14 +844,29 @@ def _build_skill(reply, prefix, evidence, *, library=(), viewed=()):
         return None
     project_id = SKILL_NAME.fullmatch(name)[1]
     fields = "\n".join(f"{i}. {step}" for i, step in enumerate(steps, 1))
-    body = (
+    header = (
         f"---\nname: {name}\ndescription: {json.dumps(description, ensure_ascii=False)}\n"
         f"title: {json.dumps(title, ensure_ascii=False)}\ncategory: {json.dumps(category, ensure_ascii=False)}\n"
-        f"scope: {scope}\nproject_id: {project_id}\n---\n\n"
+        f"scope: {scope}\nproject_id: {project_id}\n"
+    )
+    procedure = (
+        "---\n\n"
         f"{SKILL_MARKER}\n\n## Условия применения\n\n{conditions}\n\n"
         f"## Действия\n\n{fields}\n\n## Проверка\n\n{verification}\n"
     )
-    return name, previous, body, improvement
+    card_fields = []
+    for key, fallback in (("card_when", conditions), ("card_action", description),
+                          ("card_result", verification), ("card_idea", None)):
+        value = _card_text(result.get(key))
+        if not value or value in steps:
+            value = _card_text(fallback)
+        if value and value not in steps:
+            card_fields.append(f"{key}: {json.dumps(value, ensure_ascii=False)}\n")
+    card_header = header + "".join(card_fields)
+    if (len(card_header.encode("utf-8")) <= 4096
+            and len((card_header + procedure + improvement).encode("utf-8")) <= MANAGED_SKILL_LIMIT - 64):
+        header = card_header
+    return name, previous, header + procedure, improvement
 
 
 def _persist(skills, candidate, prefix, catalog):
@@ -516,13 +908,22 @@ def _persist(skills, candidate, prefix, catalog):
         # Stage a complete file off the skill index and run Hermes' scanner before
         # publishing it atomically under the same lock as skill_manage and sync.
         with tempfile.TemporaryDirectory(prefix=".tiit-review-", dir=skills) as temp:
-            draft = Path(temp) / "SKILL.md"
+            stage = Path(temp) / name
+            stage.mkdir()
+            draft = stage / "SKILL.md"
             draft.write_bytes(body.encode("utf-8"))
             allowed, _ = should_allow_install(scan_skill(draft, source="agent-created"))
             if allowed is not True:
                 return False
-            directory.mkdir(exist_ok=True)
-            os.replace(draft, target)
+            if previous:
+                if _managed_bytes(target, name) != current:
+                    return False
+                os.replace(draft, target)
+            else:
+                try:
+                    stage.rename(directory)
+                except FileExistsError:
+                    return False
         if not previous:
             try:
                 # "learn" marks provenance for private sync without opting
@@ -631,20 +1032,38 @@ def register(ctx):
         return candidate
 
     def select_skills(*, user_message, platform=None, **_):
-        if not isinstance(user_message, str) or not _safe_path(skills):
+        if not isinstance(user_message, str):
             return
-        cwd = workspace(platform)
-        if cwd is None:
+        try:
+            cwd = workspace(platform)
+            if cwd is None or not _safe_path(skills):
+                return
+            prefix = project_prefix(cwd)
+            managed = _library(skills)
+            library = managed + _personal_library(skills, managed)
+            matches = _rank(_applicable(library, prefix), user_message[:5000])
+        except (OSError, ValueError):
+            LOG.warning("TIIT skipped skill selection because the local library could not be read.")
             return
-        prefix = project_prefix(cwd)
-        matches = _rank(_applicable(_library(skills), prefix), user_message[:5000])
+        weights = {}
+        try:
+            if _sync_graph(profile, library) and matches:
+                project_id = prefix.removeprefix("tiit-learned-").removesuffix("-")
+                weights = _graph_weights(profile, project_id)
+        except (OSError, ValueError, sqlite3.Error):
+            pass
         if not matches or matches[0][0] < 2:
             return
         cutoff = max(2, matches[0][0] * 0.65)
-        names = [f"{skill.name} (ревизия {skill.revision[:12]})" for score, skill in matches[:2] if score >= cutoff]
+        eligible = [(score, skill) for score, skill in matches if score >= cutoff]
+        eligible.sort(key=lambda row: -(row[0] + weights.get(_graph_key(row[1].name), 0)))
+        names = [
+            f"{skill.name} (ревизия {skill.revision[:12]})" if skill.content else skill.name
+            for _, skill in eligible[:2]
+        ]
         return {
             "context": "Возможные навыки TIIT: " + ", ".join(names)
-            + ". Прочитай подходящий через skill_view по имени без ревизии. Если ревизия изменилась, перечитай навык и проверь применимость."
+            + ". Прочитай подходящий через skill_view, передав указанный идентификатор без ревизии. Проверь применимость к текущей задаче."
         }
 
     def review_turn(*, side_question_token, conversation_history, assistant_response, platform=None,
@@ -653,15 +1072,21 @@ def register(ctx):
             return
         items = list(current_evidence(conversation_history).items())[-5:]
         evidence = {n: description for n, (_, description) in enumerate(items)}
-        if not evidence or not _safe_path(skills):
-            LOG.info("TIIT learning skipped: no admissible evidence or unsafe skill root.")
+        if not _safe_path(skills):
+            LOG.info("TIIT learning skipped: unsafe skill root.")
             return
         try:
             cwd = workspace(platform)
-            if not side_question_token or cwd is None:
+            if cwd is None:
                 LOG.info("TIIT learning skipped: no lease or local session workspace.")
                 return
             prefix = project_prefix(cwd)
+            try:
+                _graph_applications(profile, prefix, conversation_history, items, assistant_response, session_id)
+            except (OSError, ValueError, sqlite3.Error):
+                pass
+            if not evidence or not side_question_token:
+                return
             viewed = _viewed_skills(conversation_history)
             original_request = next((message.get("content") for message in reversed(conversation_history) if message.get("role") == "user"), "")
             # A replay can acquire a different turn ID. Only confirmations lack
@@ -683,7 +1108,7 @@ def register(ctx):
             try:
                 library = _library(skills)
                 query = "\n".join([str(original_request)[:1500], str(assistant_response)[:3000], *evidence.values()])
-                prompt = _review_context(skills, library, prefix, evidence, query, viewed)
+                prompt = _review_context(library, _personal_library(skills, library), prefix, evidence, query, viewed)
                 reply = ctx.side_question(side_question_token, prompt, timeout=22)
             finally:
                 if reply is None:
@@ -699,6 +1124,7 @@ def register(ctx):
                 LOG.info("TIIT learning skipped: proposal failed validation.")
             elif _persist(skills, candidate, prefix, _catalog_revision(_applicable(library, prefix))):
                 LOG.info("TIIT learning saved a personal skill.")
+                refresh_graph(profile)
                 _queue_sync(profile)
             else:
                 LOG.info("TIIT learning skipped: unchanged, protected, stale, or scanner-rejected skill.")

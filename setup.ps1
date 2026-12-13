@@ -3,7 +3,7 @@
 param(
     [switch]$Update,
     [switch]$CheckProfile,
-    [ValidateSet('Install', 'Chat', 'StudyProject', 'AuditSkills', 'Nous', 'Model', 'Tools', 'Mcp', 'Gateway', 'Sync', 'Connect', 'SaveModel', 'EnableTool', 'DisableTool', 'EnableAllTools', 'Skills')]
+    [ValidateSet('Install', 'Chat', 'StudyProject', 'AuditSkills', 'LibraryChat', 'DeleteStudyAdvice', 'OpenSkillFolder', 'OpenSkillFile', 'TransferProfileInfo', 'Nous', 'Model', 'Tools', 'Mcp', 'Gateway', 'Sync', 'Connect', 'SaveModel', 'EnableTool', 'DisableTool', 'EnableAllTools', 'Skills')]
     [string]$Action = 'Install',
     [ValidateSet(7, 30, 90)]
     [int]$Days = 30,
@@ -16,6 +16,10 @@ param(
     [ValidateSet('web', 'terminal', 'file', 'memory', 'browser')]
     [string]$Tool,
     [string]$ProjectDirectory,
+    [switch]$ForceStudy,
+    [ValidatePattern('\A(?-i:all|[a-f0-9]{32})\z')]
+    [string]$AdviceId,
+    [string]$SkillId,
     [switch]$Yolo,
     [switch]$Pause
 )
@@ -495,17 +499,22 @@ function Install-TiitLearning([string]$ProfileDirectory) {
     if ($LASTEXITCODE -ne 0) { throw 'Не удалось обновить настройки обучения TIIT.' }
 }
 
-function Invoke-TiitSkillCatalogHelper([string[]]$Options, [string]$Failure) {
-    $helper = Join-Path $PSScriptRoot 'skill-catalog.py'
-    if (!(Test-Path -LiteralPath $helper -PathType Leaf)) { throw 'Не найден обработчик каталога навыков.' }
-    $hermesPath = (Get-Command hermes -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+function Get-TiitProjectHelperPython([string]$HermesPath) {
     $installDirectory = Get-TiitHermesInstallDirectory $hermesPath
     $pythonPath = Get-TiitHermesPython $installDirectory
     if (!$pythonPath) {
         $systemPython = @(Get-TiitSystemPythonCandidates | Select-Object -First 1)
         if ($systemPython.Count) { $pythonPath = $systemPython[0].Executable }
     }
-    if (!$pythonPath) { throw 'Не найден Python для чтения каталога навыков.' }
+    if (!$pythonPath) { throw 'Не найден Python для каталога навыков и изучения проекта.' }
+    return $pythonPath
+}
+
+function Invoke-TiitSkillCatalogHelper([string[]]$Options, [string]$Failure) {
+    $helper = Join-Path $PSScriptRoot 'skill-catalog.py'
+    if (!(Test-Path -LiteralPath $helper -PathType Leaf)) { throw 'Не найден обработчик каталога навыков.' }
+    $hermesPath = (Get-Command hermes -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+    $pythonPath = Get-TiitProjectHelperPython $hermesPath
 
     $previousNativeEncoding = [Console]::OutputEncoding
     $previousDirectory = (Get-Location).Path
@@ -533,6 +542,61 @@ function Read-TiitSkillCatalog([int]$Days, [string]$ProjectDirectory) {
         }
     }
     Invoke-TiitSkillCatalogHelper $options 'Не удалось прочитать каталог навыков.'
+}
+
+function Get-TiitSkillViewer([bool]$OpenFile) {
+    if (!$OpenFile) { return Join-Path ([Environment]::GetFolderPath('Windows')) 'explorer.exe' }
+    $codeInstallations = @(
+        @{Root = [Environment]::GetFolderPath('LocalApplicationData'); RelativePath = 'Programs\Microsoft VS Code'}
+        @{Root = [Environment]::GetFolderPath('ProgramFiles'); RelativePath = 'Microsoft VS Code'}
+        @{Root = [Environment]::GetFolderPath('ProgramFilesX86'); RelativePath = 'Microsoft VS Code'}
+    )
+    foreach ($installation in $codeInstallations) {
+        if (Test-TiitRuntimeChildPath $installation.Root $installation.RelativePath 'Code.exe') {
+            return Join-Path (Join-Path $installation.Root $installation.RelativePath) 'Code.exe'
+        }
+    }
+    return Join-Path ([Environment]::SystemDirectory) 'notepad.exe'
+}
+
+function Get-TiitLocalSkillsRoot([string]$ProfileDirectory) {
+    $failure = 'Личная библиотека профиля tiit недоступна.'
+    if (![IO.Path]::IsPathRooted($ProfileDirectory)) { throw $failure }
+    $skillsRoot = [IO.Path]::GetFullPath((Join-Path $ProfileDirectory 'skills'))
+    for ($ancestor = [IO.DirectoryInfo]::new($skillsRoot); $ancestor; $ancestor = $ancestor.Parent) {
+        if (!$ancestor.Exists -or ($ancestor.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw $failure }
+    }
+    return $skillsRoot
+}
+
+function Open-TiitCatalogSkill([string]$Id, [bool]$OpenFile) {
+    $failure = 'Не удалось открыть навык. Перечитайте каталог в разделе «Опыт».'
+    try {
+        if ($Id -cnotmatch '\A[A-Za-z0-9][A-Za-z0-9._/-]{0,159}\z') { throw $failure }
+        $profileDirectory = ''
+        if ((Get-TiitProfileState ([ref]$profileDirectory)) -ne 'Owned') { throw $failure }
+        $catalogText = (Invoke-TiitSkillCatalogHelper @('--profile', $profileDirectory, '--days', '7') $failure) -join "`n"
+        $catalog = ConvertFrom-Json -InputObject $catalogText -ErrorAction Stop
+        if (@($catalog.skills | Where-Object { $_.id -ceq $Id }).Count -ne 1) { throw $failure }
+
+        $skillsRoot = Get-TiitLocalSkillsRoot $profileDirectory
+        if (!(Test-TiitRuntimeChildPath $skillsRoot $Id 'SKILL.md')) { throw $failure }
+        $folder = Join-Path $skillsRoot ($Id.Replace('/', '\'))
+        $target = if ($OpenFile) { Join-Path $folder 'SKILL.md' } else { $folder }
+        $viewer = Get-TiitSkillViewer $OpenFile
+        if (![IO.File]::Exists($viewer)) { throw $failure }
+
+        $viewerStartInfo = New-Object Diagnostics.ProcessStartInfo
+        $viewerStartInfo.FileName = $viewer
+        $viewerStartInfo.Arguments = '"' + $target + '"'
+        $viewerStartInfo.WorkingDirectory = [IO.Path]::GetDirectoryName($viewer)
+        $viewerStartInfo.UseShellExecute = $false
+        $viewerProcess = [Diagnostics.Process]::Start($viewerStartInfo)
+        if (!$viewerProcess) { throw $failure }
+        $viewerProcess.Dispose()
+    } catch {
+        throw $failure
+    }
 }
 
 function Ensure-TiitProfile([switch]$ApplyUpdate, [ref]$Path) {
@@ -623,7 +687,6 @@ $chatStarted = $false
 $isStudy = $Action -eq 'StudyProject'
 $auditDirectory = $null
 $auditQueryPath = $null
-$studyQueryPath = $null
 $chatReadyAfterTicks = [DateTime]::UtcNow.Ticks
 $experiencePath = Join-Path $PSScriptRoot 'experience.ps1'
 try {
@@ -654,6 +717,57 @@ try {
         $result = Invoke-UpdateScript
     } elseif ($Action -eq 'Skills') {
         Read-TiitSkillCatalog $Days $ProjectDirectory
+    } elseif ($Action -eq 'TransferProfileInfo') {
+        $ownedRoot = ''
+        if ((Get-TiitProfileState ([ref]$ownedRoot)) -ne 'Owned') {
+            throw 'Для переноса нужен установленный профиль tiit из этого источника.'
+        }
+        $transferRuntime = Get-TiitProfilePython
+        [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+        $transferJson = ConvertTo-Json -Compress -InputObject @{ok=$true;profile=$ownedRoot;python=$transferRuntime.Python
+            mode=$transferRuntime.Mode;directory=$transferRuntime.Directory}
+        [regex]::Replace($transferJson, '[^\x20-\x7e]', { param($match); '\u{0:x4}' -f [int][char]$match.Value })
+    } elseif ($Action -in 'OpenSkillFolder', 'OpenSkillFile') {
+        Open-TiitCatalogSkill $SkillId ($Action -eq 'OpenSkillFile')
+    } elseif ($Action -eq 'LibraryChat') {
+        $profileDirectory = ''
+        if ((Get-TiitProfileState ([ref]$profileDirectory)) -ne 'Owned') {
+            throw 'Для чата о навыках нужен установленный профиль tiit из этого источника.'
+        }
+        $skillsDirectory = Get-TiitLocalSkillsRoot $profileDirectory
+        $chatOptions = @('-p', 'tiit', '--cli', 'chat', '--in', $skillsDirectory, '--toolsets', 'skills', '--ignore-rules')
+        if ($Provider -or $ModelId) {
+            if (!$Provider -or !$ModelId) { throw 'Для запуска укажите провайдера и модель.' }
+            $chatOptions += @('--provider', $Provider, '--model', $ModelId)
+        }
+        $shellPath = (Get-Process -Id $PID -ErrorAction Stop).Path
+        $previousYoloMode = $env:HERMES_YOLO_MODE
+        $previousLearningMode = $env:TIIT_LEARNING_OFF
+        $previousDirectory = (Get-Location).Path
+        try {
+            Set-Location -LiteralPath $skillsDirectory
+            $env:HERMES_YOLO_MODE = '0'
+            $env:TIIT_LEARNING_OFF = '1'
+            $chatStarted = $true
+            Invoke-HermesChecked $chatOptions 'Не удалось запустить чат о навыках'
+        } finally {
+            $env:HERMES_YOLO_MODE = $previousYoloMode
+            $env:TIIT_LEARNING_OFF = $previousLearningMode
+            Set-Location -LiteralPath $previousDirectory
+        }
+    } elseif ($Action -eq 'DeleteStudyAdvice') {
+        $profileDirectory = ''
+        if ((Get-TiitProfileState ([ref]$profileDirectory)) -ne 'Owned') {
+            throw 'Для удаления советов нужен установленный профиль tiit из этого источника.'
+        }
+        if (!$AdviceId) { throw 'Выберите совет для удаления.' }
+        if ([string]::IsNullOrWhiteSpace($ProjectDirectory)) { throw 'Выберите папку проекта.' }
+        $adviceProject = Get-Item -LiteralPath $ProjectDirectory -Force -ErrorAction SilentlyContinue
+        if (!$adviceProject -or $adviceProject.PSProvider.Name -ne 'FileSystem' -or !$adviceProject.PSIsContainer) {
+            throw 'Выбранная папка проекта недоступна.'
+        }
+        Invoke-TiitSkillCatalogHelper @('--delete-advice', $AdviceId, '--profile', $profileDirectory,
+            '--project-directory', $adviceProject.FullName) 'Не удалось удалить совет по проекту.'
     } elseif ($Action -eq 'AuditSkills') {
         $profileDirectory = ''
         if ((Get-TiitProfileState ([ref]$profileDirectory)) -ne 'Owned') {
@@ -690,36 +804,17 @@ try {
     } else {
         if ($isStudy) {
             $studyDirectory = Resolve-TiitStudyDirectory $ProjectDirectory
-            $templatePath = Join-Path (Join-Path $PSScriptRoot 'prompts') 'study-project.md'
-            if (!(Test-Path -LiteralPath $templatePath -PathType Leaf)) {
-                throw 'Не найдено начальное задание для изучения проекта.'
-            }
-            $studyTemplate = [IO.File]::ReadAllText($templatePath, [Text.Encoding]::UTF8)
-            $token = '{{TIIT_PROJECT_ID}}'
-            if (!$studyTemplate.Contains($token)) { throw 'В задании изучения отсутствует место для идентификатора проекта.' }
+            $studyHelper = Join-Path $PSScriptRoot 'project-study.py'
+            if (!(Test-Path -LiteralPath $studyHelper -PathType Leaf)) { throw 'Не найден планировщик изучения проекта.' }
             $projectIdError = 'Не удалось определить идентификатор выбранного проекта.'
             $projectId = [string](Invoke-TiitSkillCatalogHelper @('--project-id-only', '--project-directory', $studyDirectory) $projectIdError)
             if ($projectId -cnotmatch '\A[a-f0-9]{12}\z') { throw $projectIdError }
-
-            $temporaryPath = Join-Path ([IO.Path]::GetTempPath()) ('tiit-study-' + [guid]::NewGuid().ToString('N') + '.md')
-            $stream = [IO.File]::Open($temporaryPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write)
-            $studyQueryPath = $temporaryPath
-            try {
-                $content = [Text.Encoding]::UTF8.GetBytes($studyTemplate.Replace($token, $projectId))
-                $stream.Write($content, 0, $content.Length)
-            } finally { $stream.Dispose() }
         }
         $profileDirectory = ''
         Ensure-TiitProfile -Path ([ref]$profileDirectory)
         switch ($Action) {
             { $_ -in 'Chat', 'StudyProject' } {
-                # The native query-file transport seeds the first turn and keeps the
-                # REPL attached to this console without putting its contents in argv.
-                $chatOptions = if ($isStudy) {
-                    @('--cli', 'chat', '--in', $studyDirectory, '--query-file', $studyQueryPath)
-                } else {
-                    @('--cli', '--in', (Get-Location).ProviderPath)
-                }
+                $chatOptions = @('--cli', '--in', (Get-Location).ProviderPath)
                 if ($Provider -or $ModelId) {
                     if (!$Provider -or !$ModelId) { throw 'Для запуска укажите провайдера и модель.' }
                     $chatOptions += @('--provider', $Provider, '--model', $ModelId)
@@ -731,24 +826,33 @@ try {
                 }
                 $previousExperienceScript = $env:TIIT_EXPERIENCE_SCRIPT
                 $previousShellPath = $env:TIIT_POWERSHELL
-                $previousYoloMode = $env:HERMES_YOLO_MODE
-                $previousDirectory = (Get-Location).Path
+                $previousNativeEncoding = [Console]::OutputEncoding
                 $env:TIIT_EXPERIENCE_SCRIPT = $experiencePath
                 $env:TIIT_POWERSHELL = $shellPath
                 try {
                     if ($isStudy) {
-                        $env:HERMES_YOLO_MODE = '0'
-                        Set-Location -LiteralPath $studyDirectory
+                        $hermesPath = (Get-Command hermes -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+                        $pythonPath = Get-TiitProjectHelperPython $hermesPath
+                        $studyOptions = @('--profile', $profileDirectory, '--project-directory', $studyDirectory,
+                            '--project-id', $projectId, '--hermes', $hermesPath)
+                        if ($Provider) { $studyOptions += @('--provider', $Provider, '--model', $ModelId) }
+                        if ($ForceStudy) { $studyOptions += '--force' }
+                        [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+                        $chatStarted = $true
+                        & $pythonPath -I -B -X utf8 $studyHelper @studyOptions
+                        if ($LASTEXITCODE -in 2, 3) {
+                            $result = $LASTEXITCODE
+                        } elseif ($LASTEXITCODE -ne 0) {
+                            throw 'Изучение проекта не завершилось. Незавершённые модули остались в очереди.'
+                        }
+                    } else {
+                        $chatStarted = $true
+                        Invoke-HermesChecked (@('-p', 'tiit') + $chatOptions) 'Не удалось запустить чат tiit'
                     }
-                    $chatStarted = $true
-                    Invoke-HermesChecked (@('-p', 'tiit') + $chatOptions) 'Не удалось запустить чат tiit'
                 } finally {
                     $env:TIIT_EXPERIENCE_SCRIPT = $previousExperienceScript
                     $env:TIIT_POWERSHELL = $previousShellPath
-                    if ($isStudy) {
-                        $env:HERMES_YOLO_MODE = $previousYoloMode
-                        Set-Location -LiteralPath $previousDirectory
-                    }
+                    if ($isStudy) { [Console]::OutputEncoding = $previousNativeEncoding }
                 }
             }
             'Nous' { Invoke-HermesChecked @('-p', 'tiit', 'auth', 'add', 'nous', '--type', 'oauth') 'Не удалось завершить вход в Nous' }
@@ -802,7 +906,6 @@ try {
     [Console]::Error.WriteLine($_.Exception.Message)
     $result = 1
 } finally {
-    if ($studyQueryPath) { Remove-Item -LiteralPath $studyQueryPath -Force -ErrorAction SilentlyContinue }
     if ($auditQueryPath) { Remove-Item -LiteralPath $auditQueryPath -Force -ErrorAction SilentlyContinue }
     if ($auditDirectory) {
         try { [IO.Directory]::Delete($auditDirectory) } catch { Write-Verbose 'Временная рабочая папка проверки сохранена.' }
@@ -816,7 +919,7 @@ if ($chatStarted -and (Test-Path -LiteralPath $experiencePath -PathType Leaf)) {
         Write-Verbose 'Не удалось запустить фоновую синхронизацию опыта.'
     }
 }
-if ($Pause -and ($Action -in 'Sync', 'SaveModel', 'EnableTool', 'DisableTool' -or $result -ne 0)) {
+if ($Pause -and ($Action -in 'Sync', 'SaveModel', 'EnableTool', 'DisableTool' -or ($result -ne 0 -and $result -ne 3))) {
     Read-Host 'Нажмите Enter, чтобы закрыть окно' | Out-Null
 }
 exit $result

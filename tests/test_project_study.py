@@ -1,0 +1,198 @@
+import contextlib
+import io
+import json
+import os
+from pathlib import Path
+import re
+import runpy
+import subprocess
+import tempfile
+import unittest
+from unittest import mock
+
+
+STUDY = runpy.run_path(str(Path(__file__).resolve().parents[1] / "project-study.py"))
+PROJECT_ID = "123456abcdef"
+MAP = """| Модуль | Назначение |
+| --- | --- |
+| [Первый](alpha.md) | Проверка первого модуля |
+| [Второй](../beta.md) | Проверка второго модуля |
+"""
+
+
+class ProjectStudyTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.root = Path(self.directory.name).resolve() / "project с пробелами [fixture]"
+        self.profile = self.root.with_name("profile")
+        self.root.mkdir()
+        self.profile.mkdir()
+        self.write("docs/modules/README.md", MAP)
+        self.write("docs/modules/alpha.md", "Сценарий изучения")
+        self.write("docs/beta.md", "Сценарий изучения")
+        self.write("src/alpha/scenario.py", "FIRST = 1")
+        self.write("src/beta/scenario.py", "SECOND = 2")
+        self.output = io.StringIO()
+
+    def write(self, name, value):
+        path = self.root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(value, encoding="utf-8")
+
+    def progress(self):
+        view = STUDY["read_progress"](self.profile, self.root, PROJECT_ID)
+        return {row["id"]: row["status"] for row in view["modules"]}
+
+    def run_study(self, hermes, *, force=False):
+        function = STUDY["study"]
+        with mock.patch.dict(function.__globals__, {"run_hermes": hermes}), contextlib.redirect_stdout(self.output):
+            return function(self.root, self.profile, PROJECT_ID, "fixture-hermes", force=force)
+
+    def invoke(self, builder):
+        def run(hermes, root, query, provider, model, modules):
+            self.assertEqual(hermes, "fixture-hermes")
+            self.assertEqual(root, self.root)
+            nonce = re.search(r"TIIT_STUDY_RECEIPT ([a-f0-9]{32})", query)[1]
+            return builder(modules, nonce)
+        return mock.Mock(side_effect=run)
+
+    def row(self, module, **changes):
+        path = f"src/{module.id}/scenario.py"
+        return {"id": module.id, "status": "verified", "scenario": "Checked fixture scenario",
+                "evidence": [path], "gaps": "No missing fixture operation",
+                "library": "Compared fixture procedures", "blocker": "", "saved": [], **changes}
+
+    def response(self, modules, nonce, rows, *, read_paths=(), library=True, advice=None):
+        text = "Synthetic report\n"
+        if advice is not None:
+            text += "TIIT_ADVICE " + nonce + " " + json.dumps(advice) + "\n"
+        text += STUDY["RECEIPT"] + nonce + " " + json.dumps(rows)
+        paths = {item.entry for item in modules if item.entry} | set(read_paths)
+        return {"text": text}, {os.path.normcase(path): path for path in paths}, library, set()
+
+    def verified(self, modules, nonce):
+        rows = [self.row(item) for item in modules]
+        return self.response(modules, nonce, rows, read_paths=[row["evidence"][0] for row in rows])
+
+    def test_real_markdown_rows_links_and_dependency_tracking(self):
+        self.write("docs/modules/README.md", MAP + "| Без ссылки | Третья область |\n"
+                   "| [Внешнее](../../../outside.md) | Четвёртая область |\n")
+        self.write("docs/modules/alpha.md", "Depends on [beta](../beta.md#checks) and \x60src/beta/custom.py\x60.")
+        self.write("src/beta/custom.py", "CUSTOM = True")
+        source, before = STUDY["plan"](self.root)
+        self.assertEqual(source, "map")
+        self.assertEqual([item.title for item in before], ["Первый", "Второй", "Без ссылки", "Внешнее"])
+        self.assertEqual([item.entry for item in before], ["docs/modules/alpha.md", "docs/beta.md", None, None])
+        self.assertIn("src/beta/custom.py", before[0].refs)
+        self.assertNotIn("outside.md", before[3].refs)
+        self.write("src/beta/scenario.py", "SECOND = 3")
+        after = STUDY["plan"](self.root)[1]
+        self.assertNotEqual(before[0].fingerprint, after[0].fingerprint)
+        self.assertNotEqual(before[1].fingerprint, after[1].fingerprint)
+        self.assertEqual(before[2].fingerprint, after[2].fingerprint)
+        self.assertTrue(all(value == "pending" for value in self.progress().values()))
+        self.assertEqual(list(self.profile.iterdir()), [])
+
+    def test_dirty_and_untracked_project_files_and_ignored_runtime(self):
+        env = STUDY["git_environment"]()
+        subprocess.run(["git", "init", "-q"], cwd=self.root, check=True, env=env)
+        self.write(".gitignore", "artifacts/\n")
+        subprocess.run(["git", "add", "."], cwd=self.root, check=True, stdout=subprocess.DEVNULL, env=env)
+        def fingerprints():
+            return {item.id: item.fingerprint for item in STUDY["plan"](self.root)[1]}
+        initial = fingerprints()
+        self.write("artifacts/original", "ignored")
+        self.write(".hermes/skills/personal/SKILL.md", "ignored")
+        self.assertEqual(initial, fingerprints())
+        with mock.patch.dict(os.environ, {"GIT_CONFIG_COUNT": "1", "GIT_DIR": str(self.profile)}):
+            self.assertEqual(initial, fingerprints())
+        self.write("src/alpha/scenario.py", "FIRST = 4")
+        modified = fingerprints()
+        self.assertNotEqual(initial["alpha"], modified["alpha"])
+        self.assertEqual(initial["beta"], modified["beta"])
+        self.write("src/beta/new-file.py", "NEW = True")
+        modified_again = fingerprints()
+        self.assertNotEqual(modified["beta"], modified_again["beta"])
+        self.assertEqual(modified["alpha"], modified_again["alpha"])
+
+    def test_one_shot_without_receipt_and_process_failure_leave_queue(self):
+        empty = self.invoke(lambda modules, nonce: ({"text": "Done"}, {}, False, set()))
+        self.assertEqual(self.run_study(empty), 2)
+        self.assertEqual(self.progress(), {"alpha": "incomplete", "beta": "incomplete"})
+        failed = self.invoke(lambda modules, nonce: (None, {}, False, set()))
+        self.assertEqual(self.run_study(failed), 1)
+        self.assertEqual(self.progress(), {"alpha": "incomplete", "beta": "incomplete"})
+        succeeds = self.invoke(self.verified)
+        self.assertEqual(self.run_study(succeeds), 0)
+        succeeds.assert_called_once()
+        self.assertEqual(self.progress(), {"alpha": "confirmed", "beta": "confirmed"})
+        unused = mock.Mock()
+        self.assertEqual(self.run_study(unused), 0)
+        unused.assert_not_called()
+        self.assertEqual(self.run_study(self.invoke(self.verified), force=True), 0)
+
+    def test_partial_completion_rebases_previously_confirmed_module(self):
+        self.write("src/misc/only-used-by-alpha.py", "ALPHA = True")
+        path = "src/misc/only-used-by-alpha.py"
+
+        def first_pass(modules, nonce):
+            alpha, beta = modules
+            blocked = self.row(alpha, status="blocked", evidence=[], blocker="Fixture unavailable")
+            reviewed = self.row(beta, status="reviewed", evidence=[beta.entry, "src/beta/scenario.py"],
+                                blocker="Live service unavailable")
+            return self.response(modules, nonce, [blocked, reviewed], read_paths=["src/beta/scenario.py"])
+
+        self.assertEqual(self.run_study(self.invoke(first_pass)), 2)
+        self.assertEqual(self.progress(), {"alpha": "blocked", "beta": "reviewed"})
+
+        def finish_alpha(modules, nonce):
+            self.assertEqual([item.id for item in modules], ["alpha"])
+            rows = [self.row(modules[0], evidence=[path])]
+            return self.response(modules, nonce, rows, read_paths=[path])
+
+        self.assertEqual(self.run_study(self.invoke(finish_alpha)), 3)
+        self.assertEqual(self.progress(), {"alpha": "confirmed", "beta": "reviewed"})
+        unused = mock.Mock()
+        self.assertEqual(self.run_study(unused), 3)
+        unused.assert_not_called()
+        self.write(path, "ALPHA = False")
+        self.assertEqual(self.progress(), {"alpha": "pending", "beta": "reviewed"})
+        self.assertEqual(self.run_study(self.invoke(finish_alpha)), 3)
+
+    def test_wrong_token_echo_duplicate_and_missing_reads_cannot_confirm(self):
+        _, modules = STUDY["plan"](self.root)
+        alpha, beta = modules
+        nonce = "a" * 32
+        decode = STUDY["validated_rows"]
+        good, paths, _, _ = self.verified(modules, nonce)
+        self.assertEqual(set(decode(good, modules, nonce, paths, True, set())), {"alpha", "beta"})
+        self.assertEqual(decode(good, modules, "b" * 32, paths, True, set()), {})
+        self.assertEqual(decode(good, modules, nonce, paths, False, set()), {})
+        self.assertEqual(decode(good, modules, nonce, {}, True, set()), {})
+        bad, _, _, _ = self.response(modules, nonce, [self.row(alpha), self.row(alpha), self.row(beta, saved=["fixture"])])
+        self.assertEqual(decode(bad, modules, nonce, paths, True, set()), {})
+        echoed = {"text": good["text"] + "\nAdditional unrelated text"}
+        self.assertEqual(decode(echoed, modules, nonce, paths, True, set()), {})
+
+    def test_fallback_and_private_advice_parser(self):
+        (self.root / "docs/modules/README.md").unlink()
+        source, modules = STUDY["plan"](self.root)
+        self.assertEqual(source, "fallback")
+        self.assertEqual([item.id for item in modules], ["project-overview"])
+        nonce = "a" * 32
+        item = modules[0]
+        row = self.row(item, evidence=["src/alpha/scenario.py"])
+        data = {"goal": "Цель", "value": "Факт", "alternative": "Вариант", "next": "Проверка"}
+        response, _, _, _ = self.response(modules, nonce, [row], advice=data)
+        store = STUDY["store_advice"]
+        writer = mock.Mock()
+        with mock.patch.object(runpy, "run_path", return_value={"save_advice": writer}):
+            store(self.profile, PROJECT_ID, nonce, response, {})
+            writer.assert_not_called()
+            store(self.profile, PROJECT_ID, nonce, response, {item.id: ("reviewed", row)})
+            writer.assert_called_once_with(self.profile, PROJECT_ID, nonce, data)
+
+
+if __name__ == "__main__":
+    unittest.main()

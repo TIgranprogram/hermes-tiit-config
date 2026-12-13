@@ -1,0 +1,360 @@
+"""User-managed TIIT secrets, protected locally by Windows DPAPI CurrentUser."""
+import base64
+import ctypes
+import hashlib
+import hmac
+import json
+import os
+import re
+import stat
+import tempfile
+from contextlib import contextmanager
+from ctypes import wintypes
+from datetime import datetime, timezone
+from pathlib import Path
+from uuid import uuid4
+
+
+VAULT_FILENAME = ".tiit-vault.json"
+VAULT_LOCK_FILENAME = ".tiit-vault.lock"
+MAX_VAULT_BYTES = 4 * 1024 * 1024
+MAX_ENTRIES = 1024
+SECRET_LIMIT = 65536
+ENTRY_ID = re.compile(r"[0-9a-f]{32}")
+TEXT_FIELDS = {"label": 140, "username": 320, "notes": 1000, "secret": SECRET_LIMIT}
+ENTRY_FIELDS = {"id", "updated", *TEXT_FIELDS}
+DPAPI_ENTROPY = b"Hermes TIIT manual vault v1"
+PAYLOAD_HEADER = b"TIIT-Vault\0\x01"
+
+
+class VaultError(ValueError):
+    """A message safe to display in a local settings window."""
+
+
+class _Blob(ctypes.Structure):
+    _fields_ = [("size", wintypes.DWORD), ("data", ctypes.POINTER(ctypes.c_ubyte))]
+
+
+def _dpapi(data, *, protect):
+    if os.name != "nt":
+        raise VaultError("Локальный сейф доступен только в Windows.")
+    crypt = ctypes.WinDLL("crypt32", use_last_error=True)
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    pointer = ctypes.POINTER(_Blob)
+    crypt.CryptProtectData.argtypes = (pointer, wintypes.LPCWSTR, pointer, ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD, pointer)
+    crypt.CryptProtectData.restype = wintypes.BOOL
+    crypt.CryptUnprotectData.argtypes = (pointer, ctypes.c_void_p, pointer, ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD, pointer)
+    crypt.CryptUnprotectData.restype = wintypes.BOOL
+    kernel.LocalFree.argtypes = (ctypes.c_void_p,)
+    kernel.LocalFree.restype = ctypes.c_void_p
+    source_buffer = (ctypes.c_ubyte * len(data)).from_buffer_copy(data)
+    entropy_buffer = (ctypes.c_ubyte * len(DPAPI_ENTROPY)).from_buffer_copy(DPAPI_ENTROPY)
+    source = _Blob(len(source_buffer), source_buffer)
+    entropy = _Blob(len(entropy_buffer), entropy_buffer)
+    result = _Blob()
+    operation = crypt.CryptProtectData if protect else crypt.CryptUnprotectData
+    try:
+        # UI forbidden, with CurrentUser scope (no CRYPTPROTECT_LOCAL_MACHINE flag).
+        if not operation(ctypes.byref(source), None, ctypes.byref(entropy), None, None, 1, ctypes.byref(result)):
+            raise VaultError("Windows не смог открыть или защитить записи сейфа для текущего пользователя.")
+        return ctypes.string_at(result.data, result.size)
+    finally:
+        ctypes.memset(source_buffer, 0, len(source_buffer))
+        if result.data:
+            if not protect:
+                ctypes.memset(result.data, 0, result.size)
+            kernel.LocalFree(result.data)
+
+
+def _safe_profile(profile):
+    profile = Path(profile)
+    if not profile.is_absolute() or ".." in profile.parts or (os.name == "nt" and profile.drive.startswith("\\\\")):
+        raise VaultError("Папка профиля недоступна.")
+    for parent in (*reversed(profile.parents), profile):
+        try:
+            info = parent.lstat()
+        except FileNotFoundError as exc:
+            raise VaultError("Папка профиля недоступна.") from exc
+        if not stat.S_ISDIR(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+            raise VaultError("Папка профиля должна быть локальным каталогом без ссылок.")
+    return profile
+
+
+def _safe_file(path):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or getattr(info, "st_file_attributes", 0) & 0x400:
+        raise VaultError("Файл сейфа имеет неподдерживаемое расположение.")
+    return True
+
+
+def _field(key, value):
+    if (not isinstance(value, str) or len(value) > TEXT_FIELDS[key] or "\0" in value
+            or any(0xD800 <= ord(char) <= 0xDFFF for char in value)):
+        raise VaultError("Проверьте заполнение и длину полей записи.")
+    if key != "secret":
+        if any(ord(char) < 32 or ord(char) == 127 for char in value):
+            raise VaultError("Название, имя пользователя и примечание должны быть однострочными.")
+        value = value.strip()
+    if key in ("label", "secret") and not value:
+        raise VaultError("Укажите название и секрет.")
+    return value
+
+
+def _validated_entries(entries):
+    if not isinstance(entries, list) or len(entries) > MAX_ENTRIES:
+        raise VaultError("Неверный формат или размер сейфа.")
+    ids = set()
+    result = []
+    for entry in entries:
+        if not isinstance(entry, dict) or set(entry) != ENTRY_FIELDS:
+            raise VaultError("В сейфе обнаружена запись неверного формата.")
+        entry_id, updated = entry["id"], entry["updated"]
+        if not isinstance(entry_id, str) or not ENTRY_ID.fullmatch(entry_id) or entry_id in ids:
+            raise VaultError("В сейфе обнаружен неверный идентификатор записи.")
+        if not isinstance(updated, str) or len(updated) > 40:
+            raise VaultError("В сейфе обнаружена неверная дата записи.")
+        try:
+            if datetime.fromisoformat(updated).tzinfo is None:
+                raise ValueError()
+        except ValueError as exc:
+            raise VaultError("В сейфе обнаружена неверная дата записи.") from exc
+        ids.add(entry_id)
+        result.append({"id": entry_id, "updated": updated, **{key: _field(key, entry[key]) for key in TEXT_FIELDS}})
+    return result
+
+
+def encode_entries(entries):
+    """Protect imported entries for this Windows user before any bytes reach disk."""
+    plain = json.dumps(_validated_entries(entries), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    if len(plain) > MAX_VAULT_BYTES // 2:
+        raise VaultError("Сейф превышает допустимый размер.")
+    protected = _dpapi(PAYLOAD_HEADER + hashlib.sha256(plain).digest() + plain, protect=True)
+    package = {"version": 1, "dpapi": base64.b64encode(protected).decode("ascii")}
+    return json.dumps(package, separators=(",", ":")).encode("ascii") + b"\n"
+
+
+def export_entries(profile):
+    """Read entries in memory for an already authorized encrypted transfer."""
+    path = _safe_profile(profile) / VAULT_FILENAME
+    if not _safe_file(path):
+        return []
+    with path.open("rb") as stream:
+        raw = stream.read(MAX_VAULT_BYTES + 1)
+    if len(raw) > MAX_VAULT_BYTES:
+        raise VaultError("Сейф превышает допустимый размер.")
+    try:
+        package = json.loads(raw)
+        if not isinstance(package, dict) or set(package) != {"version", "dpapi"} or type(package["version"]) is not int or package["version"] != 1:
+            raise ValueError()
+        protected = base64.b64decode(package["dpapi"], validate=True)
+        payload = _dpapi(protected, protect=False)
+        offset = len(PAYLOAD_HEADER)
+        integrity, plain = payload[offset:offset + 32], payload[offset + 32:]
+        if not payload.startswith(PAYLOAD_HEADER) or not hmac.compare_digest(integrity, hashlib.sha256(plain).digest()):
+            raise ValueError()
+        entries = json.loads(plain)
+    except VaultError:
+        raise
+    except (ValueError, TypeError, RecursionError) as exc:
+        raise VaultError("Не удалось проверить целостность локального сейфа.") from exc
+    return _validated_entries(entries)
+
+
+@contextmanager
+def vault_lock(profile):
+    """Share the same local lock between archive import and vault changes."""
+    path = _safe_profile(profile) / VAULT_LOCK_FILENAME
+    _safe_file(path)
+    with path.open("a+b") as stream:
+        _safe_file(path)
+        stream.seek(0)
+        if os.name == "nt":
+            import msvcrt
+
+            msvcrt.locking(stream.fileno(), msvcrt.LK_LOCK, 1)
+            try:
+                yield
+            finally:
+                stream.seek(0)
+                msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(stream, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(stream, fcntl.LOCK_UN)
+
+
+def _write_entries(profile, entries):
+    target = profile / VAULT_FILENAME
+    _safe_file(target)
+    encrypted = encode_entries(entries)
+    with tempfile.NamedTemporaryFile(dir=profile, prefix=".tiit-vault-", suffix=".tmp", delete=False) as temp:
+        staged = Path(temp.name)
+        try:
+            temp.write(encrypted)
+            temp.flush()
+            os.fsync(temp.fileno())
+            temp.close()
+            _safe_file(target)
+            staged.replace(target)
+        finally:
+            temp.close()
+            staged.unlink(missing_ok=True)
+
+
+def _public_entry(entry):
+    return {key: value for key, value in entry.items() if key != "secret"}
+
+
+def _lookup(entries, entry_id):
+    if not isinstance(entry_id, str) or not ENTRY_ID.fullmatch(entry_id):
+        raise VaultError("Выберите запись сейфа.")
+    match = next((entry for entry in entries if entry["id"] == entry_id), None)
+    if match is None:
+        raise VaultError("Запись уже отсутствует. Перечитайте список.")
+    return match
+
+
+def _show_secret(secret):
+    """Display a selected secret in this process, with no clipboard or stdout path."""
+    if os.name != "nt":
+        raise VaultError("Просмотр секрета доступен только в Windows.")
+    user = ctypes.WinDLL("user32", use_last_error=True)
+    controls = ctypes.WinDLL("comctl32", use_last_error=True)
+    window_proc = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, wintypes.HWND, wintypes.UINT, wintypes.WPARAM,
+                                    wintypes.LPARAM, ctypes.c_size_t, ctypes.c_size_t)
+    api = (
+        (user.CreateWindowExW, wintypes.HWND, (wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
+         ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.HWND, wintypes.HMENU, wintypes.HINSTANCE, ctypes.c_void_p)),
+        (user.SetTimer, ctypes.c_size_t, (wintypes.HWND, ctypes.c_size_t, wintypes.UINT, ctypes.c_void_p)),
+        (user.KillTimer, wintypes.BOOL, (wintypes.HWND, ctypes.c_size_t)),
+        (user.ShowWindow, wintypes.BOOL, (wintypes.HWND, ctypes.c_int)),
+        (user.DestroyWindow, wintypes.BOOL, (wintypes.HWND,)),
+        (user.IsWindow, wintypes.BOOL, (wintypes.HWND,)),
+        (user.PostQuitMessage, None, (ctypes.c_int,)),
+        (user.GetSystemMetrics, ctypes.c_int, (ctypes.c_int,)),
+        (user.GetKeyState, ctypes.c_short, (ctypes.c_int,)),
+        (user.GetMessageW, ctypes.c_int, (ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT)),
+        (user.TranslateMessage, wintypes.BOOL, (ctypes.POINTER(wintypes.MSG),)),
+        (user.DispatchMessageW, ctypes.c_ssize_t, (ctypes.POINTER(wintypes.MSG),)),
+        (controls.SetWindowSubclass, wintypes.BOOL, (wintypes.HWND, window_proc, ctypes.c_size_t, ctypes.c_size_t)),
+        (controls.RemoveWindowSubclass, wintypes.BOOL, (wintypes.HWND, window_proc, ctypes.c_size_t)),
+        (controls.DefSubclassProc, ctypes.c_ssize_t, (wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)),
+    )
+    for function, returns, args in api:
+        function.restype = returns
+        function.argtypes = args
+
+    caption = "Секрет Hermes TIIT"
+    width, height = 650, 305
+    left = max((user.GetSystemMetrics(0) - width) // 2, 0)
+    top = max((user.GetSystemMetrics(1) - height) // 2, 0)
+    ws_caption, ws_sysmenu = 0x00C00000, 0x00080000
+    ws_ex_topmost, ws_ex_toolwindow = 0x08, 0x80
+    hwnd = user.CreateWindowExW(ws_ex_topmost | ws_ex_toolwindow, "STATIC", caption, ws_caption | ws_sysmenu,
+                               left, top, width, height, None, None, None, None)
+    if not hwnd:
+        raise VaultError("Не удалось открыть локальное окно просмотра.")
+    wm_close, wm_command, wm_timer, wm_ncdestroy = 0x0010, 0x0111, 0x0113, 0x0082
+    wm_keydown, wm_char, wm_contextmenu = 0x0100, 0x0102, 0x007B
+    clipboard_messages = {0x0300, 0x0301, 0x0302, wm_contextmenu}
+
+    @window_proc
+    def handler(window, message, wp, lp, subclass_id, _):
+        if window == hwnd and (message in (wm_close, wm_timer) or (message == wm_command and wp & 0xFFFF == 1)):
+            user.DestroyWindow(window)
+            user.PostQuitMessage(0)
+            return 0
+        if message == wm_ncdestroy:
+            controls.RemoveWindowSubclass(window, handler, subclass_id)
+        elif window != hwnd:
+            if message in clipboard_messages or (message == wm_char and wp in (3, 22, 24)):
+                return 0
+            if message == wm_keydown and wp in (0x2D, 0x43, 0x56, 0x58) and user.GetKeyState(0x11) < 0:
+                return 0
+        return controls.DefSubclassProc(window, message, wp, lp)
+
+    timer = 0
+    try:
+        if not controls.SetWindowSubclass(hwnd, handler, 1, 0):
+            raise VaultError("Не удалось подготовить локальное окно просмотра.")
+        ws_child_visible = 0x50000000
+        ws_vscroll, ws_border, es_multiline, es_readonly = 0x00200000, 0x00800000, 0x0004, 0x0800
+        label = user.CreateWindowExW(0, "STATIC", "Выбранная запись видна 15 секунд.", ws_child_visible,
+                                    15, 15, 610, 28, hwnd, None, None, None)
+        edit = user.CreateWindowExW(0, "EDIT", "", ws_child_visible | ws_vscroll | ws_border | es_multiline | es_readonly,
+                                    15, 49, 610, 165, hwnd, None, None, None)
+        button = user.CreateWindowExW(0, "BUTTON", "Скрыть", ws_child_visible,
+                                      500, 225, 125, 32, hwnd, 1, None, None)
+        if not label or not edit or not button or not controls.SetWindowSubclass(edit, handler, 2, 0):
+            raise VaultError("Не удалось подготовить локальное окно просмотра.")
+        user.SetWindowTextW.argtypes = (wintypes.HWND, wintypes.LPCWSTR)
+        user.SetWindowTextW.restype = wintypes.BOOL
+        timer = user.SetTimer(hwnd, 1, 15000, None)
+        if not timer or not user.SetWindowTextW(edit, secret.replace("\r\n", "\n").replace("\n", "\r\n")):
+            raise VaultError("Не удалось показать выбранную запись.")
+        user.ShowWindow(hwnd, 5)
+        message = wintypes.MSG()
+        while (result := user.GetMessageW(ctypes.byref(message), None, 0, 0)) > 0:
+            user.TranslateMessage(ctypes.byref(message))
+            user.DispatchMessageW(ctypes.byref(message))
+        if result < 0:
+            raise VaultError("Не удалось просмотреть выбранную запись.")
+    finally:
+        if user.IsWindow(hwnd):
+            if timer:
+                user.KillTimer(hwnd, timer)
+            user.DestroyWindow(hwnd)
+
+
+def handle_request(profile, request):
+    """A narrow local UI contract. Secret display stays within this process."""
+    try:
+        if not isinstance(request, dict):
+            raise VaultError("Неверная команда сейфа.")
+        action = request.get("action")
+        if action not in ("list", "create", "update", "delete", "reveal"):
+            raise VaultError("Неверная команда сейфа.")
+        allowed = {"action"}
+        if action in ("reveal", "update", "delete"):
+            allowed.add("id")
+        if action in ("create", "update"):
+            allowed.update(TEXT_FIELDS)
+        if set(request) - allowed:
+            raise VaultError("Неизвестные поля команды сейфа.")
+        profile = _safe_profile(profile)
+        if action == "list":
+            return {"ok": True, "entries": [_public_entry(entry) for entry in export_entries(profile)]}
+        if action == "reveal":
+            entry = _lookup(export_entries(profile), request.get("id"))
+            _show_secret(entry["secret"])
+            return {"ok": True}
+        updates = {key: _field(key, request[key]) for key in TEXT_FIELDS if key in request}
+        if action == "create" and not {"label", "secret"}.issubset(updates):
+            raise VaultError("Укажите название и секрет.")
+        if action == "update" and not updates:
+            raise VaultError("Укажите поля, которые нужно обновить.")
+        with vault_lock(profile):
+            entries = export_entries(profile)
+            if action == "create":
+                entry = {"id": uuid4().hex, "username": "", "notes": ""}
+                entries.append(entry)
+            else:
+                entry = _lookup(entries, request.get("id"))
+            if action == "delete":
+                entries.remove(entry)
+                _write_entries(profile, entries)
+                return {"ok": True}
+            entry.update(updates, updated=datetime.now(timezone.utc).isoformat())
+            _write_entries(profile, entries)
+            return {"ok": True, "entry": _public_entry(entry)}
+    except VaultError as exc:
+        return {"ok": False, "error": str(exc)}
+    except (OSError, TypeError, ValueError):
+        return {"ok": False, "error": "Не удалось прочитать или изменить локальный сейф."}

@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import re
+import runpy
 import shutil
 import sqlite3
 import sys
@@ -545,6 +546,21 @@ def reconcile_skills(profile, store, baseline, changed):
     return conflicts
 
 
+def refresh_skill_graph(profile, store):
+    distribution = Path(__file__).absolute().parent
+    try:
+        helper = ensure_path(distribution, distribution / "plugins" / "tiit-learning" / "__init__.py")
+        if profile in helper.parents or store in helper.parents or not helper.is_file():
+            return
+        # The optional index is local and cannot affect reconciliation or its JSON protocol.
+        with open(os.devnull, "w", encoding="utf-8") as silent, contextlib.redirect_stdout(silent), contextlib.redirect_stderr(silent):
+            refresh = runpy.run_path(str(helper)).get("refresh_graph")
+            if callable(refresh):
+                refresh(profile)
+    except (Exception, SystemExit):
+        pass
+
+
 def decode_message(value):
     if not isinstance(value, str): return None
     if not value.startswith(PREFIX): return value
@@ -660,6 +676,7 @@ def run(args):
         if conflict: preserve_conflict(profile, store, rel)
         else: baseline["files"][rel] = digest
     conflicts += reconcile_skills(profile, store, baseline["files"], changed)
+    refresh_skill_graph(profile, store)
     if args.publish_skills_ready:
         # Chat needs the merged skills. Archiving and Git push can continue
         # in the sync worker while the session starts.

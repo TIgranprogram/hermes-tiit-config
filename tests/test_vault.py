@@ -1,0 +1,108 @@
+"""Verify the Windows vault with a temporary profile and invented secrets."""
+import importlib.util
+import json
+import os
+import tempfile
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from unittest.mock import patch
+
+
+ROOT = Path(__file__).resolve().parents[1]
+SPEC = importlib.util.spec_from_file_location("tiit_vault_test", ROOT / "vault.py")
+vault = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(vault)
+FICTIONAL = "Вымышленное значение для проверки § 123"
+
+
+@unittest.skipUnless(os.name == "nt", "Windows DPAPI required")
+class VaultTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="tiit-vault-test-")
+        self.addCleanup(temp.cleanup)
+        self.profile = Path(temp.name)
+        self.file = self.profile / vault.VAULT_FILENAME
+
+    def call(self, action, **values):
+        return vault.handle_request(self.profile, {"action": action, **values})
+
+    def make_entry(self, secret=FICTIONAL):
+        result = self.call("create", label="Учебная запись", username="пример", secret=secret, notes="Вымышленный пример")
+        self.assertTrue(result["ok"], result)
+        self.assertNotIn("secret", result["entry"])
+        return result["entry"]
+
+    def test_windows_dpapi_roundtrip_and_explicit_display_without_secret_response(self):
+        self.assertEqual(self.call("list"), {"ok": True, "entries": []})
+        self.assertFalse(self.file.exists())
+        entry = self.make_entry()
+        self.assertEqual(self.call("list"), {"ok": True, "entries": [entry]})
+        encrypted = self.file.read_bytes()
+        for value in (FICTIONAL, entry["label"], entry["username"], entry["notes"]):
+            self.assertNotIn(value.encode("utf-8"), encrypted)
+            self.assertNotIn(value.encode("utf-16le"), encrypted)
+        with patch.object(vault, "_show_secret") as display:
+            self.assertEqual(self.call("reveal", id=entry["id"]), {"ok": True})
+            display.assert_called_once_with(FICTIONAL)
+        updated = self.call("update", id=entry["id"], label="Новое название")
+        self.assertEqual(updated["entry"]["label"], "Новое название")
+        self.assertEqual(vault.export_entries(self.profile)[0]["secret"], FICTIONAL)
+        rotated = "Другое\nучебное значение"
+        self.assertTrue(self.call("update", id=entry["id"], secret=rotated)["ok"])
+        self.assertEqual(vault.export_entries(self.profile)[0]["secret"], rotated)
+        self.assertEqual(self.call("delete", id=entry["id"]), {"ok": True})
+        self.assertEqual(self.call("list"), {"ok": True, "entries": []})
+        self.assertFalse(self.call("reveal", id=entry["id"])["ok"])
+
+    def test_in_memory_transfer_reprotects_entries_in_destination_profile(self):
+        self.make_entry()
+        other = self.profile / "destination"
+        other.mkdir()
+        transferred = vault.export_entries(self.profile)
+        self.assertEqual(transferred[0]["secret"], FICTIONAL)
+        restored = vault.encode_entries(transferred)
+        self.assertNotIn(FICTIONAL.encode("utf-8"), restored)
+        self.assertNotEqual(self.file.read_bytes(), restored)
+        (other / vault.VAULT_FILENAME).write_bytes(restored)
+        self.assertEqual(vault.export_entries(other), transferred)
+
+    def test_failure_keeps_previous_save_and_rejects_tampering_without_details(self):
+        entry = self.make_entry()
+        original = self.file.read_bytes()
+        with patch.object(Path, "replace", side_effect=OSError("fixture write error")):
+            result = self.call("update", id=entry["id"], secret="Значение для проверки сбоя")
+        self.assertFalse(result["ok"])
+        self.assertNotIn("fixture", result["error"])
+        self.assertEqual(self.file.read_bytes(), original)
+        self.assertEqual(list(self.profile.glob(".tiit-vault-*.tmp")), [])
+        package = json.loads(original)
+        package["dpapi"] = "invalid fixture"
+        self.file.write_text(json.dumps(package), encoding="ascii")
+        damaged = self.file.read_bytes()
+        self.assertFalse(self.call("create", label="Другой пример", secret=FICTIONAL)["ok"])
+        self.assertEqual(self.file.read_bytes(), damaged)
+
+    def test_invalid_actions_and_linked_store_leave_other_files_alone(self):
+        self.assertFalse(self.call("create", label="Данные без секрета")["ok"])
+        self.assertFalse(self.call("create", label="Недопустимое поле", secret=FICTIONAL, path="elsewhere")["ok"])
+        self.assertFalse(self.file.exists())
+        unrelated = self.profile / "other.json"
+        original = b"independent fixture"
+        unrelated.write_bytes(original)
+        os.link(unrelated, self.file)
+        self.assertFalse(self.call("create", label="Тест ссылки", secret=FICTIONAL)["ok"])
+        self.assertEqual(unrelated.read_bytes(), original)
+
+    def test_simultaneous_updates_preserve_both_records(self):
+        def create(index):
+            return self.call("create", label=f"Учебная запись {index}", secret=FICTIONAL)
+
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            responses = list(workers.map(create, range(2)))
+        self.assertTrue(all(result["ok"] for result in responses), responses)
+        self.assertEqual(len(self.call("list")["entries"]), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

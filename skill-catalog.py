@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
 """Read the local TIIT skill catalogue and privacy-safe usage totals as JSON."""
 import argparse
+import hashlib
 import json
 import os
 import re
 import runpy
 import sqlite3
+import unicodedata
+from collections import Counter
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from itertools import islice
@@ -24,12 +28,35 @@ SECRET = re.compile(
     r"\b(?:bearer\s+\S+|(?:password|passwd|secret|token|api[_-]?key|парол\w*|токен\w*)\s*[:=]\s*\S+)|"
     r"(?<!\w)[A-Za-z0-9_+/=-]{36,}(?!\w))"
 )
+PEM_BLOCK = re.compile(r"-----BEGIN[ \t][^\n]*.*?(?:-----END[ \t][^\n]*|\Z)", re.I | re.S)
+CREDENTIAL = re.compile(r"(?i)\b(?:password|passwd|secret|token|api[_-]?key|authorization|парол\w*|токен\w*)\s*[:=]")
+FENCE = re.compile(r"^(\x60{3,}|~{3,})(.*)$")
+PREVIEW_LIMIT = 12000
+PREVIEW_REDACTION = "Чувствительные фрагменты недоступны в превью."
+PREVIEW_TRUNCATION = "Остальные шаги доступны в полном файле."
 
 
 @lru_cache(maxsize=1)
 def _load_project_prefix():
+    return _learning_helpers()["project_prefix"]
+
+
+@lru_cache(maxsize=1)
+def _learning_helpers():
     plugin_path = Path(__file__).resolve().parent / "plugins" / "tiit-learning" / "__init__.py"
-    return runpy.run_path(str(plugin_path))["project_prefix"]
+    return runpy.run_path(str(plugin_path))
+
+
+@lru_cache(maxsize=2)
+def _study_helpers(script_name):
+    return runpy.run_path(str(Path(__file__).resolve().with_name(script_name)))
+
+
+def _local_json(value):
+    try:
+        return json.loads(value) if isinstance(value, str) else None
+    except (ValueError, RecursionError):
+        return None
 
 
 def project_id_for_directory(project_directory):
@@ -100,7 +127,7 @@ def _frontmatter(text):
 def _safe_step(value):
     value = value.strip()
     value = re.sub(r"^(?:[-*+]\s+|\d+[.)]\s+)", "", value).strip()
-    if not value or len(value) > 500 or SECRET.search(value) or any(ord(c) < 32 and c not in "\t" for c in value):
+    if not value or SECRET.search(value) or any(ord(c) < 32 and c not in "\t" for c in value):
         return None
     return value
 
@@ -114,7 +141,7 @@ def _project_label(value):
 
 
 def _steps(body):
-    lines = body.splitlines()
+    body, pem_count = PEM_BLOCK.subn("\n", body)
     titles = {
         "conditions": ("Условия применения", re.compile(r"^(?:условия(?: применения)?|conditions|when to use)\b", re.I)),
         "steps": ("Действия", re.compile(r"^(?:действия|шаги|steps|procedure)\b", re.I)),
@@ -124,26 +151,131 @@ def _steps(body):
     sections = []
     current = None
     lines_by_section = {}
-    for line in lines:
-        match = HEADING.match(line.strip())
+    block = []
+    fence = None
+    redacted = bool(pem_count)
+    omit_indent = None
+
+    def flush(*, fenced=False):
+        nonlocal redacted
+        if not block:
+            return
+        if current:
+            # Wrapped assignments and sensitive code examples are treated as units,
+            # so an apparently harmless continuation cannot expose part of a secret.
+            content = "\n".join(block)
+            if CREDENTIAL.search(content) or (fenced and SECRET.search(content)):
+                redacted = True
+            else:
+                for line in block:
+                    text = _safe_step(line)
+                    if text is not None:
+                        lines_by_section[current].append(text)
+                    elif line.strip():
+                        redacted = True
+        block.clear()
+
+    for line in body.split("\n"):
+        stripped = line.strip()
+        if omit_indent is not None:
+            if not stripped or len(line) - len(line.lstrip()) > omit_indent:
+                continue
+            omit_indent = None
+        fence_match = FENCE.match(stripped)
+        if fence:
+            if fence_match and fence_match[1].startswith(fence) and not fence_match[2]:
+                flush(fenced=True)
+                fence = None
+            else:
+                block.append(line)
+            continue
+        if fence_match:
+            flush()
+            fence = fence_match[1]
+            if SECRET.search(fence_match[2]) or CREDENTIAL.search(fence_match[2]):
+                block.append(fence_match[2])
+            continue
+        match = HEADING.match(stripped)
         if match:
+            flush()
             heading = match.group(1).strip()
             current = next((key for key, (_, pattern) in titles.items() if pattern.match(heading)), None)
             if current:
                 lines_by_section.setdefault(current, [])
             continue
-        if current and line.strip():
-            text = _safe_step(line)
-            if text is None:
-                return "Шаги недоступны: содержимое не прошло проверку безопасности."
-            lines_by_section[current].append(text)
-            if len(lines_by_section[current]) > 12 or sum(map(len, lines_by_section[current])) > 1800:
-                return "Шаги недоступны: раздел слишком объёмный."
+        if not stripped:
+            flush()
+            continue
+        if assignment := CREDENTIAL.search(line):
+            remainder = line[assignment.end():].strip()
+            if not remainder or re.fullmatch(r"[|>][+-]?[1-9]?", remainder):
+                flush()
+                redacted = True
+                omit_indent = len(line) - len(line.lstrip())
+                continue
+        if current:
+            block.append(line)
+    if fence:
+        redacted |= bool(block)
+    else:
+        flush()
     for key, (title, _) in titles.items():
         content = lines_by_section.get(key, [])
         if content:
             sections.append(title + ":\n" + "\n".join(content))
-    return "\n\n".join(sections) or "Шаги не указаны."
+    preview = "\n\n".join(sections)
+    if len(preview) > PREVIEW_LIMIT:
+        preview = preview[:PREVIEW_LIMIT].rstrip() + "\n\n" + PREVIEW_TRUNCATION
+    if redacted:
+        preview = "\n\n".join(part for part in (preview, PREVIEW_REDACTION) if part)
+    return preview or "Шаги не указаны."
+
+
+def _russian_card_text(value, limit):
+    if not isinstance(value, str):
+        return None
+    value = value.strip()
+    if (not value or len(value) > limit or not re.search(r"[А-Яа-яЁё]", value)
+            or any(unicodedata.category(char).startswith("C") for char in value)
+            or SECRET.search(value) or CREDENTIAL.search(value) or re.search(r"[/\\`<>]", value)):
+        return None
+    return value
+
+
+def _skill_card(text, fields, skill_dir):
+    limits = {"title": 90, "when": 320, "action": 320, "result": 320, "idea": 320}
+    sidecar = _local_json(_safe_file(skill_dir / "references" / "tiit-card.ru.json", 8192))
+    revision = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    if isinstance(sidecar, dict) and sidecar.get("sha256") == revision:
+        card = {key: _russian_card_text(sidecar.get(key), limit) for key, limit in limits.items()}
+        if all(card[key] for key in ("title", "when", "action", "result")) and (
+            card["idea"] or sidecar.get("idea") in (None, "")
+        ):
+            return card
+    title = _russian_card_text(fields.get("title"), 90) or _russian_card_text(fields.get("name"), 90)
+    card = {key: _russian_card_text(fields.get("card_" + key), limit) for key, limit in limits.items() if key != "title"}
+    summary = _russian_card_text(fields.get("description"), 320)
+    card["title"] = title or _russian_card_text(summary, 90) or "Навык без русского названия"
+    card["action"] = card["action"] or summary
+    return card
+
+
+def _russian_category(category):
+    labels = {
+        "autocad": "Чертежи AutoCAD",
+        "inventor": "Проектирование в Inventor",
+        "cad": "Проектирование",
+        "cad-design": "CAD и проектирование",
+        "software-development": "Разработка ПО",
+        "software development": "Разработка ПО",
+        "documentation": "Документация",
+        "research": "Исследования",
+        "project-management": "Управление проектами",
+        "productivity": "Организация работы",
+        "testing": "Тестирование",
+        "general": "Общие",
+    }
+    return labels.get(category.casefold()) or _russian_card_text(category, 80) or "Прочие навыки"
 
 
 def _script_paths(skill_dir):
@@ -246,7 +378,7 @@ def _synced_skill_roots(baseline_path):
     return roots
 
 
-def list_skills(profile, baseline_path=None):
+def list_skills(profile, baseline_path=None, *, include_steps=True):
     skills_root = profile / "skills"
     if not _local_path(skills_root) or not skills_root.is_dir():
         return []
@@ -299,11 +431,14 @@ def list_skills(profile, baseline_path=None):
             "id": skill_id,
             "title": title[:180],
             "category": category[:180],
+            "display_category": _russian_category(category),
+            "card": _skill_card(text, fields, skill_dir),
             "scope": scope,
             "project_id": project_id,
             "project_name": _project_label(fields.get("project_name")) if project_id else None,
             "description": description[:180],
-            "steps": _steps(body),
+            **({"steps": _steps(body)} if include_steps else {}),
+            "instruction_chars": len(text),
             "scripts": _script_paths(skill_dir),
         })
     return output
@@ -356,7 +491,8 @@ def _audit_prompt(skills):
         safe_lines = []
         for line in text.splitlines():
             line = line.strip()
-            if not line or SECRET.search(line) or re.search(r"\b[\w.-]+\.[A-Za-z][A-Za-z0-9]{0,7}\b", line):
+            if (not line or line in (PREVIEW_REDACTION, PREVIEW_TRUNCATION) or SECRET.search(line)
+                    or re.search(r"\b[\w.-]+\.[A-Za-z][A-Za-z0-9]{0,7}\b", line)):
                 continue
             if any(char in "/\\`$<>{}" or ord(char) < 32 for char in line):
                 continue
@@ -569,6 +705,267 @@ def read_usage(profile, days, now=None):
         return result
 
 
+HISTORY_TOOLS = {"skill_view", "skill_manage", "read_file", "terminal"}
+WRITE_ACTIONS = {"create": "created", "patch": "updated", "rewrite": "updated", "edit": "updated",
+                 "update": "updated", "write_file": "updated", "remove_file": "updated"}
+HISTORY_SESSION_LIMIT = 8
+
+
+def _session_project_matcher(directory):
+    roots = (directory, *directory.parents)
+    git_root = next((path for path in roots if (path / ".git").exists()), None)
+    root = git_root or directory
+    normalize = lambda value: os.path.normcase(os.path.normpath(value))
+    target = normalize(root)
+
+    @lru_cache(maxsize=512)
+    def matches(cwd, recorded_root):
+        if not isinstance(cwd, str) or not os.path.isabs(cwd) or "\x00" in cwd:
+            return False
+        normalized = normalize(cwd)
+        if recorded_root and (not isinstance(recorded_root, str) or normalize(recorded_root) != target):
+            return False
+        if normalized == target:
+            return True
+        if not git_root or not Path(normalized).is_relative_to(target):
+            return False
+        # Older sessions only persisted cwd. A nested checkout belongs to its own project.
+        path = Path(normalized)
+        while normalize(path) != target:
+            if (path / ".git").exists():
+                return False
+            path = path.parent
+        return bool(recorded_root) or _local_path(Path(cwd))
+
+    return matches
+
+
+def _skill_labels(profile, skills, project_id):
+    names = {}
+    bundled, _, _, _ = _skill_provenance(profile / "skills")
+    for name in bundled or ():
+        if _project_label(name) and len(name) <= 60:
+            names[name] = name
+    aliases = {}
+    for skill in skills:
+        # A title must come from the catalogue, never from a tool's arguments or output.
+        title = _project_label((skill.get("card") or {}).get("title") or skill["title"])
+        identifier = skill["id"].casefold()
+        basename = identifier.rsplit("/", 1)[-1]
+        if skill["scope"] == "portable" or skill["project_id"] == project_id or skill["project_id"] is None:
+            if title:
+                names[identifier] = title
+        aliases.setdefault(basename, set()).add(identifier)
+    for name, identifiers in aliases.items():
+        if len(identifiers) == 1 and name not in names and (title := names.get(next(iter(identifiers)))):
+            names[name] = title
+    return names
+
+
+def _skill_name(value):
+    if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*(?:/[A-Za-z0-9][A-Za-z0-9_.-]*)*", value) and len(value) <= 160:
+        return value.casefold()
+    return None
+
+
+def _confirmed_skill_writes(args, result):
+    if result.get("success") is not True or any(result.get(key) for key in ("error", "staged", "pending_id")):
+        return []
+    if "operations" not in args:
+        operations = [args]
+    else:
+        operations = args["operations"]
+        results = result.get("results")
+        if not isinstance(operations, list) or not isinstance(results, list) or len(operations) != len(results):
+            return []
+        for op, receipt in zip(operations, results):
+            if (not isinstance(op, dict) or not isinstance(receipt, dict) or receipt.get("success") is not True
+                    or receipt.get("staged") or receipt.get("pending_id") or op.get("action") != receipt.get("action")
+                    or _skill_name(op.get("name") or args.get("name")) != _skill_name(receipt.get("name"))):
+                return []
+    return [(name, WRITE_ACTIONS[action]) for op in operations
+            if (name := _skill_name(op.get("name") or args.get("name")))
+            and isinstance(action := op.get("action"), str) and action in WRITE_ACTIONS]
+
+
+def _completed_terminal_actions(args, result, project_matches, session_cwd):
+    if (type(result.get("exit_code")) is not int or result["exit_code"] != 0 or args.get("background")
+            or any(result.get(key) for key in ("error", "status", "cwd_fallback", "environment_recreated"))
+            or not project_matches(args.get("workdir") or session_cwd, None)):
+        return []
+    helpers = _learning_helpers()
+    output = result.get("output")
+    if isinstance(output, str) and helpers["SKIPPED_CHECK"].search(output):
+        return []
+    native = result.get("verification_evidence")
+    if isinstance(native, dict):
+        if native.get("status") != "passed":
+            return []
+        if native.get("kind") in ("test", "verify", "ad_hoc"):
+            return ["test" if native["kind"] == "test" else "verification"]
+    command = args.get("command")
+    if not isinstance(command, str) or len(command) > 4096 or re.search(r"[;|$%\r\n<>`]", command):
+        return []
+    actions = []
+    # Successful && chains can attest each simple command. A shell script or an
+    # unconditional separator cannot provide those per-command guarantees.
+    for part in command.split("&&"):
+        part = part.strip()
+        if not part or "&" in part or helpers["SKIPPED_CHECK"].search(part):
+            return []
+        if re.match(r"(?i)^node(?:\.exe)?\s+--check\s+\S", part):
+            actions.append("javascript-syntax")
+        elif re.match(r"(?i)^(?:py|python3?)(?:\.exe)?\s+-m\s+py_compile\s+\S", part):
+            actions.append("python-syntax")
+        elif re.match(r"(?i)^git(?:\.exe)?\s+status(?:\s|$)", part):
+            actions.append("git-status")
+        elif helpers["_check_command"](part):
+            actions.append("test")
+        else:
+            return []
+    return actions
+
+
+def _session_activity(conn, session, columns, labels, project_matches):
+    clauses = []
+    if "active" in columns:
+        clauses.append("AND COALESCE(active, 1) = 1")
+    if "compacted" in columns:
+        clauses.append("AND COALESCE(compacted, 0) = 0")
+    call_uids = "tool_call_uids" if "tool_call_uids" in columns else "NULL"
+    result_uid = "tool_call_uid" if "tool_call_uid" in columns else "NULL"
+    rows = conn.execute(f"""
+        SELECT role, tool_name, tool_call_id, {call_uids}, {result_uid},
+            CASE WHEN role='assistant' AND length(tool_calls)<=1048576 THEN tool_calls END,
+            CASE WHEN role='tool' AND length(content)<=1048576 THEN content END
+        FROM messages
+        WHERE session_id=? AND (
+            (role='assistant' AND tool_calls IS NOT NULL)
+            OR (role='tool' AND tool_name IN ('skill_view','skill_manage','read_file','terminal'))
+        ) {' '.join(clauses)}
+        ORDER BY id
+        LIMIT 2400
+        """, (session["id"],))
+    pending = {}
+    seen = set()
+    activity = {"skill_reads": [], "writes": [], "file_reads": 0, "checks": [], "git_status_reads": 0}
+    written = set()
+    counts = Counter()
+    for role, name, call_id, call_uids_json, uid, calls_json, result_json in rows:
+        if role == "assistant":
+            calls = _local_json(calls_json)
+            uids = _local_json(call_uids_json)
+            if not isinstance(calls, list):
+                continue
+            for raw in calls:
+                if not isinstance(raw, dict) or not isinstance(identifier := raw.get("id"), str):
+                    continue
+                fn = raw.get("function")
+                if not isinstance(fn, dict) or not isinstance(tool := fn.get("name"), str) or tool not in HISTORY_TOOLS:
+                    continue
+                args = _local_json(fn.get("arguments"))
+                if not isinstance(args, dict):
+                    continue
+                event_uid = uids.get(identifier) if isinstance(uids, dict) else None
+                key = (identifier, event_uid if isinstance(event_uid, str) and event_uid else None)
+                if key in seen:
+                    pending.pop(key, None)
+                    continue
+                seen.add(key)
+                pending[key] = tool, args, bool(activity["skill_reads"] or written)
+            continue
+        result = _local_json(result_json)
+        call = pending.pop((call_id, uid or None), None)
+        if call is None or call[0] != name or not isinstance(result, dict) or result.get("error"):
+            continue
+        _, args, after_skill = call
+        if name == "skill_view" and result.get("success") is True and isinstance(result.get("content"), str):
+            requested = _skill_name(args.get("name"))
+            viewed = _skill_name(result.get("name"))
+            if viewed and requested and viewed.rsplit("/", 1)[-1] == requested.rsplit("/", 1)[-1]:
+                activity["skill_reads"].append({
+                    "title": labels.get(requested) or labels.get(viewed),
+                    "after_write": requested in written or viewed in written,
+                    "supporting_file": bool(args.get("file_path")),
+                })
+        elif name == "skill_manage":
+            for target, action in _confirmed_skill_writes(args, result):
+                written.add(target)
+                activity["writes"].append({"title": labels.get(target), "action": action})
+        elif name == "read_file" and isinstance(result.get("content"), str) and not result.get("is_binary"):
+            if type(result.get("total_lines")) is int or result.get("success") is True:
+                activity["file_reads"] += 1
+        elif name == "terminal" and after_skill:
+            counts.update(_completed_terminal_actions(args, result, project_matches, session["cwd"]))
+    activity["git_status_reads"] = counts.pop("git-status", 0)
+    activity["checks"] = [{"kind": kind, "count": count} for kind, count in sorted(counts.items())]
+    return activity
+
+
+def read_project_history(profile, directory, project_id, skills):
+    data = {"status": "unknown", "sessions": []}
+    if not directory or not project_id:
+        return data | {"status": "no-project"}
+    db = profile / "state.db"
+    if not db.is_file() or not _local_path(db):
+        return data
+    try:
+        labels = _skill_labels(profile, skills, project_id)
+        matches = _session_project_matcher(directory)
+        with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=1)) as conn:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA query_only=ON")
+            conn.execute("BEGIN")
+            sessions = {row[1] for row in conn.execute("PRAGMA table_info(sessions)")}
+            messages = {row[1] for row in conn.execute("PRAGMA table_info(messages)")}
+            if not {"id", "cwd", "started_at"} <= sessions or not {
+                "session_id", "id", "role", "tool_name", "tool_call_id", "tool_calls", "content"
+            } <= messages:
+                return data
+            conn.create_function("tiit_project_matches", 2, matches)
+            root = "git_repo_root" if "git_repo_root" in sessions else "NULL"
+            hidden = "AND COALESCE(hidden, 0) = 0" if "hidden" in sessions else ""
+            recent = conn.execute(f"""
+                SELECT id, cwd, started_at FROM sessions
+                WHERE tiit_project_matches(cwd, {root}) {hidden}
+                ORDER BY started_at DESC, id DESC LIMIT 60
+                """)
+            for session in recent:
+                activity = _session_activity(conn, session, messages, labels, matches)
+                if any(activity.values()):
+                    try:
+                        started = datetime.fromtimestamp(session["started_at"], timezone.utc).isoformat()
+                    except (ValueError, TypeError, OSError, OverflowError):
+                        continue
+                    data["sessions"].append({"started_utc": started, **activity})
+                if len(data["sessions"]) >= HISTORY_SESSION_LIMIT:
+                    break
+    except (OSError, sqlite3.Error, ValueError, UnicodeError):
+        return {"status": "unknown", "sessions": []}
+    return data | {"status": "available" if data["sessions"] else "empty"}
+
+
+def _read_study_progress(profile, directory, project_id):
+    if project_id:
+        try:
+            return _study_helpers("project-study.py")["read_progress"](profile, directory, project_id)
+        except (OSError, sqlite3.Error, ValueError, TypeError, KeyError):
+            pass
+    return {"status": "unknown", "source": None, "modules": []}
+
+
+def _study_advice(profile, project_id, delete_id=None):
+    if not project_id:
+        return {"ok": False, "cards": []}
+    try:
+        helpers = _study_helpers("study-advice.py")
+        if delete_id is not None:
+            helpers["delete_advice"](profile, project_id, delete_id)
+        return {"ok": True, "cards": helpers["list_advice"](profile, project_id)}
+    except (OSError, sqlite3.Error, ValueError, TypeError, KeyError):
+        return {"ok": False, "cards": []}
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--profile", type=Path)
@@ -577,8 +974,10 @@ def main(argv=None):
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--project-id-only", action="store_true")
     mode.add_argument("--audit-prompt", action="store_true")
+    mode.add_argument("--delete-advice")
     args = parser.parse_args(argv)
-    if not args.project_id_only and (args.profile is None or (not args.audit_prompt and args.days is None)):
+    if not args.project_id_only and (args.profile is None or
+                                     (not args.audit_prompt and args.delete_advice is None and args.days is None)):
         parser.error("--profile and --days are required for the skill catalogue")
     directory = args.project_directory.absolute() if args.project_directory is not None else None
     project_id = project_id_for_directory(directory)
@@ -588,10 +987,16 @@ def main(argv=None):
         print(project_id)
         return 0
     profile = args.profile.absolute()
+    if args.delete_advice is not None:
+        if args.delete_advice != "all" and not re.fullmatch(r"[0-9a-f]{32}", args.delete_advice):
+            return 1
+        advice = _study_advice(profile, project_id, args.delete_advice)
+        print(json.dumps(advice, ensure_ascii=False, separators=(",", ":")))
+        return 0 if advice["ok"] else 1
     local_app_data = os.environ.get("LOCALAPPDATA")
     panel_state = Path(local_app_data) / "Hermes-TIIT-Panel" if local_app_data else None
     baseline = panel_state / "experience" / "state" / "baseline.json" if panel_state else None
-    skills = list_skills(profile, baseline)
+    skills = list_skills(profile, baseline, include_steps=args.audit_prompt)
     if args.audit_prompt:
         prompt = _audit_prompt(skills)
         if prompt:
@@ -599,7 +1004,11 @@ def main(argv=None):
         return 0
     usage = read_usage(profile, args.days)
     project_names = _project_names(skills, directory, project_id, panel_state)
-    print(json.dumps({"project_id": project_id, "project_names": project_names, "skills": skills, "usage": usage},
+    history = read_project_history(profile, directory, project_id, skills)
+    progress = _read_study_progress(profile, directory, project_id)
+    advice = _study_advice(profile, project_id)
+    print(json.dumps({"project_id": project_id, "project_names": project_names, "skills": skills, "usage": usage,
+                      "history": history, "study_progress": progress, "advice": advice},
                      ensure_ascii=False, separators=(",", ":")))
     return 0
 

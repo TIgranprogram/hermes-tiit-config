@@ -12,16 +12,17 @@ $oldEncoding = [Console]::OutputEncoding
 # Только публичные входы CI. Не обходить дерево checkout, даже если Git недоступен.
 $flows = @('runtime-discovery', 'update-flow', 'experience-flow', 'panel-startup',
     'prepare-flow', 'tools-flow', 'accounts-flow', 'desktop-shortcut', 'learning-flow')
-$units = @('test_experience_data.py', 'test_learning.py', 'test_accounts_runtime.py')
+$units = @('test_experience_data.py', 'test_learning.py', 'test_accounts_runtime.py',
+    'test_project_study.py', 'test_skill_history.py', 'test_study_advice.py', 'test_profile_transfer.py', 'test_vault.py')
 $files = @(
     'AGENTS.md', 'Check-TIIT.cmd', 'Hermes-TIIT.cmd', 'Hermes-TIIT.vbs', 'SOUL.md', 'accounts-runtime.py', 'accounts.ps1',
     'assets/Hermes-TIIT.ico', 'config.yaml', 'distribution.yaml', 'experience-data.py',
     'experience.ps1', 'install.ps1', 'learning-profile.py', 'packaging/DesktopShortcut.ps1',
     'packaging/Launch.ps1', 'packaging/Shortcuts.cs', 'packaging/Uninstall.ps1',
-    'packaging/build.ps1', 'panel-skills.ps1', 'panel.ps1', 'plugins/tiit-learning/__init__.py',
-    'plugins/tiit-learning/plugin.yaml', 'prepare.ps1', 'prompts/study-project.md', 'runtime.ps1',
-    'setup.ps1', 'skill-catalog.py', 'skills/project-start/SKILL.md', 'status.ps1',
-    'tests/installer-flow.ps1', 'tests/check-local.ps1', 'update.ps1'
+    'packaging/build.ps1', 'panel-skills.ps1', 'panel-transfer.ps1', 'panel.ps1', 'plugins/tiit-learning/__init__.py',
+    'plugins/tiit-learning/plugin.yaml', 'prepare.ps1', 'profile-transfer.py', 'project-study.py', 'prompts/study-project.md', 'runtime.ps1',
+    'setup.ps1', 'skill-catalog.py', 'skills/project-start/SKILL.md', 'status.ps1', 'study-advice.py',
+    'tests/installer-flow.ps1', 'tests/check-local.ps1', 'update.ps1', 'vault.py'
 )
 foreach ($flow in $flows) { $files += "tests/$flow.ps1" }
 foreach ($unit in $units) { $files += "tests/$unit" }
@@ -137,7 +138,7 @@ load('config.yaml')
 manifest = load('distribution.yaml')
 owned = ['SOUL.md', 'config.yaml', 'skills/project-start', 'plugins/tiit-learning/__init__.py',
          'plugins/tiit-learning/plugin.yaml', 'distribution.yaml']
-if manifest.get('version') != '0.8.0' or manifest.get('distribution_owned') != owned:
+if manifest.get('version') != '0.9.0' or manifest.get('distribution_owned') != owned:
     raise ValueError('distribution.yaml: version or distribution_owned')
 plugin = load('plugins/tiit-learning/plugin.yaml')
 if plugin.get('name') != 'tiit-learning' or 'post_llm_call' not in plugin.get('provides_hooks', []):
