@@ -22,6 +22,86 @@ public static class TiitPanelWindow
         SetWindowPos(window, IntPtr.Zero, 0, 0, 0, 0, ShowWindow | NoMove | NoSize);
     }
 }
+
+public static class TiitProjectFolderDialog
+{
+    [ComImport, Guid("DC1C5A9C-E88A-4DDE-A5A1-60F82A20AEF7")]
+    private class FileOpenDialog { }
+
+    [ComImport, Guid("42F85136-DB7E-439C-85F1-E4075D135FC8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IFileDialog
+    {
+        // Keep the native vtable order, including slots the panel does not call.
+        [PreserveSig] int Show(IntPtr owner);
+        void SetFileTypes();
+        void SetFileTypeIndex();
+        void GetFileTypeIndex();
+        void Advise();
+        void Unadvise();
+        void SetOptions(uint options);
+        void GetOptions(out uint options);
+        void SetDefaultFolder(IShellItem item);
+        void SetFolder(IShellItem item);
+        void GetFolder();
+        void GetCurrentSelection();
+        void SetFileName();
+        void GetFileName();
+        void SetTitle([MarshalAs(UnmanagedType.LPWStr)] string title);
+        void SetOkButtonLabel([MarshalAs(UnmanagedType.LPWStr)] string label);
+        void SetFileNameLabel();
+        void GetResult(out IShellItem item);
+    }
+
+    [ComImport, Guid("43826D1E-E718-42EE-BC55-A1E261C37BFE"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IShellItem
+    {
+        void BindToHandler();
+        void GetParent();
+        void GetDisplayName(uint displayNameType, out IntPtr name);
+    }
+
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern int SHCreateItemFromParsingName(string path, IntPtr context,
+        ref Guid interfaceId, out IShellItem item);
+
+    public static string Pick(IntPtr owner, string initialPath, string title, string acceptLabel)
+    {
+        const uint pickFolders = 0x20, forceFileSystem = 0x40, noChangeDirectory = 0x8, pathMustExist = 0x800;
+        const uint fileSystemPath = 0x80058000;
+        const int cancelled = unchecked((int)0x800704C7);
+        var dialog = (IFileDialog)new FileOpenDialog();
+        IShellItem initialFolder = null;
+        IShellItem result = null;
+        try
+        {
+            uint options;
+            dialog.GetOptions(out options);
+            dialog.SetOptions(options | pickFolders | forceFileSystem | noChangeDirectory | pathMustExist);
+            dialog.SetTitle(title);
+            dialog.SetOkButtonLabel(acceptLabel);
+            if (!String.IsNullOrEmpty(initialPath))
+            {
+                Guid itemId = typeof(IShellItem).GUID;
+                if (SHCreateItemFromParsingName(initialPath, IntPtr.Zero, ref itemId, out initialFolder) >= 0)
+                    dialog.SetFolder(initialFolder);
+            }
+            int status = dialog.Show(owner);
+            if (status == cancelled) return null;
+            Marshal.ThrowExceptionForHR(status);
+            dialog.GetResult(out result);
+            IntPtr name;
+            result.GetDisplayName(fileSystemPath, out name);
+            try { return Marshal.PtrToStringUni(name); }
+            finally { Marshal.FreeCoTaskMem(name); }
+        }
+        finally
+        {
+            if (result != null) Marshal.ReleaseComObject(result);
+            if (initialFolder != null) Marshal.ReleaseComObject(initialFolder);
+            Marshal.ReleaseComObject(dialog);
+        }
+    }
+}
 '@
 [Runtime.InteropServices.Marshal]::ThrowExceptionForHR(
     [TiitPanelWindow]::SetCurrentProcessExplicitAppUserModelID('TIIT.Hermes.Panel'))
@@ -402,13 +482,13 @@ function Watch-PanelInteraction([System.Windows.Forms.Control]$Control) {
     foreach ($child in $Control.Controls) { Watch-PanelInteraction $child }
 }
 
-function Remember-Project([string]$Path) {
+function Remember-Project([string]$Path, [switch]$PreserveDraft) {
     $paths = @($Path) + @($projectPicker.Items | Where-Object { $_ -ne $Path })
     $paths = @($paths | Select-Object -First 10)
     New-Item -ItemType Directory -Path (Split-Path -Parent $settingsFile) -Force | Out-Null
     ConvertTo-Json -InputObject @{ paths = $paths } | Set-Content -LiteralPath $settingsFile -Encoding UTF8
     # Rebuilding the list temporarily clears its text even when the folder stays selected.
-    $draft = if ($projectPicker.Text.Trim() -ieq $Path) { $studyComment.Text }
+    $draft = if ($PreserveDraft -or $projectPicker.Text.Trim() -ieq $Path) { $studyComment.Text }
     $projectPicker.Items.Clear()
     $projectPicker.Items.AddRange($paths)
     $projectPicker.SelectedIndex = 0
@@ -710,7 +790,7 @@ function Start-PanelAction([string]$Action, [string[]]$Options = @(), [switch]$Y
             }
 
             if ($Action -eq 'Chat' -and $Yolo) { $launchArguments += '-Yolo' }
-            if (!$libraryAction) { Remember-Project $workingDirectory }
+            if (!$libraryAction) { Remember-Project $workingDirectory -PreserveDraft }
         }
 
         $executable = Get-PanelPowerShellPath
@@ -1752,7 +1832,9 @@ function Add-PanelStatus {
             }
             $link = $folderLinks[$key]
             $link.Tag = $path
-            $link.Enabled = [bool]($path -and (Test-Path -LiteralPath $path -PathType Container -ErrorAction SilentlyContinue))
+            # Defer opening a UNC path until the user clicks the corresponding link.
+            $networkProject = $key -eq 'Project' -and $path -and $path.StartsWith('\\')
+            $link.Enabled = $networkProject -or [bool]($path -and (Test-Path -LiteralPath $path -PathType Container -ErrorAction SilentlyContinue))
             $hint = if ($link.Enabled) { $path } elseif ($path) { "Папка ещё не создана: $path" } else { 'Путь пока недоступен.' }
             $folderTips.SetToolTip($link, $hint)
         }
@@ -2082,24 +2164,21 @@ $form.Add_FormClosed({ $projectPathHint.Dispose() }.GetNewClosure())
 
 $pickProjectButton = New-PanelButton 'Выбрать папку…' {
     Stop-PanelWork
-    $picker = New-Object System.Windows.Forms.FolderBrowserDialog
     try {
         $selectedPath = $projectPicker.Text.Trim()
-        if ($selectedPath -and (Test-Path -LiteralPath $selectedPath -PathType Container)) {
-            $picker.SelectedPath = $selectedPath
+        if ($selectedPath -and ![IO.Directory]::Exists($selectedPath)) {
+            $selectedPath = ''
         }
-        if ($picker.ShowDialog($form) -eq [System.Windows.Forms.DialogResult]::OK) {
-            Remember-Project $picker.SelectedPath
-        }
+        $folder = [TiitProjectFolderDialog]::Pick($form.Handle, $selectedPath, 'Папка проекта', 'Выбрать папку')
+        if ($folder) { Remember-Project $folder }
     } catch {
         [void][System.Windows.Forms.MessageBox]::Show($form, $_.Exception.Message, 'Hermes TIIT')
-    } finally {
-        $picker.Dispose()
     }
 }
 $pickProjectButton.Name = 'pickProjectButton'
+$panelHints.SetToolTip($pickProjectButton, 'Ctrl+L открывает адресную строку окна выбора папки.')
 $projectFolderCard.Controls.Add($pickProjectButton, 2, 1)
-$projectNote = New-PanelLabel 'Hermes начнёт работу в этой папке. Эта настройка задаёт только начальный путь.'
+$projectNote = New-PanelLabel 'Введите путь в поле или нажмите Ctrl+L в окне выбора папки. Пример: \\сервер\папка.'
 $projectFolderCard.Controls.Add($projectNote, 0, 2)
 $projectFolderCard.SetColumnSpan($projectNote, 3)
 

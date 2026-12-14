@@ -85,9 +85,18 @@ try {
     [void][IO.Directory]::CreateDirectory($fakeChrome)
     [IO.File]::WriteAllText((Join-Path $fakeChrome 'chrome.exe'), '')
     [IO.File]::WriteAllText((Join-Path $testRoot 'max-browser.ps1'), $maxScript, [Text.UTF8Encoding]::new($true))
-    $folderDialog = '$picker.ShowDialog($form)'
+    $folderDialog = "[TiitProjectFolderDialog]::Pick(`$form.Handle, `$selectedPath, 'Папка проекта', 'Выбрать папку')"
     if (!$source.Contains($folderDialog)) { throw 'Folder picker shim not found.' }
-    $source = $source.Replace($folderDialog, '(& { $picker.SelectedPath = $smokeState.Pick; if ($smokeState.Pick) { return [Windows.Forms.DialogResult]::OK }; return [Windows.Forms.DialogResult]::Cancel })')
+    $source = $source.Replace($folderDialog, '$smokeState.Pick')
+    $projectProbe = '$project = Get-Item -LiteralPath $projectPath -ErrorAction SilentlyContinue'
+    Assert-True ($source.Contains($projectProbe)) 'Project folder validation shim not found.'
+    $source = $source.Replace($projectProbe, @'
+if ($projectPath -ceq $smokeState.NetworkProject) {
+    $project = [pscustomobject]@{ FullName = $projectPath; PSIsContainer = $true; PSProvider = @{ Name = 'FileSystem' } }
+} else {
+    $project = Get-Item -LiteralPath $projectPath -ErrorAction SilentlyContinue
+}
+'@)
     $source = $source.Replace("`$ErrorActionPreference = 'Stop'", "`$ErrorActionPreference = 'Stop'`r`nif (`$env:LOCALAPPDATA) { throw 'LOCALAPPDATA was not cleared in the isolated child.' }")
 
     $labelSmoke = @'
@@ -304,6 +313,10 @@ if ($dialog.Name -eq 'accountListDialog') {
         workingDirectory = $studyStartInfo.WorkingDirectory
     }))
 $studyStartInfo.WindowStyle = 'Hidden'
+# Exercise the command and working directory construction without contacting SMB.
+if ($studyStartInfo.WorkingDirectory -ceq $smokeState.NetworkProject) {
+    $studyStartInfo.WorkingDirectory = Join-Path $env:HERMES_TIIT_PANEL_TEST_ROOT 'Исходный проект [QA]'
+}
 '@
     $launchStudy = '$studyState.Process = [Diagnostics.Process]::Start($studyStartInfo)'
     $source = $source.Replace($launchStudy, ($studyLaunchDiagnostics + [Environment]::NewLine + $launchStudy))
@@ -1804,7 +1817,8 @@ function Test-PanelStudySmoke {
             $studyComment.Text = 'Черновик предыдущего проекта'
             $projectPicker.Text = $fixture
             if ($studyComment.Text) { throw 'Changing the project kept the previous draft.' }
-            $projectPicker.Text = $projectFolder
+            # Use two spellings of the same directory even when TEMP has no short-name alias.
+            $projectPicker.Text = $projectFolder + '\.'
             $studyComment.Text = $expectedComment
             $unattended.Checked = $true
             $skillCatalogState.RefreshAfter = [DateTime]::UtcNow.AddMinutes(10)
@@ -1837,8 +1851,11 @@ function Test-PanelStudySmoke {
             if ([IO.File]::ReadAllText((Join-Path $fixture 'study.force')) -ne 'False') {
                 throw 'The ordinary study shortcut requested a full re-study.'
             }
-            if ([IO.File]::ReadAllText($studyCommentPath) -cne $expectedComment -or $studyComment.Text -cne $expectedComment) {
-                throw 'The explicit study did not receive the exact multiline task or cleared the draft when recording the same folder.'
+            if ([IO.File]::ReadAllText($studyCommentPath) -cne $expectedComment) {
+                throw 'The explicit study did not receive the exact multiline task.'
+            }
+            if ($studyComment.Text -cne $expectedComment) {
+                throw 'Resolving the selected folder to its full path cleared the draft.'
             }
             $launch = [IO.File]::ReadAllText((Join-Path $fixture 'study.launch')) | ConvertFrom-Json
             if ($launch.arguments -like '*чертёж*' -or [IO.File]::ReadAllText($settingsFile) -like '*чертёж*') {
@@ -1854,6 +1871,28 @@ function Test-PanelStudySmoke {
             if ([IO.File]::ReadAllText($studyCommentPath) -ne '' -or $panelMessage.Text -ne 'Сеанс изучения завершён.') {
                 throw 'A blank task changed the ordinary study.'
             }
+            $projectPicker.Text = ''
+            $smokeState.Pick = $smokeState.NetworkProject
+            $pickProjectButton.PerformClick()
+            $saved = [IO.File]::ReadAllText($settingsFile) | ConvertFrom-Json
+            if ($projectPicker.Text -cne $smokeState.NetworkProject -or $saved.paths[0] -cne $smokeState.NetworkProject) {
+                throw 'The folder picker or recent projects altered the UNC path.'
+            }
+            $projectPicker.Text = ''
+            $projectPicker.Text = $smokeState.NetworkProject
+            $studyButton.PerformClick()
+            if (!$studyState.Process) { throw 'A manually entered UNC project did not launch study.' }
+            $smokeState.Study = 4
+        }
+        4 {
+            if ($studyState.Process) { return }
+            $launch = [IO.File]::ReadAllText((Join-Path $fixture 'study.launch')) | ConvertFrom-Json
+            if ($launch.workingDirectory -cne $smokeState.NetworkProject -or
+                [IO.File]::ReadAllText($studyRequest) -cne $smokeState.NetworkProject -or
+                $panelMessage.Text -ne 'Сеанс изучения завершён.') {
+                throw 'The study working directory or child project argument lost the UNC path.'
+            }
+            $projectPicker.Text = $projectFolder
             $unattended.Checked = $false
             return 'Done'
         }
@@ -1864,6 +1903,7 @@ $form.Add_Shown({
     $smokeState.Work = 'Startup'
     $smokeState.Sync = 0
     $smokeState.Memory = 0
+    $smokeState.NetworkProject = '\\tiit-test.invalid\Проекты\Сетевой проект [QA]'
     $env:HERMES_YOLO_MODE = '1'
     $smokeWatch.Start()
     $chatButton.PerformClick()
@@ -2286,12 +2326,15 @@ if ($Action -eq 'StudyProject') {
     $cwd = [IO.Directory]::GetCurrentDirectory()
     $markerName = 'study-fixture.marker'
     $expectedMarker = [IO.File]::ReadAllText((Join-Path $expected $markerName))
+    $syntheticNetworkProject = '\\tiit-test.invalid\Проекты\Сетевой проект [QA]'
     $argumentIsAbsolute = ([IO.Path]::GetPathRoot($ProjectDirectory)).Length -gt 2
     # The Windows runner may give us the same directory through a short-name TEMP alias.
     $cwdMarker = Join-Path $cwd $markerName
     $cwdMatches = [IO.File]::Exists($cwdMarker) -and [IO.File]::ReadAllText($cwdMarker) -ceq $expectedMarker
     $argumentMatches = $false
-    if ($argumentIsAbsolute) {
+    if ($ProjectDirectory -ceq $syntheticNetworkProject) {
+        $argumentMatches = $true
+    } elseif ($argumentIsAbsolute) {
         $argumentMarker = Join-Path $ProjectDirectory $markerName
         $argumentMatches = [IO.File]::Exists($argumentMarker) -and [IO.File]::ReadAllText($argumentMarker) -ceq $expectedMarker
     }

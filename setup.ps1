@@ -54,6 +54,12 @@ function Resolve-TiitStudyDirectory([string]$Path) {
         throw 'Выбранная папка проекта недоступна.'
     }
     if ($null -eq $entry) { throw 'Выбранная папка проекта пуста.' }
+    if ($directory.FullName.StartsWith('\\')) {
+        # Windows PowerShell 5.1 misquotes a native argument with spaces
+        # when its last character is a backslash. A UNC share has a name
+        # without the trailing separator, including at the share root.
+        return $directory.FullName.TrimEnd([char[]]'\/')
+    }
     return $directory.FullName
 }
 

@@ -23,6 +23,44 @@ function Assert-True([bool]$Condition, [string]$Message) {
     if (!$Condition) { throw $Message }
 }
 
+function Assert-UncStudyTransport {
+    $tokens = $null
+    $parseErrors = $null
+    $setupAst = [System.Management.Automation.Language.Parser]::ParseFile(
+        (Join-Path $repoRoot 'setup.ps1'), [ref]$tokens, [ref]$parseErrors)
+    Assert-True ($parseErrors.Count -eq 0) 'Could not parse setup.ps1 for the isolated UNC fixture.'
+    $resolver = $setupAst.Find({
+        param($node)
+        $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+            $node.Name -eq 'Resolve-TiitStudyDirectory'
+    }, $true)
+    Assert-True ($null -ne $resolver) 'Could not find the study directory resolver.'
+    . ([scriptblock]::Create($resolver.Extent.Text))
+
+    $unc = '\\fixture-host\Проект [файлы] & документы\'
+    function Get-Item {
+        param([string]$LiteralPath, [switch]$Force, [string]$ErrorAction)
+        Assert-True ($LiteralPath -ceq $unc -and $Force -and $ErrorAction -eq 'Stop') 'Unexpected folder lookup.'
+        [pscustomobject]@{ PSProvider = @{ Name = 'FileSystem' }; PSIsContainer = $true; FullName = $unc }
+    }
+    function Get-ChildItem {
+        param([string]$LiteralPath, [switch]$Force, [string]$ErrorAction)
+        Assert-True ($LiteralPath -ceq $unc -and $Force -and $ErrorAction -eq 'Stop') 'Unexpected folder enumeration.'
+        'README.md'
+    }
+
+    $resolved = Resolve-TiitStudyDirectory $unc
+    $argvProbe = 'import sys; print(sys.argv[1].encode().hex())'
+    $native = & $python -I -B -c $argvProbe $resolved
+    $expected = ([BitConverter]::ToString([Text.Encoding]::UTF8.GetBytes($unc.TrimEnd('\')))).Replace('-', '').ToLowerInvariant()
+    Assert-True ($LASTEXITCODE -eq 0 -and $native -ceq $expected) 'The selected UNC path was changed before reaching Python.'
+    $runtimeResult = Invoke-TiitRuntimeProcess $python @('-I', '-B', '-c', $argvProbe, $unc)
+    $raw = ([BitConverter]::ToString([Text.Encoding]::UTF8.GetBytes($unc))).Replace('-', '').ToLowerInvariant()
+    Assert-True ($runtimeResult.ExitCode -eq 0 -and $runtimeResult.Stdout.Trim() -ceq $raw) 'runtime.ps1 changed the UNC path.'
+}
+
+Assert-UncStudyTransport
+
 function Invoke-ChatFixture([string]$Mode, [string]$ProviderId = 'openai-codex', [string]$Action = 'Chat', [switch]$ReuseProfile) {
     $state = Join-Path $testRoot $Mode
     $profile = Join-Path $state 'profile'

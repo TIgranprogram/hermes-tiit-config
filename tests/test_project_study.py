@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import re
 import runpy
+import stat
 import subprocess
 import sys
 import tempfile
@@ -188,6 +189,43 @@ class ProjectStudyTests(unittest.TestCase):
         self.assertEqual(self.run_study(self.invoke(replies_without_reads)), 2)
         self.assertEqual(self.progress(), {"alpha": "incomplete", "beta": "incomplete"})
         self.assertIn("Проверьте доступ к папке", self.output.getvalue())
+
+    @unittest.skipUnless(os.name == "nt", "Windows UNC path semantics")
+    def test_unc_working_directory_and_absolute_read_evidence(self):
+        root = Path(r"\\fixture-host\fixture-share\проект [A]")
+        source = root / "README.md"
+        outside = (
+            root.parent / "other" / "README.md",
+            Path(r"\\fixture-host\other-share\проект [A]\README.md"),
+            Path(r"\\other-host\fixture-share\проект [A]\README.md"),
+            Path(r"\\?\UNC\fixture-host\fixture-share\проект [A]\README.md"),
+            Path(r"\\.\fixture-host\fixture-share\проект [A]\README.md"),
+        )
+        events = []
+        for index, file in enumerate((source, *outside)):
+            events.append(dict(type="tool_use", name="read_file", tool_call_id=str(index), input={"path": str(file)}))
+            events.append(dict(type="tool_result", name="read_file", tool_call_id=str(index), is_error=False,
+                               output="Synthetic read result"))
+        events.append({"type": "result", "exit_code": 0, "text": "fixture"})
+        process = mock.MagicMock()
+        process.__enter__.return_value = process
+        process.stdout = iter(json.dumps(event).encode("utf-8") for event in events)
+        process.wait.return_value = 0
+
+        def stat_fixture(path):
+            self.assertEqual(path, source, "Evidence verification touched a path outside the selected project")
+            return mock.Mock(st_mode=stat.S_IFREG, st_file_attributes=0)
+
+        with (mock.patch.object(type(root), "lstat", autospec=True, side_effect=stat_fixture) as check,
+              mock.patch.object(subprocess, "Popen", return_value=process) as launch):
+            self.assertIsNone(STUDY["project_path"](root, str(source)), "UNC links cannot be project inventory")
+            check.assert_not_called()
+            result, reads, _, _ = STUDY["run_hermes"]("fixture-hermes.exe", root, "fixture", None, None, [])
+        self.assertEqual(launch.call_args.kwargs["cwd"], root)
+        command = launch.call_args.args[0]
+        self.assertEqual(command[command.index("--in") + 1], ".")
+        self.assertEqual(reads, {os.path.normcase("README.md"): "README.md"})
+        self.assertEqual(result["text"], "fixture")
 
     def test_partial_completion_rebases_previously_confirmed_module(self):
         self.write("src/misc/only-used-by-alpha.py", "ALPHA = True")

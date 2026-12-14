@@ -54,9 +54,16 @@ class Module:
 
 def project_path(root, value, base=None, *, absolute=False):
     """Return an in-project relative path without following links or junctions."""
-    if not isinstance(value, str) or not value or "\x00" in value or value.startswith(("~", "//", "\\\\")):
+    if not isinstance(value, str) or not value or "\x00" in value or value.startswith("~"):
         return None
     candidate = Path(value)
+    if value.replace("/", "\\").startswith("\\\\"):
+        # A normal UNC read can be evidence for the selected UNC root. Reject
+        # foreign shares and Win32 namespaces before any filesystem checks.
+        if (os.name != "nt" or not absolute or not candidate.is_absolute()
+                or not candidate.drive.startswith("\\\\") or candidate.drive.startswith(("\\\\?\\", "\\\\.\\"))
+                or candidate.drive.casefold() != root.drive.casefold()):
+            return None
     if not absolute and (candidate.anchor or re.match(r"^[A-Za-z]:", value)):
         return None
     candidate = Path(os.path.abspath((base or root) / candidate))
