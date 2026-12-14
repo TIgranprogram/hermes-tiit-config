@@ -1357,6 +1357,52 @@ class SkillCatalogTests(unittest.TestCase):
             learning.register(context)
         context.register_hook.assert_not_called()
 
+    def test_automatic_study_limits_only_the_marked_session(self):
+        context = Mock()
+        marker = "[TIIT:automatic-study] Доступны чтение проекта и личная библиотека TIIT."
+        session_env = Mock(return_value=marker + "\nExisting prompt")
+        toolsets = {}
+        create_toolset = Mock(side_effect=lambda name, description, tools: toolsets.update({name: tools}))
+        with patch.dict(sys.modules, {"agent.session_client_env": SimpleNamespace(session_env=session_env),
+                                      "toolsets": SimpleNamespace(TOOLSETS=toolsets,
+                                                                  create_custom_toolset=create_toolset)}):
+            learning.register(context)
+            self.assertEqual(create_toolset.call_args.args[0], "tiit_study")
+            self.assertEqual(set(create_toolset.call_args.kwargs["tools"]),
+                             {"read_file", "search_files", "todo_list", "skills_list", "skill_view", "skill_manage"})
+            hooks = dict(call.args for call in context.register_hook.call_args_list)
+            guard = hooks["pre_tool_call"]
+            for name in ("read_file", "search_files", "todo_list", "skills_list", "skill_view"):
+                self.assertIsNone(guard(tool_name=name, args={}))
+            for name in ("write_file", "patch", "terminal", "memory", "tool_search"):
+                self.assertEqual(guard(tool_name=name, args={})["action"], "block")
+            self.assertIsNone(hooks["pre_llm_call"](user_message="Проверь процедуру"))
+            hooks["post_llm_call"](side_question_token="test", conversation_history=successful_history(),
+                                   assistant_response="Fixture complete")
+            context.side_question.assert_not_called()
+            session_env.return_value = "Ordinary prompt"
+            self.assertIsNone(guard(tool_name="write_file", args={}))
+            context.on_unload.call_args.args[0]()
+            self.assertNotIn("tiit_study", toolsets)
+
+    def test_automatic_study_allows_mutating_only_personal_skills(self):
+        with tempfile.TemporaryDirectory() as temp:
+            skills = Path(temp).resolve() / "skills"
+            external = skills.with_name("shared")
+            resolve = Mock(side_effect=lambda name, category: skills / (category or "") / name)
+            existing = {"personal": {"path": skills / "personal"}, "shared": {"path": external / "shared"}}
+            runtime = SimpleNamespace(_find_skill=existing.get, _resolve_skill_dir=resolve)
+            allowed = learning._local_study_skill_operations
+            with patch.dict(sys.modules, {"tools.skill_manager_tool": runtime}):
+                self.assertTrue(allowed({"action": "patch", "name": "personal"}, skills))
+                self.assertTrue(allowed({"operations": [{"action": "create", "name": "fixture", "category": "cad"},
+                                                         {"action": "write_file", "name": "fixture"}]}, skills))
+                self.assertFalse(allowed({"action": "patch", "name": "shared"}, skills))
+                self.assertFalse(allowed({"action": "delete", "name": "personal"}, skills))
+                self.assertFalse(allowed({"action": "create", "name": "fixture", "category": "../other"}, skills))
+                resolve.side_effect = lambda name, category: external / name
+                self.assertFalse(allowed({"action": "create", "name": "fixture"}, skills))
+
     def test_audit_workspace_skips_gateway_learning_hooks(self):
         with tempfile.TemporaryDirectory(prefix="tiit-audit-fixture-") as temp:
             workspace = Path(temp) / ("tiit-audit-" + "a" * 32)

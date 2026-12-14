@@ -2,7 +2,7 @@
 """Local, explicitly authorized TIIT profile transfer."""
 
 import argparse
-from contextlib import closing, contextmanager, nullcontext
+from contextlib import ExitStack, closing, contextmanager
 import hashlib
 import io
 import json
@@ -863,6 +863,7 @@ def transfer(profile, request):
     if action not in {"export", "preview", "import"} or mode not in {"skills", "full"}:
         raise TransferError("invalid_request")
     path = archive_path(request.get("path"), profile)
+    pending_path = profile / PENDING
     password = request.get("password", "")
     if mode == "full" and (not isinstance(password, str) or not 1 <= len(password) <= 512):
         raise TransferError("invalid_request")
@@ -875,6 +876,8 @@ def transfer(profile, request):
         if path.exists():
             raise TransferError("exists")
         with idle_profile(profile):
+            if os.path.lexists(pending_path):
+                raise TransferError("recovery")
             public = public_files(profile)
             private = private_files(profile, include_auth, include_vault) if mode == "full" else {}
             blob = encrypt_archive(public, private, password, mode)
@@ -892,7 +895,7 @@ def transfer(profile, request):
     rules = public_rules(profile)
     indexed = check_public(public, rules)
     response = describe(action, mode, blob, public, private)
-    vault = vault_helpers(profile) if GRANTS_FILE in private or include_vault or (profile / PENDING).exists() else {}
+    vault = vault_helpers(profile) if GRANTS_FILE in private or include_vault else {}
     incoming, grants = checked_grants(private, vault)
     response["grant_count"] = len(grants)
     if action == "preview":
@@ -900,11 +903,13 @@ def transfer(profile, request):
     if restore_grants and not grants:
         raise TransferError("invalid_request")
     response.update(native_preserved=0, grants_restored=0, grants_existing=0, grants_failed=0)
-    guard = guarded_vault(profile, vault) if include_vault or (profile / PENDING).exists() else nullcontext()
-    with idle_profile(profile), guard:
-        if (profile / PENDING).exists():
-            if mode != "full":
-                raise TransferError("recovery")
+    with idle_profile(profile), ExitStack() as locks:
+        recovery_pending = os.path.lexists(pending_path)
+        if recovery_pending and mode != "full":
+            raise TransferError("recovery")
+        if include_vault or recovery_pending:
+            locks.enter_context(guarded_vault(profile, vault or vault_helpers(profile)))
+        if recovery_pending:
             restore_pending(profile, password, archive_id, rules)
         changes = public_plan(profile, public, indexed, mode, rules)
         if mode == "skills":

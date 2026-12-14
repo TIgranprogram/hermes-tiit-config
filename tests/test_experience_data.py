@@ -2,6 +2,7 @@ from contextlib import closing
 import hashlib
 import json
 import os
+import runpy
 import sqlite3
 import subprocess
 import sys
@@ -179,6 +180,65 @@ class ExperienceDataTests(unittest.TestCase):
         self.run_sync(self.profile_a, self.state_a)
         self.assertEqual((self.profile_a / "memories/MEMORY.md").read_text(encoding="utf-8"), "local edit\n")
         self.assertEqual((self.store / "memories/MEMORY.md").read_text(encoding="utf-8"), "remote edit\n")
+
+    def test_profile_transfer_lock_and_pending_recovery_block_sync(self):
+        transfer = runpy.run_path(str(SCRIPT.with_name("profile-transfer.py")))
+        memory = self.profile_a / "memories/MEMORY.md"
+        self.write(memory, "Fixture memory during import\n")
+        pending = self.profile_a / transfer["PENDING"]
+        with transfer["lock_file"](self.profile_a / ".tiit-transfer.lock"):
+            code, result = self.run_sync(self.profile_a, self.state_a)
+            self.assertEqual((code, result["ok"]), (1, False))
+            self.write(pending, "{}")
+        code, result = self.run_sync(self.profile_a, self.state_a)
+        self.assertEqual((code, result["ok"]), (1, False))
+        self.assertEqual(list(self.store.iterdir()), [])
+        self.assertEqual(list(self.state_a.iterdir()), [])
+        self.assertTrue(pending.exists())
+
+        self.write(memory, "Verified memory after recovery\n")
+        pending.unlink()
+        self.assertEqual(self.run_sync(self.profile_a, self.state_a)[0], 0)
+        self.assertEqual((self.store / "memories/MEMORY.md").read_bytes(), memory.read_bytes())
+
+    def test_archive_omits_nested_and_malformed_hidden_sections(self):
+        hermes_tags = ("think", "thinking", "reasoning", "thought", "REASONING_SCRATCHPAD",
+                       "思考", "反思", "推理", "推敲", "mm:think")
+        db = self.profile_a / "state.db"
+        with closing(sqlite3.connect(db)) as connection:
+            connection.executescript("""
+                CREATE TABLE sessions (session_id TEXT PRIMARY KEY);
+                CREATE TABLE messages (id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, content TEXT);
+                INSERT INTO sessions VALUES ('fixture-session');
+            """)
+            messages = [
+                ("Visible before <THINK>internal nested lead<analysis>internal nested detail</analysis>"
+                 "internal nested tail</think> visible after.",),
+                ("Visible before mismatch <analysis>internal mismatch lead</think>internal mismatch tail",),
+                ("Visible before unclosed <thinking>internal unclosed detail",),
+                ('Visible around <analysis note="> </analysis>">internal attributed detail</analysis> attributes.',),
+                ("Visible before malformed <analysis <analysis>internal malformed detail</analysis>internal malformed tail",),
+                ("api<hidden>internal split</hidden>key=fixture-assembled-value",),
+            ]
+            for index, name in enumerate(hermes_tags):
+                messages.append((f"Visible {index} before <{name.upper()}>internal model reasoning</{name.lower()}> after.",))
+            connection.executemany("INSERT INTO messages(session_id, role, content) VALUES ('fixture-session', 'assistant', ?)", messages)
+            connection.commit()
+        original = db.read_bytes()
+        code, result = self.run_sync(self.profile_a, self.state_a)
+        self.assertEqual((code, result["ok"]), (0, True))
+        archive = next((self.store / "archives").glob("*.md")).read_text(encoding="utf-8")
+        self.assertIn("Visible before  visible after.", archive)
+        self.assertIn("Visible before mismatch", archive)
+        self.assertIn("Visible before unclosed", archive)
+        self.assertIn("Visible around  attributes.", archive)
+        self.assertIn("Visible before malformed", archive)
+        for index, name in enumerate(hermes_tags):
+            with self.subTest(tag=name):
+                self.assertIn(f"Visible {index} before  after.", archive)
+        self.assertNotIn("internal", archive)
+        self.assertNotIn("fixture-assembled-value", archive)
+        self.assertEqual(db.read_bytes(), original)
 
     def test_secret_filter_and_empty_or_broken_manifest_fail_closed(self):
         self.profile_with_skills_manifest(self.profile_a)  # empty is not permission to export.

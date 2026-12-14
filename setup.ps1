@@ -898,6 +898,7 @@ try {
                 $previousExperienceScript = $env:TIIT_EXPERIENCE_SCRIPT
                 $previousShellPath = $env:TIIT_POWERSHELL
                 $previousNativeEncoding = [Console]::OutputEncoding
+                $previousYoloMode = $env:HERMES_YOLO_MODE
                 $env:TIIT_EXPERIENCE_SCRIPT = $experiencePath
                 $env:TIIT_POWERSHELL = $shellPath
                 try {
@@ -923,12 +924,15 @@ try {
                             throw 'Изучение проекта не завершилось. Незавершённые модули остались в очереди.'
                         }
                     } else {
+                        # Do not let an inherited bypass override the explicit -Yolo choice.
+                        $env:HERMES_YOLO_MODE = '0'
                         $chatStarted = $true
                         Invoke-HermesChecked (@('-p', 'tiit') + $chatOptions) 'Не удалось запустить чат tiit'
                     }
                 } finally {
                     $env:TIIT_EXPERIENCE_SCRIPT = $previousExperienceScript
                     $env:TIIT_POWERSHELL = $previousShellPath
+                    $env:HERMES_YOLO_MODE = $previousYoloMode
                     if ($isStudy) { [Console]::OutputEncoding = $previousNativeEncoding }
                 }
             }

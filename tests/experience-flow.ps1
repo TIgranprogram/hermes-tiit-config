@@ -125,6 +125,16 @@ function Invoke-Git([string]$WorkingDirectory,[string[]]$Arguments,[int]$Timeout
     Write-FixtureProfile $profileB "" ""
     $first = Run-Experience 'machine-a' $profileA
     Assert-Test ($first.ExitCode -eq 0 -and $first.Result.ok) ('Machine A first sync failed: ' + $first.Output)
+    $recoveryMarker = Join-Path $profileA '.tiit-transfer-pending'
+    $beforeRecovery = Invoke-TestGit $origin @('rev-parse', 'main')
+    [IO.File]::WriteAllText($recoveryMarker, '{}')
+    $env:TIIT_EXPERIENCE_TEST_MODE = 'auth'
+    $blocked = Run-Experience 'machine-a' $profileA
+    Assert-Test ($blocked.ExitCode -ne 0 -and !$blocked.Result.ok -and $blocked.Output.Contains('transfer-recovery-pending')) 'Recovery must block sync before checking remote access.'
+    Assert-Test ((Invoke-TestGit $origin @('rev-parse', 'main')) -ceq $beforeRecovery) 'Pending recovery changed the receiver branch.'
+    Assert-Test (Test-Path -LiteralPath $recoveryMarker -PathType Leaf) 'Sync removed the recovery marker.'
+    Remove-Item -LiteralPath $recoveryMarker
+    Remove-Item Env:TIIT_EXPERIENCE_TEST_MODE
     $second = Run-Experience 'machine-b' $profileB
     Assert-Test ($second.ExitCode -eq 0 -and $second.Result.ok) 'Machine B import failed.'
     Assert-Test ((Get-Content -Raw (Join-Path $profileB 'memories/MEMORY.md')) -eq "From machine A`n") ('Machine B did not receive memory. ' + (Get-Content -Raw (Join-Path $profileB 'memories/MEMORY.md')) + ' / ' + $second.Output)

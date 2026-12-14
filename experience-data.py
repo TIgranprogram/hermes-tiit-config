@@ -20,6 +20,13 @@ PREPARED = set()
 MEMORY_PATHS = ("memories/MEMORY.md", "memories/USER.md")
 SKILL_MANIFEST = ".experience-manifest.json"
 PREFIX = "\x00json:"
+# Match Hermes agent/think_scrubber.py THINK_TAG_NAMES in the standalone backend.
+HIDDEN_NAMES = "think|thinking|reasoning|thought|reasoning_scratchpad|思考|反思|推理|推敲|mm:think|analysis|hidden"
+HIDDEN_TAG = re.compile(rf"""<(?:
+    /(?P<close>{HIDDEN_NAMES})\s*>
+    |(?P<open>{HIDDEN_NAMES})(?=[\s/>]|\Z)
+     (?:(?:[^<>"']|"[^"]*"|'[^']*')*>|.*\Z)
+)""", re.IGNORECASE | re.VERBOSE | re.DOTALL)
 SAFE_TEXT_SUFFIXES = {".md", ".txt", ".yaml", ".yml", ".json", ".toml", ".py", ".ps1", ".sh", ".js", ".ts", ".html", ".css"}
 SENSITIVE_NAMES = {"auth.json", "credentials.json", "secrets.json", "secret.json", "secrets.yaml", "secrets.yml", "token.json", "tokens.json", "credential.json", "id_rsa", "id_ed25519"}
 SECRET_PATTERNS = [
@@ -333,7 +340,7 @@ def skill_lock_path(root, name):
 
 
 @contextlib.contextmanager
-def skill_mutation_lock(lock):
+def mutation_lock(lock, *, wait_seconds, busy_message):
     lock.parent.mkdir(parents=True, exist_ok=True)
     with lock.open("a+b") as stream:
         if os.name == "nt":
@@ -351,14 +358,14 @@ def skill_mutation_lock(lock):
             def acquire():
                 fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
 
-        deadline = time.monotonic() + 3
+        deadline = time.monotonic() + wait_seconds
         while True:
             try:
                 acquire()
                 break
             except OSError:
                 if time.monotonic() >= deadline:
-                    raise Unsafe("skill write still active")
+                    raise Unsafe(busy_message)
                 time.sleep(0.05)
         # Closing the stream releases the native lock on both platforms.
         yield
@@ -628,7 +635,7 @@ def reconcile_skills(profile, store, baseline, changed):
         lock_paths = {skill_lock_path(skill_root, value) for value in lock_names}
         with contextlib.ExitStack() as locks:
             for lock_path in sorted(lock_paths):
-                locks.enter_context(skill_mutation_lock(lock_path))
+                locks.enter_context(mutation_lock(lock_path, wait_seconds=3, busy_message="skill write still active"))
             # The discovery walk has no authority over the contents we merge.
             # Re-read provenance and files while Hermes excludes competing writes.
             display_name = skill_display_name(read_text(destroot / "SKILL.md"), destroot.name)
@@ -741,12 +748,25 @@ def decode_message(value):
 
 
 def archive_text(text):
+    if not text:
+        return None
+    # Keep only text outside hidden sections. An unrelated closing tag cannot end a section.
+    visible, hidden = [], []
+    cursor = 0
+    for tag in HIDDEN_TAG.finditer(text):
+        if not hidden:
+            visible.append(text[cursor:tag.start()])
+        if opening := tag.group("open"):
+            hidden.append(opening.lower())
+        elif hidden and tag.group("close").lower() == hidden[-1]:
+            hidden.pop()
+        cursor = tag.end()
+    if not hidden:
+        visible.append(text[cursor:])
+    text = "".join(visible).strip()
     if not text or has_secret(text) or re.search(r"(?is)data:[^\s,;]+(?:;[^,]*)?;base64,", text): return None
     if re.search(r"!\[[^\]]*\]\([^)]*(?:token|key|sig|auth|secret)=[^)]*\)", text, re.I): return None
-    # Never archive hidden-tag contents. Unclosed hidden sections truncate.
-    text = re.sub(r"(?is)<(?:analysis|reasoning|thinking|think|hidden)\b[^>]*>.*?(?:</(?:analysis|reasoning|thinking|think|hidden)\s*>|\Z)", "", text)
-    text = re.sub(r"(?is)</?(?:analysis|reasoning|thinking|think|hidden)\b[^>]*>", "", text).strip()
-    return text or None
+    return text
 
 
 def export_archives(profile, store, baseline, changed):
@@ -815,7 +835,6 @@ def export_archives(profile, store, baseline, changed):
 
 
 def run(args):
-    global ACTIVE_STORE
     raw_roots = [Path(args.profile).absolute(), Path(args.store).absolute(), Path(args.state).absolute()]
     for raw in raw_roots:
         ensure_path(Path(raw.anchor), raw)
@@ -826,6 +845,16 @@ def run(args):
     for root in (profile, store, state_dir):
         if is_link(root): raise Unsafe("symbolic or reparse root refused")
     if not profile.is_dir() or not store.is_dir(): raise Unsafe("profile and store directories are required")
+    # Share the ZIP transfer's one-byte lock while reading or writing live profile data.
+    lock = ensure_path(profile, profile / ".tiit-transfer.lock")
+    with mutation_lock(lock, wait_seconds=0, busy_message="profile transfer still active"):
+        if os.path.lexists(profile / ".tiit-transfer-pending"):
+            raise Unsafe("profile transfer recovery pending")
+        return reconcile_profile(profile, store, state_dir, args.publish_skills_ready)
+
+
+def reconcile_profile(profile, store, state_dir, publish_skills_ready):
+    global ACTIVE_STORE
     ACTIVE_STORE = store
     PREPARED.clear()
     state_dir.mkdir(parents=True, exist_ok=True)
@@ -841,7 +870,7 @@ def run(args):
         else: baseline["files"][rel] = digest
     conflicts += reconcile_skills(profile, store, baseline["files"], changed)
     refresh_skill_graph(profile, store)
-    if args.publish_skills_ready:
+    if publish_skills_ready:
         # Chat needs the merged skills. Archiving and Git push can continue
         # in the sync worker while the session starts.
         try:

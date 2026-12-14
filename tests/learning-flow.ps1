@@ -61,7 +61,8 @@ function Assert-UncStudyTransport {
 
 Assert-UncStudyTransport
 
-function Invoke-ChatFixture([string]$Mode, [string]$ProviderId = 'openai-codex', [string]$Action = 'Chat', [switch]$ReuseProfile) {
+function Invoke-ChatFixture([string]$Mode, [string]$ProviderId = 'openai-codex', [string]$Action = 'Chat',
+    [switch]$ReuseProfile, [switch]$Yolo) {
     $state = Join-Path $testRoot $Mode
     $profile = Join-Path $state 'profile'
     $workspace = if ($Action -eq 'StudyProject') { $studyProject } else { $project }
@@ -88,6 +89,7 @@ function Invoke-ChatFixture([string]$Mode, [string]$ProviderId = 'openai-codex',
         $startInfo.Arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}" -Action {1} -ProjectDirectory "{2}" -Provider {3} -ModelId fixture-model -Yolo' -f (Join-Path $distribution 'setup.ps1'), $Action, $workspace, $ProviderId
     } else {
         $startInfo.Arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}" -Action Chat -Provider {1} -ModelId fixture-model' -f (Join-Path $distribution 'setup.ps1'), $ProviderId
+        if ($Yolo) { $startInfo.Arguments += ' -Yolo' }
     }
     $startInfo.WorkingDirectory = $workspace
     $startInfo.UseShellExecute = $false
@@ -134,7 +136,10 @@ function Invoke-ChatFixture([string]$Mode, [string]$ProviderId = 'openai-codex',
     Assert-True (Test-Path -LiteralPath $snapshotPath -PathType Leaf) "${Mode}: Hermes did not start."
     $snapshot = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($snapshotPath))
     Assert-True ($snapshot.local -and $snapshot.requested -eq $expectBefore -and $snapshot.correctFolder -and $snapshot.correctModel) "${Mode}: local profile, startup sync request, workspace or model did not reach Hermes. $($snapshot | ConvertTo-Json -Compress)"
-    Assert-True ($snapshot.correctStudy -and $snapshot.oneShot -eq ($Action -eq 'StudyProject') -and !$snapshot.yolo) "${Mode}: unexpected prompt transport or chat flags."
+    Assert-True ($snapshot.correctStudy -and $snapshot.oneShot -eq ($Action -eq 'StudyProject') -and $snapshot.yolo -eq [bool]$Yolo) "${Mode}: unexpected prompt transport or chat flags."
+    if ($Action -eq 'Chat') {
+        Assert-True ($snapshot.yoloEnvironment -ceq '0') "${Mode}: chat without -Yolo inherited the caller's approval bypass."
+    }
     Assert-True ($snapshot.imported -eq ($expectBefore -and $Mode -ne 'offline')) "${Mode}: skill visibility at Hermes startup did not match sync outcome."
     if ($Mode -eq 'repeat-chat') {
         $expectedPrevious = if ($ReuseProfile) { 'Ambiguity check saved in a prior session' } else { '' }
@@ -169,6 +174,9 @@ function Invoke-ChatFixture([string]$Mode, [string]$ProviderId = 'openai-codex',
     Assert-True ($queue.order -eq 'after Hermes') "${Mode}: post-exit sync was requested before Hermes completed."
     if ($Action -eq 'LibraryChat') {
         Assert-True ($queue.learningOff -ceq 'fixture-inherited' -and $queue.yolo -ceq '1') 'Library chat flags leaked into post-exit sync.'
+    }
+    if ($Action -eq 'Chat') {
+        Assert-True ($queue.yolo -ceq '1') 'Chat approval settings leaked into post-exit sync.'
     }
     # The detached process still holds its working directory until it exits,
     # even after publishing the marker used for the ordering assertion.
@@ -566,6 +574,7 @@ if ($libraryMode) {
     queryPath = $promptPath
     oneShot = ($arguments -contains '--oneshot')
     yolo = ($arguments -contains '--yolo')
+    yoloEnvironment = $env:HERMES_YOLO_MODE
 } | ConvertTo-Json -Compress | Set-Content -LiteralPath (Join-Path $state 'chat-start.json') -Encoding UTF8
 if ($env:TIIT_LEARNING_TEST_MODE -eq 'repeat-chat' -and !$previousSession) {
     [void][IO.Directory]::CreateDirectory((Split-Path -Parent $sessionSkill))
@@ -575,9 +584,9 @@ if ($env:TIIT_LEARNING_TEST_MODE -eq 'repeat-chat' -and !$previousSession) {
 if ($studyMode) {
     $events = @(
         @{type='tool_use'; name='read_file'; tool_call_id='r1'; input=@{path='README.md'}}
-        @{type='tool_result'; name='read_file'; tool_call_id='r1'; is_error=$false; output='{"path":"README.md"}'}
+        @{type='tool_result'; name='read_file'; tool_call_id='r1'; is_error=$false; output='{"path":"README.md","content":"Synthetic project fixture"}'}
         @{type='tool_use'; name='skills_list'; tool_call_id='r2'; input=@{}}
-        @{type='tool_result'; name='skills_list'; tool_call_id='r2'; is_error=$false; output='{"skills":[]}'}
+        @{type='tool_result'; name='skills_list'; tool_call_id='r2'; is_error=$false; output='{"success":true,"skills":[]}'}
     )
     foreach ($event in $events) { [Console]::Out.WriteLine(($event | ConvertTo-Json -Depth 4 -Compress)) }
     $reply = 'Study ended with no module receipt.'
@@ -625,6 +634,7 @@ exit 0
 '@ | Set-Content -LiteralPath (Join-Path $distribution 'experience.ps1') -Encoding UTF8
 
     Invoke-ChatFixture 'online'
+    Invoke-ChatFixture 'explicit-yolo' -Yolo
     Invoke-ChatFixture 'offline'
     Invoke-ChatFixture 'repeat-chat'
     foreach ($session in 2..3) { Invoke-ChatFixture 'repeat-chat' -ReuseProfile }

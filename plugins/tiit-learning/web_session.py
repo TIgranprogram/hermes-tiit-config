@@ -263,13 +263,16 @@ def _check(exe, folder, host, psutil, connect, deadline, sections=None, on_max=N
                         ws.send('{"id":0,"method":"Browser.close"}')
                         child.wait(timeout=2)
     finally:
+        cleanup_deadline = deadline + 4
         if child.poll() is None:
             child.kill()
-            child.wait(timeout=1)
+            # Windows requests termination asynchronously. Use the remaining
+            # session budget to reap the exact child before releasing the mutex.
+            child.wait(timeout=max(0, cleanup_deadline - time.monotonic()))
         _remove_marker(folder, endpoint)
         # A renderer may outlive the parent briefly. Keep the lock until
         # Chromium releases the profile, without signalling any other process.
-        until = min(deadline + 4, time.monotonic() + 0.8)
+        until = min(cleanup_deadline, time.monotonic() + 0.8)
         while time.monotonic() < until and _busy(folder, psutil):
             time.sleep(0.05)
 

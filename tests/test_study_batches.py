@@ -188,7 +188,8 @@ class StudyBatchTests(unittest.TestCase):
         tool("skill_view", {"name": "staged"}, {"success": True, "content": "Несохранённый текст"})
         operations = [{"action": "create", "name": name} for name in ("fixture", "failed-view", "needs-script")]
         operations.append({"action": "write_file", "name": "needs-script", "file_path": "scripts/check.py"})
-        tool("skill_manage", {"operations": operations}, {"success": True, "operations_applied": 4})
+        tool("skill_manage", {"operations": operations}, {"success": True, "operations_applied": 4,
+             "results": [{**operation, "success": True} for operation in operations]})
         tool("skill_view", {"name": "fixture"}, {"success": True, "content": "Действия проверки"})
         tool("skill_view", {"name": "failed-view"}, {"success": False, "error": "Unavailable"})
         tool("skill_view", {"name": "needs-script"}, {"success": True, "content": "Действия проверки"})
@@ -200,15 +201,94 @@ class StudyBatchTests(unittest.TestCase):
 
         study = STUDY["run_hermes"]
         with (mock.patch.object(study.__globals__["subprocess"], "Popen", return_value=process) as launch,
+              mock.patch.dict(os.environ, {"HERMES_EPHEMERAL_SYSTEM_PROMPT": "Fixture original"}),
               contextlib.redirect_stdout(self.output)):
             result, reads, library, saved = study("fixture-hermes", self.root, "fixture", None, None,
                                                   self.modules[:1], automatic=True)
         command = launch.call_args.args[0]
-        self.assertNotIn("terminal", command[command.index("--toolsets") + 1])
+        self.assertEqual(command[command.index("--toolsets") + 1], "tiit_study")
+        launch_env = launch.call_args.kwargs["env"]
+        self.assertIn("[TIIT:automatic-study]", launch_env["HERMES_EPHEMERAL_SYSTEM_PROMPT"])
+        self.assertTrue(launch_env["HERMES_EPHEMERAL_SYSTEM_PROMPT"].endswith("\nFixture original"))
+        self.assertNotIn("TIIT_LEARNING_OFF", launch_env)
         self.assertEqual(result["text"], "Отчёт")
         self.assertEqual(reads, {os.path.normcase(card): card})
         self.assertTrue(library)
         self.assertEqual(saved, {"fixture"})
+
+    def test_batch_write_receipts_must_confirm_each_requested_operation(self):
+        operation = {"action": "patch", "name": "fixture", "file_path": "scripts/check.py"}
+        expected = [("fixture", "scripts/check.py")]
+        arguments = {"operations": [operation]}
+        check = STUDY["skill_operations"]
+        receipt = {"success": True, "results": [{**operation, "success": True}]}
+        self.assertEqual(list(check(arguments, receipt)), expected)
+        for invalid in ({"success": True}, {**receipt, "pending_id": "fixture"},
+                        {"success": True, "results": [dict(receipt["results"][0], file_path="scripts/other.py")]},
+                        {"success": True, "results": [dict(receipt["results"][0], success=False)]}):
+            self.assertEqual(list(check(arguments, invalid)), [])
+
+    def test_stream_counts_only_successful_reads_and_catalogue_in_both_modes(self):
+        path = self.cards[0]
+        events = []
+
+        def tool(name, args, output):
+            key = str(len(events))
+            events.append(dict(type="tool_use", tool_call_id=key, name=name, input=args))
+            events.append(dict(type="tool_result", tool_call_id=key, name=name, is_error=False,
+                               output=json.dumps(output)))
+
+        tool("read_file", {"path": path}, {"success": False, "error": "Read refused"})
+        tool("skills_list", {}, {"success": False, "error": "Library inaccessible"})
+        tool("skill_manage", {"action": "create", "name": "fixture"}, {"success": True})
+        tool("skill_view", {"name": "fixture"}, {"success": False, "error": "View refused"})
+        events.append({"type": "result", "exit_code": 0, "text": "Отчёт"})
+        study = STUDY["run_hermes"]
+        for automatic in (False, True):
+            with self.subTest(automatic=automatic):
+                process = mock.MagicMock()
+                process.__enter__.return_value = process
+                process.stdout = iter(json.dumps(event).encode("utf-8") for event in events)
+                process.wait.return_value = 0
+                with (mock.patch.object(study.__globals__["subprocess"], "Popen", return_value=process),
+                      contextlib.redirect_stdout(self.output)):
+                    result, reads, library, saved = study("fixture-hermes", self.root, "fixture", None,
+                                                          None, self.modules[:1], automatic=automatic)
+                self.assertEqual(result["text"], "Отчёт")
+                self.assertEqual((reads, library, saved), ({}, False, set()))
+
+    def test_large_successful_tool_previews_count_when_content_is_visible(self):
+        def preview(payload):
+            raw = json.dumps(payload, ensure_ascii=False)
+            return raw[:5000] + "..." if len(raw) > 5000 else raw
+
+        content = "1| Технические параметры\n" * 400
+        catalogue = {"success": True, "skills": [{"name": "fixture", "description": "а" * 5000}]}
+        skill = {"success": True, "name": "fixture", "description": "Проверка", "tags": [],
+                 "related_skills": [], "content": content}
+        self.assertTrue(STUDY["actual_library"](preview(catalogue)))
+        self.assertTrue(STUDY["actual_read"](preview(skill), skill=True))
+        self.assertTrue(STUDY["actual_read"](preview({"content": content, "file_size": len(content)})))
+        failure = {"success": False, "error": content}
+        self.assertFalse(STUDY["actual_library"](preview(failure)))
+        self.assertFalse(STUDY["actual_read"](preview(failure), skill=True))
+        self.assertFalse(STUDY["actual_read"](preview(failure)))
+
+    def test_missing_study_toolset_is_reported_without_retrying_with_writes(self):
+        study = STUDY["run_hermes"]
+        for error in ("invalid_params", "unknown or invalid toolset name: 'tiit_study'"):
+            with self.subTest(error=error):
+                process = mock.MagicMock()
+                process.__enter__.return_value = process
+                process.stdout = iter([json.dumps({"type": "result", "exit_code": 1, "error": error}).encode()])
+                process.wait.return_value = 1
+                output = io.StringIO()
+                with (mock.patch.object(study.__globals__["subprocess"], "Popen", return_value=process) as launch,
+                      contextlib.redirect_stdout(output)):
+                    self.assertEqual(study("fixture-hermes", self.root, "fixture", None, None, [], automatic=True),
+                                     (None, {}, False, set()))
+                launch.assert_called_once()
+                self.assertIn("tiit-learning", output.getvalue())
 
 
 if __name__ == "__main__":

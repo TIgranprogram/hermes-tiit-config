@@ -1582,18 +1582,95 @@ def _history_helper():
     return None
 
 
+def _local_study_skill_operations(args, skills):
+    # Resolve the same destinations the tool uses, including shared sources and
+    # a configured creation directory. A missing resolver cannot verify a write.
+    from tools.skill_manager_tool import _find_skill, _resolve_skill_dir
+
+    operations = args.get("operations", [args])
+    if not isinstance(operations, list) or not operations:
+        return False
+    created = {}
+    for op in operations:
+        if not isinstance(op, dict):
+            return False
+        action, name = op.get("action"), op.get("name") or args.get("name")
+        if action not in ("create", "edit", "patch", "write_file") or not isinstance(name, str):
+            return False
+        if not all(SKILL_PATH_PART.fullmatch(part) for part in name.split("/")):
+            return False
+        if action == "create":
+            category = op.get("category") or None
+            if "/" in name or (category is not None and
+                               (not isinstance(category, str) or not SKILL_PATH_PART.fullmatch(category))):
+                return False
+            if name in created or _find_skill(name):
+                return False
+            target = _resolve_skill_dir(name, category) / "SKILL.md"
+            created[name] = target
+        elif name in created:
+            target = created[name]
+        else:
+            existing = _find_skill(name)
+            if not existing:
+                return False
+            target = existing["path"] / "SKILL.md"
+        if ".." in target.parts or not target.is_relative_to(skills) or not _safe_path(target):
+            return False
+    return True
+
+
 def register(ctx):
     if os.environ.get("TIIT_LEARNING_OFF") == "1":
         return
+    study_tools = ["read_file", "search_files", "todo_list", "skills_list", "skill_view", "skill_manage"]
+    try:
+        from toolsets import TOOLSETS, create_custom_toolset
+    except ImportError:
+        LOG.debug("TIIT study toolset registration is unavailable.")
+    else:
+        if callable(getattr(ctx, "on_unload", None)):
+            name = "tiit_study"
+            create_custom_toolset(name, "Автоматическое изучение проекта TIIT", tools=study_tools)
+            definition = TOOLSETS[name]
+
+            def remove_study_toolset():
+                if TOOLSETS.get(name) is definition:
+                    TOOLSETS.pop(name)
+
+            ctx.on_unload(remove_study_toolset)
     profile = Path(__file__).absolute().parents[2]
-    max_script = Path(__file__).absolute().with_name("max-status.ps1")
     skills = profile / "skills"
+
+    def automatic_study():
+        marker = "[TIIT:automatic-study] Доступны чтение проекта и личная библиотека TIIT."
+        try:
+            from agent.session_client_env import session_env
+        except ImportError:
+            session_env = os.getenv
+        return marker in session_env("HERMES_EPHEMERAL_SYSTEM_PROMPT", "").splitlines()
+
+    def guard_study(*, tool_name=None, args=None, **_):
+        if tool_name in study_tools and tool_name != "skill_manage":
+            return
+        if tool_name == "skill_manage":
+            try:
+                if isinstance(args, dict) and _local_study_skill_operations(args, skills):
+                    return
+            except Exception:
+                LOG.warning("TIIT could not verify the study skill destination.")
+            return _chat_reply("При автоматическом изучении можно создавать и дополнять только личные навыки TIIT.")
+        return _chat_reply("При автоматическом изучении доступны чтение проекта и личная библиотека TIIT.")
+
+    max_script = Path(__file__).absolute().with_name("max-status.ps1")
     history_helper = _history_helper()
     local_claims = {}
     claim_lock = Lock()
     chat_turns = {}
 
-    def guard_chat(*, session_id=None, turn_id=None, **_):
+    def guard_chat(*, session_id=None, turn_id=None, **tool_call):
+        if automatic_study():
+            return guard_study(**tool_call)
         key = _chat_turn(session_id, turn_id)
         with claim_lock:
             if key in chat_turns:
@@ -1633,7 +1710,7 @@ def register(ctx):
 
     def select_skills(*, user_message, platform=None, session_id=None, turn_id=None, parent_session_id=None,
                       sender_id=None, **_):
-        if not isinstance(user_message, str):
+        if automatic_study() or not isinstance(user_message, str):
             return
         if _chat_intent(user_message):
             request = _chat_request(user_message)
@@ -1707,6 +1784,8 @@ def register(ctx):
 
     def review_turn(*, side_question_token, conversation_history, assistant_response, platform=None,
                     session_id=None, turn_id=None, user_message=None, **_):
+        if automatic_study():
+            return
         key = _chat_turn(session_id, turn_id)
         with claim_lock:
             if chat_turns.pop(key, None) is not None:

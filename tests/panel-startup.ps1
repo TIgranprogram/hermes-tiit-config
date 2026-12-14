@@ -368,7 +368,8 @@ try {
 $smokeState = @{
     PhaseClock = [Diagnostics.Stopwatch]::new()
     Stage = 0; Preparation = 0; Tools = 0; Accounts = 0; Study = 0
-    LastPhase = ''; LastStatus = ''
+    LastPhase = ''; LastStatus = ''; TransferStep = 0; TransferAction = ''
+    TransferClock = [Diagnostics.Stopwatch]::new(); TransferDialog = $null; Failed = $false
 }
 $smokeProgress = Join-Path $env:HERMES_TIIT_PANEL_TEST_ROOT 'panel.progress'
 $smokeWatch = New-Object System.Windows.Forms.Timer
@@ -376,7 +377,8 @@ $smokeWatch.Interval = 100
 $smokeWatch.Add_Tick({
     try {
         # One deadline per confirmed test step, rather than one for the entire startup sequence.
-        $phase = '{0}/{1}/{2}/{3}/{4}/{5}' -f $smokeState.Stage, $smokeState.Preparation, $smokeState.Tools, $smokeState.Accounts, $smokeState.Study, $smokeState.Work
+        $phase = '{0}/{1}/{2}/{3}/{4}/{5}/{6}' -f $smokeState.Stage, $smokeState.Preparation, $smokeState.Tools,
+            $smokeState.Accounts, $smokeState.Study, $smokeState.Work, $smokeState.TransferStep
         if ($phase -cne $smokeState.LastPhase) {
             $smokeState.LastPhase = $phase
             $smokeState.PhaseClock.Restart()
@@ -386,20 +388,28 @@ $smokeWatch.Add_Tick({
             'exited={0}, stdout ready={1}, stderr ready={2}' -f $prepareProcess.HasExited,
                 $prepareState.Output.IsCompleted, $prepareState.Errors.IsCompleted
         } else { 'idle' }
-        $status = 'stage={0}; update running={1}, message={2}; experience running={3}, message={4}; catalogue running={5}, message={6}; preparation={7} ({8}), message={9}; tools={10}; accounts={11}' -f
+        $status = 'stage={0}; update running={1}, message={2}; experience running={3}, message={4}; catalogue running={5}, message={6}; preparation={7} ({8}), message={9}; tools={10}; accounts={11}; transfer={12} ({13})' -f
             $smokeState.Stage, $updateState.Running, $panelMessage.Text, $experienceState.Running, $experienceMessage.Text,
             [bool]$skillCatalogState.Process, $skillCatalogMessage.Text, $smokeState.Preparation, $prepareStatus,
-            $prepareMessage.Text, $smokeState.Tools, $smokeState.Accounts
+            $prepareMessage.Text, $smokeState.Tools, $smokeState.Accounts, $smokeState.TransferStep, $smokeState.TransferAction
+        $stepClock = if ($smokeState.Stage -eq 6 -and $smokeState.TransferDialog -and $smokeState.TransferStep) {
+            $smokeState.TransferClock
+        } else { $smokeState.PhaseClock }
         if ($smokeState.LastStatus -ne $status) {
-            $progressLine = '[{0} ms into step] {1}{2}' -f $smokeState.PhaseClock.ElapsedMilliseconds, $status, [Environment]::NewLine
+            $progressLine = '[{0} ms into step] {1}{2}' -f $stepClock.ElapsedMilliseconds, $status, [Environment]::NewLine
             [IO.File]::AppendAllText($smokeProgress, $progressLine)
             $smokeState.LastStatus = $status
         }
-        if ($smokeState.PhaseClock.Elapsed.TotalSeconds -ge 30) { throw "Timed out waiting for $status" }
+        if ($stepClock.Elapsed.TotalSeconds -ge 30) { throw "Timed out waiting for $status" }
         Invoke-CatalogSmokeStep
     } catch {
         [IO.File]::AppendAllText($env:HERMES_TIIT_PANEL_TEST_EXCEPTION_LOG, ($_ | Out-String))
         $smokeWatch.Stop()
+        $smokeState.Failed = $true
+        if ($smokeState.TransferDialog) {
+            if (!$transferState.Busy) { $smokeState.TransferDialog.Close() }
+            return
+        }
         if ($prepareState.Process) { [void]$prepareState.Process.WaitForExit(5000); Finish-PanelPreparation }
         if ($studyState.Process -and !$studyState.Process.WaitForExit(5000)) {
             $studyState.Process.Kill()
@@ -695,6 +705,7 @@ function Invoke-TestTransferDialog($Dialog) {
     $timer.Add_Tick({
         if ($profileOperation.Busy) { return }
         $timer.Stop()
+        if ($confirmFixture.Failed) { $target.Close(); return }
         try {
             if ($target.Name -eq 'profileTransferDialog') {
                 $modePicker = & $find 'transferMode'
@@ -968,8 +979,15 @@ function Invoke-TestTransferDialog($Dialog) {
         } catch { $probe.Error = $_.Exception.Message }
         finally { $target.Close() }
     }.GetNewClosure())
-    $timer.Start()
-    try { [void]$Dialog.ShowDialog($form) } finally { $timer.Dispose() }
+    $smokeState.TransferDialog = $Dialog
+    try {
+        $timer.Start()
+        [void]$Dialog.ShowDialog($form)
+    } finally {
+        $smokeState.TransferDialog = $null
+        $timer.Dispose()
+    }
+    if ($smokeState.Failed) { throw 'The transfer dialog timed out during the smoke test.' }
     if ($probe.Error) { throw $probe.Error }
 }
 function Invoke-TestLink($Link) {
@@ -2003,7 +2021,27 @@ $form.Add_Shown({
         $info.Arguments = ConvertTo-PanelCommandLine @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',$fixturePath)
         $process = [Diagnostics.Process]::Start($info)
 '@
-    $transferFixture = $transferFixture.Replace('$process = [Diagnostics.Process]::Start($info)', $transferStart).
+    # The modal sequence launches a profile lookup and worker for each request.
+    # Keep the existing per-step deadline on each request, including the lookup.
+    $transferLookup = '$runtime = Invoke-TiitRuntimeProcess (Get-PanelPowerShellPath)'
+    Assert-True ($transferFixture.Contains($transferLookup)) 'Missing transfer lookup shim.'
+    $transferProgress = @'
+if ($smokeState.Failed) { throw 'The smoke test already failed.' }
+        $smokeState.TransferStep++
+        $smokeState.TransferAction = $Request.action
+        $smokeState.TransferClock.Restart()
+'@
+    $transferPump = '[Windows.Forms.Application]::DoEvents()'
+    Assert-True ($transferFixture.Contains($transferPump)) 'Missing transfer message pump shim.'
+    $stopTransferWorker = @'
+            if ($smokeState.Failed) {
+                if (!$process.HasExited) { $process.Kill() }
+                throw 'The transfer worker timed out during the smoke test.'
+            }
+'@
+    $transferFixture = $transferFixture.Replace($transferLookup, ($transferProgress + "`r`n        " + $transferLookup)).
+        Replace($transferPump, ($transferPump + "`r`n" + $stopTransferWorker)).
+        Replace('$process = [Diagnostics.Process]::Start($info)', $transferStart).
         Replace('[void]$dialog.ShowDialog($form)', 'Invoke-TestTransferDialog $dialog')
     [IO.File]::WriteAllText((Join-Path $testRoot 'panel-transfer.ps1'), $transferFixture, [Text.UTF8Encoding]::new($true))
     [IO.File]::WriteAllText((Join-Path $testRoot 'profile-transfer.py'), '# fixture placeholder')

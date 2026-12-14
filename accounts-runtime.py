@@ -536,8 +536,7 @@ def main():
         if args.profile and args.profile.resolve() != profile.resolve():
             raise ValueError("Unexpected profile")
         if not named_profile_is_live(profile):
-            result = payload(provider, "missing_profile" if args.action == "List" else "unknown",
-                             "Профиль tiit не установлен.")
+            result = payload(provider, "unknown" if mutation else "missing_profile", "Профиль tiit не установлен.")
         else:
             os.environ["HERMES_HOME"] = str(profile)
             from hermes_cli import __version__

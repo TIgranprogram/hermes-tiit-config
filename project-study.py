@@ -632,10 +632,24 @@ def sanitized(value):
     return "Подробности доступны в сеансе Hermes." if TEXT_RISK.search(value) else value[:420]
 
 
-def skill_operations(arguments):
-    rows = arguments.get("operations")
-    if not isinstance(rows, list):
-        rows = [arguments]
+def skill_operations(arguments, reply):
+    def confirmed(row):
+        return (isinstance(row, dict) and row.get("success") is True
+                and not any(row.get(key) for key in ("error", "staged", "pending_id")))
+
+    if not confirmed(reply):
+        return
+    rows = [arguments]
+    if "operations" in arguments:
+        rows, results = arguments["operations"], reply.get("results")
+        if not isinstance(rows, list) or not isinstance(results, list) or len(rows) != len(results):
+            return
+        for row, result in zip(rows, results):
+            if (not isinstance(row, dict) or not confirmed(result)
+                    or row.get("action") != result.get("action")
+                    or (row.get("name") or arguments.get("name")) != result.get("name")
+                    or row.get("file_path") != result.get("file_path")):
+                return
     for row in rows:
         if not isinstance(row, dict) or row.get("action") not in ("create", "edit", "patch", "write_file"):
             continue
@@ -646,7 +660,7 @@ def skill_operations(arguments):
 
 
 def run_hermes(hermes, root, query, provider, model, modules, automatic=False):
-    toolsets = "file,skills,todo" if automatic else "file,terminal,skills,todo"
+    toolsets = "tiit_study" if automatic else "file,terminal,skills,todo"
     command = [hermes, "-p", "tiit", "--cli", "chat", "--in", ".", "--query-file", "-",
                "--oneshot", "--format", "stream-json", "--toolsets", toolsets]
     if automatic:
@@ -655,6 +669,13 @@ def run_hermes(hermes, root, query, provider, model, modules, automatic=False):
         command.extend(("--provider", provider, "--model", model))
     env = {**git_environment(), "HERMES_YOLO_MODE": "0", "TIIT_LEARNING_OFF": "1", "PYTHONIOENCODING": "utf-8"}
     env.pop(COMMENT_ENV, None)
+    if automatic:
+        # Current Hermes runs one-shot chats on a separate gateway. Its native
+        # per-session prompt override carries the marker to that process.
+        env.pop("TIIT_LEARNING_OFF", None)
+        key = "HERMES_EPHEMERAL_SYSTEM_PROMPT"
+        marker = "[TIIT:automatic-study] Доступны чтение проекта и личная библиотека TIIT."
+        env[key] = "\n".join(filter(None, (marker, env.get(key))))
     calls = {}
     read_files = {}
     wrote = set()
@@ -690,36 +711,42 @@ def run_hermes(hermes, root, query, provider, model, modules, automatic=False):
                 if arguments is None or event.get("is_error") is not False or not event.get("output"):
                     continue
                 if name == "read_file":
-                    path = project_path(root, arguments.get("path"), absolute=True)
-                    if path and (not automatic or (safe_study_path(path, True) and actual_read(event["output"]))):
+                    path = (project_path(root, arguments.get("path"), absolute=True)
+                            if actual_read(event["output"]) else None)
+                    if path and (not automatic or safe_study_path(path, True)):
                         read_files[os.path.normcase(path)] = path
                         for item in modules:
                             if item.id not in offered and path in item.refs:
                                 print(f"Прочитан источник для модуля «{sanitized(item.title)}»", flush=True)
                                 offered.add(item.id)
                 elif name == "skills_list":
-                    checked_library = True
+                    checked_library |= actual_library(event["output"])
                 elif name == "skill_manage":
                     # A pending approval or a rolled-back batch is not a successful write.
                     try:
                         reply = json.loads(event["output"])
                     except (TypeError, ValueError):
                         continue
-                    if isinstance(reply, dict) and reply.get("success") is True and not reply.get("staged"):
-                        for operation in skill_operations(arguments):
-                            wrote.add(operation)
-                            read_back.discard(operation)
+                    for operation in skill_operations(arguments, reply):
+                        wrote.add(operation)
+                        read_back.discard(operation)
                 elif name == "skill_view":
                     operation = (arguments.get("name"), arguments.get("file_path") or "SKILL.md")
-                    if all(isinstance(value, str) for value in operation) and operation in wrote:
-                        if not automatic or actual_read(event["output"], skill=True):
-                            read_back.add(operation)
+                    if (all(isinstance(value, str) for value in operation) and operation in wrote
+                            and actual_read(event["output"], skill=True)):
+                        read_back.add(operation)
         except BaseException:
             process.kill()
             raise
         code = process.wait()
 
-    if code or len(results) != 1 or results[0].get("exit_code") != 0 or results[0].get("error"):
+    error = results[0].get("error") if len(results) == 1 else None
+    if (automatic and isinstance(error, str) and (error == "invalid_params" or
+            ("tiit_study" in error and "toolset" in error.casefold()))):
+        print("Hermes отклонил параметры автоматического изучения. Проверьте, что загружена актуальная версия "
+              "плагина tiit-learning и доступен набор инструментов tiit_study.",
+              flush=True)
+    if code or len(results) != 1 or results[0].get("exit_code") != 0 or error:
         return None, {}, False, set()
     return results[0], read_files, checked_library, {
         name for name, _ in wrote if all(pair in read_back for pair in wrote if pair[0] == name)
@@ -741,7 +768,19 @@ def actual_read(output, skill=False):
             or data.get("is_binary") or data.get("is_directory") or data.get("dedup")):
         return False
     content = data.get("content")
-    return isinstance(content, str) and bool(content.strip())
+    return (not skill or data.get("success") is True) and isinstance(content, str) and bool(content.strip())
+
+
+def actual_library(output):
+    if not isinstance(output, str):
+        return False
+    try:
+        data = json.loads(output)
+    except ValueError:
+        # A large list can also reach the stream-json preview limit.
+        return output.endswith("...") and re.match(r'^\s*\{"success":\s*true,\s*"skills":\s*\[\s*\{', output) is not None
+    return (isinstance(data, dict) and data.get("success") is True and not data.get("error")
+            and isinstance(data.get("skills"), list))
 
 
 def validated_rows(result, modules, nonce, read_files, checked_library, saved, automatic=False):

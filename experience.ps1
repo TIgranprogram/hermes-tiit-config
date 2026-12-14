@@ -744,6 +744,9 @@ function Import-PushedCommit([string]$AttemptRepo, [string]$Revision) {
 }
 
 function Invoke-OneSync([string]$Profile, [string]$Python) {
+    $transferPending = Join-Path $Profile '.tiit-transfer-pending'
+    Assert-NoReparsePoint $transferPending -AllowMissing
+    if (Test-Path -LiteralPath $transferPending) { throw 'transfer-recovery-pending' }
     $initialRemote = Get-VerifiedRemoteState
     if (!$initialRemote.Allowed) { throw ('remote-' + $initialRemote.Reason) }
     $null = Ensure-StoreClone $initialRemote.BranchSha
@@ -854,6 +857,7 @@ function Convert-ExperienceError([string]$Code) {
         '^lock-busy$' { return 'Запрос сохранён; синхронизация уже выполняется и повторится после освобождения блокировки.' }
         '^lock-' { return 'Не удалось получить блокировку приватной синхронизации.' }
         '^sync-paused$' { return 'Синхронизация после чистой установки приостановлена. Возобновите её в мастере Hermes TIIT.' }
+        '^transfer-recovery-pending$' { return 'Повторите подтверждённое восстановление из того же ZIP, затем синхронизируйте опыт.' }
         default { return 'Синхронизация опыта не завершена; локальные данные сохранены.' }
     }
 }
@@ -950,7 +954,7 @@ try {
         'store-dirty','unexpected-store-file','unprepared-changed-file','unprepared-staged-file','store-ahead-or-diverged',
         'store-wrong-branch','store-ff-failed','network-fetch-failed','git-push-failed','push-raced-repeatedly','backend-failed',
         'backend-output-invalid','backend-path-invalid','manifest-invalid','manifest-missing','reparse-point','unsafe-tree',
-        'binary-file-blocked','git-config-changed','git-config-unsafe','git-hooks-unsafe','sync-paused','lock-busy','lock-pending',
+        'binary-file-blocked','git-config-changed','git-config-unsafe','git-hooks-unsafe','sync-paused','transfer-recovery-pending','lock-busy','lock-pending',
         'state-promote-failed','sync-failed','wrong-origin','unsafe-store-location','local-data-unavailable','git-config-failed','git-status-failed','git-commit-failed','git-stage-failed','clone-failed','checkout-failed','transaction-clone-failed','transaction-checkout-failed','unexpected-error'
     )
     $diagnosticCode = if ($errorCode -in $safeCodes) { $errorCode } else { 'unexpected-error' }

@@ -457,6 +457,14 @@ class ProfileTransferTests(unittest.TestCase):
         marker = self.receiver / MODULE["PENDING"]
         self.assertTrue(marker.exists())
         self.assertNotIn(b"memories/", marker.read_bytes())
+        self.assertTrue((self.receiver / "skills/topic/fixture/SKILL.md").exists())
+        self.assertEqual(target.read_bytes(), b"original\n")
+        for mode in ("full", "skills"):
+            with self.subTest(mode=mode):
+                blocked = self.root / f"blocked {mode} export.zip"
+                self.assert_error("recovery", self.receiver, "export", mode, path=str(blocked))
+                self.assertFalse(blocked.exists())
+                self.assertTrue(marker.exists())
         self.assertTrue(self.restore("full")["ok"])
         self.assertFalse(marker.exists())
         self.assertEqual(target.read_bytes(), b"incoming\n")

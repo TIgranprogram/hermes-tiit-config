@@ -271,7 +271,7 @@ class ProjectStudyTests(unittest.TestCase):
         for index, file in enumerate((source, *outside)):
             events.append(dict(type="tool_use", name="read_file", tool_call_id=str(index), input={"path": str(file)}))
             events.append(dict(type="tool_result", name="read_file", tool_call_id=str(index), is_error=False,
-                               output="Synthetic read result"))
+                               output=json.dumps({"content": "Synthetic read result"})))
         events.append({"type": "result", "exit_code": 0, "text": "fixture"})
         process = mock.MagicMock()
         process.__enter__.return_value = process

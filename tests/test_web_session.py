@@ -1,8 +1,10 @@
+from contextlib import nullcontext
 import importlib.util
 import json
 import os
 from pathlib import Path
 import runpy
+import subprocess
 import tempfile
 import threading
 import time
@@ -82,6 +84,40 @@ class WebSessionTests(unittest.TestCase):
         self.assertFalse(WEB["_busy"](self.folder, psutil))
         process.cmdline.return_value = ["chrome.exe", "--user-data-dir=" + str(self.folder)]
         self.assertTrue(WEB["_busy"](self.folder, psutil))
+
+    def test_slow_forced_exit_preserves_browser_result_and_reaps_process(self):
+        endpoint = ("31415", "/devtools/browser/" + "a" * 36)
+        marker = self.folder / "DevToolsActivePort"
+        marker.write_text("\n".join(endpoint), encoding="ascii")
+        child = mock.Mock(pid=123)
+        child.poll.return_value = None
+
+        def wait(timeout):
+            if not child.kill.called or timeout <= 1:
+                # The browser ignores Browser.close and outlasts the old
+                # one-second limit after forced termination under load.
+                raise subprocess.TimeoutExpired("synthetic-browser", timeout)
+            return 1
+
+        child.wait.side_effect = wait
+        sock = mock.Mock()
+        sock.getpeername.return_value = ("127.0.0.1", 31415)
+        sock.getsockname.return_value = ("127.0.0.1", 45678)
+        psutil = mock.Mock()
+        psutil.Process.return_value.net_connections.return_value = [
+            SimpleNamespace(laddr=sock.getpeername(), raddr=sock.getsockname())]
+        connect = mock.Mock(return_value=nullcontext(mock.Mock()))
+        with mock.patch.object(subprocess, "CREATE_NO_WINDOW", 0, create=True), \
+                mock.patch.object(subprocess, "Popen", return_value=child), \
+                mock.patch.object(WEB["socket"], "create_connection", return_value=nullcontext(sock)), \
+                mock.patch.dict(WEB, _endpoint=mock.Mock(return_value=endpoint),
+                                _inspect=mock.Mock(return_value="ambiguous"), _busy=mock.Mock(return_value=False)), \
+                mock.patch.object(WEB["time"], "monotonic", return_value=100):
+            self.assertEqual(WEB["_check"](self.base / "chrome.exe", self.folder, MAX, psutil, connect, 110),
+                             "ambiguous")
+        child.kill.assert_called_once_with()
+        self.assertEqual(child.wait.call_args_list, [mock.call(timeout=2), mock.call(timeout=14)])
+        self.assertFalse(marker.exists())
 
     def test_closed_navigation_set_and_no_session_data(self):
         for flags in (7, 11, 13, 14, 15, "login", "ambiguous"):

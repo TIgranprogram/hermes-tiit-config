@@ -9,6 +9,8 @@ import sys
 import tempfile
 import time
 import unittest
+from contextlib import redirect_stdout
+from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -389,6 +391,27 @@ class AccountsTest(unittest.TestCase):
             self.assertEqual(self.inspect("Status", provider, env_value=lambda _: "op://missing")["state"], "missing")
         self.assertEqual(self.inspect("Status", "qwen-oauth")["state"], "unknown")
         self.assertFalse(self.inspect("List", "nous")["canAdd"])
+
+    def test_missing_profile_requires_preparation_for_every_provider(self):
+        constants = SimpleNamespace(
+            get_default_hermes_root=lambda: self.root,
+            named_profile_is_live=lambda _: False,
+        )
+        for action, provider in (("List", PROVIDER), ("Status", "nous"), ("Status", "openrouter"),
+                                 ("Status", "deepseek"), ("Status", "anthropic")):
+            with self.subTest(action=action, provider=provider):
+                output = StringIO()
+                argv = [str(HELPER), action, "--provider", provider]
+                with (
+                    patch.dict(sys.modules, {"hermes_constants": constants}),
+                    patch.object(sys, "argv", argv),
+                    redirect_stdout(output),
+                ):
+                    self.assertEqual(accounts.main(), 0)
+                result = json.loads(output.getvalue())
+                self.assertEqual(result["state"], "missing_profile")
+                self.assertEqual(result["provider"], provider)
+                self.assertFalse(result["canAdd"])
 
     @unittest.skipUnless(os.environ.get("TIIT_TEST_INSTALLED_ACCOUNTS") == "1", "requires the installed Hermes runtime")
     def test_native_preference_gateway_resolution_and_cooldown(self):
