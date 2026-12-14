@@ -790,6 +790,7 @@ function Start-PanelAction([string]$Action, [string[]]$Options = @(), [switch]$Y
             }
 
             if ($Action -eq 'Chat' -and $Yolo) { $launchArguments += '-Yolo' }
+            # The selected folder may have been entered through an alias resolved by Get-Item.
             if (!$libraryAction) { Remember-Project $workingDirectory -PreserveDraft }
         }
 
