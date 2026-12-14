@@ -67,6 +67,8 @@ function Invoke-ChatFixture([string]$Mode, [string]$ProviderId = 'openai-codex',
     $startInfo.EnvironmentVariables['TIIT_LEARNING_TEST_STATE'] = $state
     $startInfo.EnvironmentVariables['TIIT_LEARNING_TEST_MODE'] = $Mode
     $startInfo.EnvironmentVariables['TIIT_LEARNING_TEST_PROVIDER'] = $ProviderId
+    $studyComment = "Проверь `"путь`" и строки`nфайл: a&b"
+    $startInfo.EnvironmentVariables['TIIT_STUDY_COMMENT'] = $studyComment
     if ($Action -eq 'StudyProject') {
         $startInfo.EnvironmentVariables['TIIT_LEARNING_TEST_PROJECT_ID'] = & $python -I -B -X utf8 (Join-Path $distribution 'skill-catalog.py') --project-id-only --project-directory $workspace
     }
@@ -104,12 +106,15 @@ function Invoke-ChatFixture([string]$Mode, [string]$ProviderId = 'openai-codex',
         Assert-True (!(Test-Path -LiteralPath $snapshot.queryPath)) "${Mode}: rendered query-file remained after Hermes exited."
     }
     if ($Action -eq 'StudyProject') {
+        $studyCommentPath = Join-Path $state 'study-comment-received'
+        Assert-True ((Test-Path -LiteralPath $studyCommentPath) -and [IO.File]::ReadAllText($studyCommentPath) -ceq $studyComment) 'StudyProject did not pass the exact comment to its helper.'
         $projectId = $startInfo.EnvironmentVariables['TIIT_LEARNING_TEST_PROJECT_ID']
         $status = & $python -I -B -X utf8 (Join-Path $distribution 'project-study.py') --status --profile $profile --project-directory $workspace --project-id $projectId
         $progress = ConvertFrom-Json -InputObject ($status -join '')
         $expected = if ($Mode -eq 'study-incomplete') { 'incomplete' } else { 'confirmed' }
         Assert-True ($progress.modules.Count -eq 1 -and $progress.modules[0].status -eq $expected) "${Mode}: unexpected study progress."
     }
+    Assert-True (!$snapshot.commentLeaked) "${Mode}: study comment leaked to Hermes."
     if (!$expectSync) {
         Assert-True (!(Test-Path -LiteralPath (Join-Path $state 'sync-called'))) 'Audit tried to sync the library.'
         Assert-True (!(Test-Path -LiteralPath ([IO.Path]::GetDirectoryName($snapshot.queryPath)))) 'Audit workspace remained after Hermes exited.'
@@ -359,6 +364,13 @@ $fixtureCommand = (Get-Command hermes -CommandType Application | Select-Object -
 if ($fixtureCommand -ine (Join-Path (Split-Path -Parent $PSScriptRoot) 'fixture bin\hermes.cmd')) { throw "Fixture Hermes was not selected: $fixtureCommand" }
 '@
     $setupSource = $setupSource.Replace('    Initialize-TiitProcessEnvironment', "$isolationCheck`r`n    Initialize-TiitProcessEnvironment")
+    $studyLaunch = '& $pythonPath -I -B -X utf8 $studyHelper @studyOptions'
+    $studyCapture = @'
+if ($env:TIIT_STUDY_COMMENT) { [IO.File]::WriteAllText((Join-Path $env:TIIT_LEARNING_TEST_STATE 'study-comment-received'), $env:TIIT_STUDY_COMMENT) }
+& $pythonPath -I -B -X utf8 $studyHelper @studyOptions
+'@
+    Assert-True ($setupSource.Contains($studyLaunch)) 'The isolated setup cannot intercept the project-study launch.'
+    $setupSource = $setupSource.Replace($studyLaunch, $studyCapture.TrimEnd())
     $viewerLaunch = '$viewerProcess = [Diagnostics.Process]::Start($viewerStartInfo)'
     $viewerStub = @'
 [IO.File]::WriteAllText((Join-Path $env:TIIT_LEARNING_TEST_STATE 'skill-viewer.json'), (@{
@@ -511,6 +523,7 @@ if ($libraryMode) {
     correctModel = ($providerIndex -ge 0 -and $providerIndex + 1 -lt $arguments.Count -and $arguments[$providerIndex + 1] -eq $env:TIIT_LEARNING_TEST_PROVIDER -and
                     $modelIndex -ge 0 -and $modelIndex + 1 -lt $arguments.Count -and $arguments[$modelIndex + 1] -eq 'fixture-model')
     correctStudy = $promptOkay
+    commentLeaked = [bool]$env:TIIT_STUDY_COMMENT
     queryPath = $promptPath
     oneShot = ($arguments -contains '--oneshot')
     yolo = ($arguments -contains '--yolo')

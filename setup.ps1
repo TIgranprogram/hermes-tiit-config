@@ -731,6 +731,12 @@ function Invoke-UpdateScript {
 $result = 0
 $chatStarted = $false
 $isStudy = $Action -eq 'StudyProject'
+$studyComment = $null
+if (Test-Path Env:TIIT_STUDY_COMMENT) {
+    if ($isStudy) { $studyComment = [string]$env:TIIT_STUDY_COMMENT }
+    Remove-Item Env:TIIT_STUDY_COMMENT
+    if ($isStudy -and $studyComment.Length -gt 4000) { throw 'Комментарий к изучению не должен превышать 4000 символов.' }
+}
 $auditDirectory = $null
 $auditQueryPath = $null
 $chatReadyAfterTicks = [DateTime]::UtcNow.Ticks
@@ -898,7 +904,13 @@ try {
                         if ($ForceStudy) { $studyOptions += '--force' }
                         [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
                         $chatStarted = $true
-                        & $pythonPath -I -B -X utf8 $studyHelper @studyOptions
+                        if ($studyComment) {
+                            $env:TIIT_STUDY_COMMENT = $studyComment
+                            try { & $pythonPath -I -B -X utf8 $studyHelper @studyOptions }
+                            finally { Remove-Item Env:TIIT_STUDY_COMMENT -ErrorAction SilentlyContinue }
+                        } else {
+                            & $pythonPath -I -B -X utf8 $studyHelper @studyOptions
+                        }
                         if ($LASTEXITCODE -in 2, 3) {
                             $result = $LASTEXITCODE
                         } elseif ($LASTEXITCODE -ne 0) {

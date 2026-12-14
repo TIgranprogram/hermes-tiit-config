@@ -589,6 +589,7 @@ function Invoke-CatalogSmokeStep {
         if ($smokeState.ConfirmationTitle -ne 'Изучить проект заново' -or $studyState.Process) {
             throw 'A full re-study started without confirmation.'
         }
+        $studyComment.Text = 'Черновик исследования из пульта'
         $smokeState.Confirm = $true
         $studyAgainButton.PerformClick()
         $smokeState.Confirm = $false
@@ -600,7 +601,8 @@ function Invoke-CatalogSmokeStep {
         if ($studyState.Process) { return }
         $forceMarker = Join-Path $env:HERMES_TIIT_PANEL_TEST_ROOT 'study.force'
         if (![IO.File]::Exists($forceMarker) -or [IO.File]::ReadAllText($forceMarker) -ne 'True' -or !$studyAgainButton.Enabled -or
-            $panelMessage.Text -notmatch 'Рабочие проверки ещё предстоит провести') {
+            $panelMessage.Text -notmatch 'Рабочие проверки ещё предстоит провести' -or
+            [IO.File]::ReadAllText((Join-Path $env:HERMES_TIIT_PANEL_TEST_ROOT 'study.comment')) -ne '') {
             throw 'The full re-study did not pass the explicit ForceStudy flag.'
         }
         $smokeState.History = 'checked'
@@ -1759,6 +1761,8 @@ function Test-PanelStudySmoke {
     $projectFolder = Join-Path $fixture 'Исходный проект [QA]'
     $studyRequest = Join-Path $fixture 'study.request'
     $actionError = Join-Path $fixture 'panel-action-error'
+    $expectedComment = "Проверьте `"чертёж`" и 'спецификацию'`r`nСтрока 2: & | % ! ^ < > \ [x] $"
+    $studyCommentPath = Join-Path $fixture 'study.comment'
     switch ($smokeState.Study) {
         0 {
             $pageProject.ScrollControlIntoView($studyButton)
@@ -1767,6 +1771,10 @@ function Test-PanelStudySmoke {
                 $studyButton.Right -gt $studyCard.ClientSize.Width -or $form.AcceptButton -ne $chatButton -or
                 $openSkillsLink.GetPreferredSize([Drawing.Size]::Empty).Width -gt $openSkillsLink.Width) {
                 throw 'The study shortcut is unavailable, clipped or replaces the ordinary chat default.'
+            }
+            if (!$studyComment.Visible -or !$studyComment.Multiline -or !$studyComment.AcceptsReturn -or
+                $studyComment.MaxLength -ne 4000 -or $studyComment.Height -lt (2 * $studyComment.Font.Height)) {
+                throw 'The optional task field is unavailable, clipped or cannot accept multiple lines.'
             }
             $projectPicker.Text = ''
             $studyButton.PerformClick()
@@ -1793,10 +1801,20 @@ function Test-PanelStudySmoke {
         }
         1 {
             $projectPicker.Text = $projectFolder
+            $studyComment.Text = 'Черновик предыдущего проекта'
+            $projectPicker.Text = $fixture
+            if ($studyComment.Text) { throw 'Changing the project kept the previous draft.' }
+            $projectPicker.Text = $projectFolder
+            $studyComment.Text = $expectedComment
             $unattended.Checked = $true
             $skillCatalogState.RefreshAfter = [DateTime]::UtcNow.AddMinutes(10)
             [IO.File]::WriteAllText($actionError, '')
+            $env:TIIT_STUDY_COMMENT = 'parent-synthetic-sentinel'
             $studyButton.PerformClick()
+            if ($env:TIIT_STUDY_COMMENT -cne 'parent-synthetic-sentinel') {
+                throw 'The study launch failed to restore the parent environment.'
+            }
+            Remove-Item Env:TIIT_STUDY_COMMENT
             if (!$studyState.Process -or $studyButton.Enabled -or !$chatButton.Enabled -or $unattended.Checked) {
                 throw "Study launch: process $([bool]$studyState.Process), study $($studyButton.Enabled), chat $($chatButton.Enabled), unattended $($unattended.Checked), action error $($studyFeedback.Text)."
             }
@@ -1818,6 +1836,23 @@ function Test-PanelStudySmoke {
             }
             if ([IO.File]::ReadAllText((Join-Path $fixture 'study.force')) -ne 'False') {
                 throw 'The ordinary study shortcut requested a full re-study.'
+            }
+            if ([IO.File]::ReadAllText($studyCommentPath) -cne $expectedComment -or $studyComment.Text -cne $expectedComment) {
+                throw 'The explicit study did not receive the exact multiline task or cleared the draft when recording the same folder.'
+            }
+            $launch = [IO.File]::ReadAllText((Join-Path $fixture 'study.launch')) | ConvertFrom-Json
+            if ($launch.arguments -like '*чертёж*' -or [IO.File]::ReadAllText($settingsFile) -like '*чертёж*') {
+                throw 'The task appeared in process arguments or saved settings.'
+            }
+            $studyComment.Text = '   '
+            $studyButton.PerformClick()
+            if (!$studyState.Process -or $env:TIIT_STUDY_COMMENT) { throw 'Blank study failed to start, or leaked into the panel environment.' }
+            $smokeState.Study = 3
+        }
+        3 {
+            if ($studyState.Process) { return }
+            if ([IO.File]::ReadAllText($studyCommentPath) -ne '' -or $panelMessage.Text -ne 'Сеанс изучения завершён.') {
+                throw 'A blank task changed the ordinary study.'
             }
             $unattended.Checked = $false
             return 'Done'
@@ -2233,6 +2268,7 @@ if ($Action -eq 'Connect') {
     exit 0
 }
 if ($Action -eq 'Chat') {
+    if ($env:TIIT_STUDY_COMMENT) { exit 15 }
     if ($Provider -eq 'nous') {
         $folder = [IO.Path]::GetFileName([IO.Directory]::GetCurrentDirectory())
         [IO.File]::AppendAllText((Join-Path $env:HERMES_TIIT_PANEL_TEST_ROOT 'work.requests'), "$Provider|$ModelId|$Yolo|$env:HERMES_YOLO_MODE|$Pause|$folder`n")
@@ -2245,6 +2281,7 @@ if ($Action -eq 'Chat') {
     exit 0
 }
 if ($Action -eq 'StudyProject') {
+    [IO.File]::WriteAllText((Join-Path $env:HERMES_TIIT_PANEL_TEST_ROOT 'study.comment'), [string]$env:TIIT_STUDY_COMMENT)
     $expected = Join-Path $env:HERMES_TIIT_PANEL_TEST_ROOT 'Исходный проект [QA]'
     $cwd = [IO.Directory]::GetCurrentDirectory()
     $markerName = 'study-fixture.marker'
@@ -2378,6 +2415,7 @@ $result | ConvertTo-Json -Compress -Depth 4
     $startInfo.RedirectStandardOutput = $true
     $startInfo.RedirectStandardError = $true
     $startInfo.EnvironmentVariables.Remove('LOCALAPPDATA')
+    $startInfo.EnvironmentVariables.Remove('TIIT_STUDY_COMMENT')
     $startInfo.EnvironmentVariables['USERPROFILE'] = $fakeHome
     $startInfo.EnvironmentVariables['HOME'] = $fakeHome
     $startInfo.EnvironmentVariables['HERMES_HOME'] = $fakeHome

@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import runpy
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -44,10 +45,10 @@ class ProjectStudyTests(unittest.TestCase):
         view = STUDY["read_progress"](self.profile, self.root, PROJECT_ID)
         return {row["id"]: row["status"] for row in view["modules"]}
 
-    def run_study(self, hermes, *, force=False):
+    def run_study(self, hermes, *, force=False, comment=""):
         function = STUDY["study"]
         with mock.patch.dict(function.__globals__, {"run_hermes": hermes}), contextlib.redirect_stdout(self.output):
-            return function(self.root, self.profile, PROJECT_ID, "fixture-hermes", force=force)
+            return function(self.root, self.profile, PROJECT_ID, "fixture-hermes", force=force, comment=comment)
 
     def invoke(self, builder):
         def run(hermes, root, query, provider, model, modules):
@@ -131,6 +132,62 @@ class ProjectStudyTests(unittest.TestCase):
         self.assertEqual(self.run_study(unused), 0)
         unused.assert_not_called()
         self.assertEqual(self.run_study(self.invoke(self.verified), force=True), 0)
+
+    def test_comment_requeues_completed_modules_and_is_a_separate_prompt_block(self):
+        comment = 'Первая строка "с кавычками" & < >\r\nВторая строка $env:FIXTURE {{TIIT_RECEIPT_TOKEN}}'
+        self.assertEqual(self.run_study(self.invoke(self.verified)), 0)
+        again = self.invoke(self.verified)
+        self.assertEqual(self.run_study(again, comment=comment), 0)
+        query = again.call_args.args[2]
+        self.assertEqual(json.loads(query.split("Дополнительная задача пользователя", 1)[1].splitlines()[2]),
+                         comment)
+        self.assertEqual(self.progress(), {"alpha": "confirmed", "beta": "confirmed"})
+        self.assertNotIn(comment.splitlines()[0], self.output.getvalue())
+
+    def test_main_consumes_comment_once_and_limits_it(self):
+        main = STUDY["main"]
+        argv = ["project-study.py", "--profile", str(self.profile), "--project-directory", str(self.root),
+                "--project-id", PROJECT_ID, "--hermes", "fixture-hermes"]
+        comment = "Щ" * 4000 + "truncated"
+        with (mock.patch.object(sys, "argv", argv),
+              mock.patch.dict(os.environ, {"TIIT_STUDY_COMMENT": comment}),
+              mock.patch.dict(main.__globals__, {"study": mock.Mock(return_value=0)}) as scope):
+            self.assertEqual(main(), 0)
+            self.assertEqual(scope["study"].call_args.args[-1], "Щ" * 4000)
+            self.assertNotIn("TIIT_STUDY_COMMENT", os.environ)
+            self.assertEqual(main(), 0)
+            self.assertEqual(scope["study"].call_args.args[-1], "")
+            os.environ["TIIT_STUDY_COMMENT"] = " \r\n "
+            self.assertEqual(main(), 0)
+            self.assertEqual(scope["study"].call_args.args[-1], "")
+
+    def test_hermes_receives_utf8_on_stdin_and_no_comment_environment_or_argument(self):
+        query = 'Дополнительная задача\n"кавычки" & < > $env:FIXTURE'
+        process = mock.MagicMock()
+        process.__enter__.return_value = process
+        process.stdin = mock.MagicMock()
+        process.stdin.__enter__.return_value = process.stdin
+        process.stdout = iter([b'{"type":"result","exit_code":0,"text":"fixture"}\n'])
+        process.wait.return_value = 0
+        with (mock.patch.dict(os.environ, {"TIIT_STUDY_COMMENT": query}),
+              mock.patch.object(subprocess, "Popen", return_value=process) as launch):
+            result, reads, library, saved = STUDY["run_hermes"]("fixture-hermes", self.root, query, None, None, [])
+        command = launch.call_args.args[0]
+        self.assertNotIn(query, command)
+        self.assertEqual(command[command.index("--query-file") + 1], "-")
+        self.assertNotIn("TIIT_STUDY_COMMENT", launch.call_args.kwargs["env"])
+        self.assertEqual(launch.call_args.kwargs["cwd"], self.root)
+        process.stdin.write.assert_called_once_with(query.encode("utf-8"))
+        self.assertEqual(result["text"], "fixture")
+        self.assertEqual((reads, library, saved), ({}, False, set()))
+
+    def test_unavailable_read_tool_never_confirms_a_module(self):
+        def replies_without_reads(modules, nonce):
+            text = STUDY["RECEIPT"] + nonce + " " + json.dumps([self.row(item) for item in modules])
+            return {"text": text}, {}, True, set()
+        self.assertEqual(self.run_study(self.invoke(replies_without_reads)), 2)
+        self.assertEqual(self.progress(), {"alpha": "incomplete", "beta": "incomplete"})
+        self.assertIn("Проверьте доступ к папке", self.output.getvalue())
 
     def test_partial_completion_rebases_previously_confirmed_module(self):
         self.write("src/misc/only-used-by-alpha.py", "ALPHA = True")

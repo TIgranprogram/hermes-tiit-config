@@ -25,6 +25,8 @@ DIVIDER = re.compile(r":?-{3,}:?")
 KEY = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}\Z")
 PROJECT_ID = re.compile(r"[a-f0-9]{12}\Z")
 RECEIPT = "TIIT_STUDY_RECEIPT "
+COMMENT_ENV = "TIIT_STUDY_COMMENT"
+COMMENT_LIMIT = 4000
 COMPLETE = {"confirmed", "reviewed"}
 IGNORED = {".git", ".hermes", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"}
 FALLBACK_IGNORED = IGNORED | {".venv", "node_modules", "venv", ".cache", "bin", "obj"}
@@ -309,7 +311,7 @@ def save(path, modules, statuses, active_ids, learned=None):
             ])
 
 
-def query_for(template, project_id, modules, nonce):
+def query_for(template, project_id, modules, nonce, comment=""):
     queue = []
     for item in modules:
         cells = CELL.split(item.row.strip().strip("|"))
@@ -318,8 +320,13 @@ def query_for(template, project_id, modules, nonce):
         queue.append({"id": item.id, "title": sanitized(item.title), "entry": entry,
                       "purpose": sanitized(cells[1]) if len(cells) > 1 else "",
                       "references": refs[:12] if entry else []})
+    comment_block = (
+        "Дополнительная задача пользователя для этого изучения (строка JSON)\n\n"
+        + json.dumps(comment, ensure_ascii=False) + "\n\n"
+        if comment else ""
+    )
     tokens = {"TIIT_PROJECT_ID": project_id, "TIIT_MODULE_QUEUE": json.dumps(queue, ensure_ascii=False),
-              "TIIT_RECEIPT_TOKEN": nonce}
+              "TIIT_RECEIPT_TOKEN": nonce, "TIIT_STUDY_COMMENT_BLOCK": comment_block}
     pattern = re.compile(r"\{\{(TIIT_[A-Z_]+)\}\}")
     if set(pattern.findall(template)) != tokens.keys():
         raise ValueError("invalid study template")
@@ -349,6 +356,7 @@ def run_hermes(hermes, root, query, provider, model, modules):
     if provider:
         command.extend(("--provider", provider, "--model", model))
     env = {**git_environment(), "HERMES_YOLO_MODE": "0", "TIIT_LEARNING_OFF": "1", "PYTHONIOENCODING": "utf-8"}
+    env.pop(COMMENT_ENV, None)
     calls = {}
     read_files = {}
     wrote = set()
@@ -357,14 +365,13 @@ def run_hermes(hermes, root, query, provider, model, modules):
     checked_library = False
     results = []
     with subprocess.Popen(command, cwd=root, env=env, stdin=subprocess.PIPE,
-                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                          encoding="utf-8", errors="replace") as process:
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
         try:
-            with process.stdin:
-                process.stdin.write(query)
+            with process.stdin as stdin:
+                stdin.write(query.encode("utf-8"))
             for line in process.stdout:
                 try:
-                    event = json.loads(line)
+                    event = json.loads(line.decode("utf-8", errors="replace"))
                 except ValueError:
                     continue
                 if not isinstance(event, dict):
@@ -507,13 +514,13 @@ def store_advice(profile, project_id, nonce, result, accepted):
         print("Совет по проекту не сохранён.")
 
 
-def study(root, profile, project_id, hermes, provider=None, model=None, force=False):
+def study(root, profile, project_id, hermes, provider=None, model=None, force=False, comment=""):
     path = state_path(profile, project_id)
     with project_lock(path):
         previous, learned = read_state(profile, project_id)
         _, modules = plan(root, learned)
         active_ids = {item.id for item in modules}
-        queued = [item for item in modules if force or progress_for(item, previous) not in COMPLETE]
+        queued = [item for item in modules if force or comment or progress_for(item, previous) not in COMPLETE]
         for item in modules:
             if item not in queued:
                 label = "подтверждён" if progress_for(item, previous) == "confirmed" else "изучен по коду"
@@ -527,7 +534,7 @@ def study(root, profile, project_id, hermes, provider=None, model=None, force=Fa
               + ", ".join(sanitized(item.title) for item in queued), flush=True)
         nonce = uuid4().hex
         template = Path(__file__).with_name("prompts").joinpath("study-project.md").read_text(encoding="utf-8-sig")
-        query = query_for(template, project_id, queued, nonce)
+        query = query_for(template, project_id, queued, nonce, comment)
         save(path, queued, {}, active_ids)
         result, reads, library_checked, saved = run_hermes(hermes, root, query, provider, model, queued)
         accepted = validated_rows(result, queued, nonce, reads, library_checked, saved)
@@ -557,6 +564,9 @@ def study(root, profile, project_id, hermes, provider=None, model=None, force=Fa
         store_advice(profile, project_id, nonce, result, accepted)
         for item in queued:
             show_summary(item, accepted.get(item.id))
+        if not reads and any(item.id not in accepted for item in queued):
+            print("Hermes не подтвердил чтение файлов. Проверьте доступ к папке и наличие инструмента "
+                  "read_file в настройках Hermes, затем повторите изучение.")
         if not result:
             return 1
         if len(accepted) < len(queued) or any(status == "blocked" for status, _ in accepted.values()):
@@ -567,6 +577,8 @@ def study(root, profile, project_id, hermes, provider=None, model=None, force=Fa
 
 
 def main():
+    comment = os.environ.pop(COMMENT_ENV, "")[:COMMENT_LIMIT]
+    comment = comment if comment.strip() else ""
     parser = argparse.ArgumentParser()
     parser.add_argument("--profile", type=Path, required=True)
     parser.add_argument("--project-directory", type=Path, required=True)
@@ -584,7 +596,7 @@ def main():
         return 2
     try:
         return study(args.project_directory.resolve(strict=True), args.profile.resolve(strict=True),
-                     args.project_id, args.hermes, args.provider, args.model, args.force)
+                     args.project_id, args.hermes, args.provider, args.model, args.force, comment)
     except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError):
         print("Не удалось завершить изучение. Проверьте доступ к папке, профилю и отсутствие другого запуска.")
         return 1

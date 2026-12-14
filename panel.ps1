@@ -407,9 +407,12 @@ function Remember-Project([string]$Path) {
     $paths = @($paths | Select-Object -First 10)
     New-Item -ItemType Directory -Path (Split-Path -Parent $settingsFile) -Force | Out-Null
     ConvertTo-Json -InputObject @{ paths = $paths } | Set-Content -LiteralPath $settingsFile -Encoding UTF8
+    # Rebuilding the list temporarily clears its text even when the folder stays selected.
+    $draft = if ($projectPicker.Text.Trim() -ieq $Path) { $studyComment.Text }
     $projectPicker.Items.Clear()
     $projectPicker.Items.AddRange($paths)
     $projectPicker.SelectedIndex = 0
+    if ($draft) { $studyComment.Text = $draft }
 }
 
 $pendingChange = @{ Running = $false; Process = $null; Watch = $null }
@@ -631,7 +634,7 @@ function Resume-PanelWork {
     Start-PanelAction 'Chat' -Yolo:$runWithoutConfirmations
 }
 
-function Start-PanelAction([string]$Action, [string[]]$Options = @(), [switch]$Yolo) {
+function Start-PanelAction([string]$Action, [string[]]$Options = @(), [switch]$Yolo, [string]$Comment) {
     if ($transferState.Busy) { return }
     Stop-PanelWork
     $fromHistory = $Action -eq 'StudyProject' -and '-ForceStudy' -in $Options
@@ -747,7 +750,17 @@ function Start-PanelAction([string]$Action, [string[]]$Options = @(), [switch]$Y
             $studyStartInfo.Arguments = $commandLine
             $studyStartInfo.WorkingDirectory = $workingDirectory
             $studyStartInfo.UseShellExecute = $true
-            $studyState.Process = [Diagnostics.Process]::Start($studyStartInfo)
+            $previousComment = [Environment]::GetEnvironmentVariable('TIIT_STUDY_COMMENT', 'Process')
+            try {
+                # ShellExecute opens the study terminal and inherits the environment at launch.
+                $childComment = if (!$fromHistory -and ![string]::IsNullOrWhiteSpace($Comment)) {
+                    $Comment.Substring(0, [Math]::Min(4000, $Comment.Length))
+                }
+                [Environment]::SetEnvironmentVariable('TIIT_STUDY_COMMENT', $childComment, 'Process')
+                $studyState.Process = [Diagnostics.Process]::Start($studyStartInfo)
+            } finally {
+                [Environment]::SetEnvironmentVariable('TIIT_STUDY_COMMENT', $previousComment, 'Process')
+            }
             $studyFeedback.Text = ''
             Set-PanelActionLink $studyIssueLink '' ''
             $panelMessage.Text = 'Изучение проекта запущено в Hermes.'
@@ -2165,13 +2178,27 @@ $workIssueLink.Add_VisibleChanged({
 $chatCard.Controls.Add($chatFeedback, 0, 2)
 $chatCard.SetColumnSpan($chatFeedback, 3)
 
-$studyButton = New-PanelButton 'Изучить проект' { Start-PanelAction 'StudyProject' }
+$studyButton = New-PanelButton 'Изучить проект' { Start-PanelAction 'StudyProject' -Comment $studyComment.Text }
 $studyButton.Name = 'studyButton'
 $studyButton.AccessibleDescription = 'Открывает Hermes с заданием изучить выбранную папку и сохранить проверенные навыки в личной библиотеке tiit.'
 $studyButton.Enabled = $panelEnvironment.HermesAvailable
 $studyCard.Controls.Add($studyButton, 0, 0)
-$studyDescription = New-PanelLabel 'Hermes проверит новые, изменённые и незавершённые модули. Подтверждённые приёмы сохранятся в «Опыте».'
-$studyCard.Controls.Add($studyDescription, 2, 0)
+$studyCommentGrid = New-PanelGrid @(-100) @(20, -100)
+$studyCommentLabel = New-PanelLabel 'Задача для изучения проекта (необязательно)'
+$studyCommentGrid.Controls.Add($studyCommentLabel, 0, 0)
+$studyComment = New-Object System.Windows.Forms.TextBox
+$studyComment.Name = 'studyComment'
+$studyComment.AccessibleName = $studyCommentLabel.Text
+$studyComment.Multiline = $true
+$studyComment.AcceptsReturn = $true
+$studyComment.ScrollBars = 'Vertical'
+$studyComment.MaxLength = 4000
+$studyComment.Dock = 'Fill'
+$studyComment.Margin = [System.Windows.Forms.Padding]::Empty
+$studyCommentGrid.Controls.Add($studyComment, 0, 1)
+$studyCard.Controls.Add($studyCommentGrid, 2, 0)
+$studyCard.SetRowSpan($studyCommentGrid, 2)
+$panelHints.SetToolTip($studyComment, 'До 4000 символов. С заданием Hermes повторно проверит и неизменённые модули.')
 $openSkillsLink = New-PanelLink 'openSkillsLink' 'Итоги и советы →'
 $openSkillsLink.Add_LinkClicked({
     Set-PanelPage 'Skills'
@@ -2180,12 +2207,18 @@ $openSkillsLink.Add_LinkClicked({
 $studyCard.Controls.Add($openSkillsLink, 0, 1)
 $studyFeedback = New-PanelLabel ''
 $studyFeedback.Name = 'studyFeedback'
-$studyCard.Controls.Add($studyFeedback, 0, 2)
-$studyCard.SetColumnSpan($studyFeedback, 3)
+$studyFeedbackRow = New-PanelGrid @(-100, 12, 180) @(-100)
+$studyFeedbackRow.Controls.Add($studyFeedback, 0, 0)
+$studyFeedbackRow.SetColumnSpan($studyFeedback, 3)
+$studyCard.Controls.Add($studyFeedbackRow, 0, 2)
+$studyCard.SetColumnSpan($studyFeedbackRow, 3)
 $studyIssueLink = New-PanelLink 'studyIssueLink' ''
 $studyIssueLink.Visible = $false
 $studyIssueLink.Add_LinkClicked({ param($link); Show-PanelDestination $link.Tag.Destination $link.Tag.Reason })
-$studyCard.Controls.Add($studyIssueLink, 2, 1)
+$studyFeedbackRow.Controls.Add($studyIssueLink, 2, 0)
+$studyIssueLink.Add_VisibleChanged({
+    $studyFeedbackRow.SetColumnSpan($studyFeedback, $(if ($studyIssueLink.Visible) { 1 } else { 3 }))
+})
 
 # Список подсказок обновлять вручную; актуальный каталог доступен в мастере Hermes.
 $suggestedModels = @{
@@ -3277,6 +3310,7 @@ $projectPicker.Add_TextChanged({
     Set-PanelActionLink $workIssueLink '' ''
     Set-PanelActionLink $studyIssueLink '' ''
     $studyFeedback.Text = ''
+    $studyComment.Clear()
 })
 $providerPicker.Add_SelectedIndexChanged({ if (!$accountState.FillingDefaults) { Stop-PanelWork; $workState.OfferRetry = $false } })
 $modelId.Add_TextChanged({ if (!$accountState.FillingDefaults) { Stop-PanelWork; $workState.OfferRetry = $false }; Update-AccountControls })

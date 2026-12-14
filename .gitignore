@@ -89,6 +89,7 @@
 !/docs/automation-011.md
 !/docs/installer-013.md
 !/docs/agent-quality-014.md
+!/docs/study-015.md
 !/accounts-runtime.py
 !/accounts.ps1
 !/tests/test_accounts_runtime.py
