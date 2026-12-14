@@ -118,6 +118,72 @@ class ProjectStudyTests(unittest.TestCase):
         self.assertNotEqual(modified["beta"], modified_again["beta"])
         self.assertEqual(modified["alpha"], modified_again["alpha"])
 
+    def test_auto_plan_assigns_card_models_and_sections_without_duplicates(self):
+        (self.root / "docs/modules/README.md").unlink()
+        token = "sim-" + "0123456789abcdef" * 2
+        first = "Карточки/X9001.md"
+        second = f"Карточки/{token}.md"
+        model = "Обмен моделями/X9001/A0292.iam"
+        release = "Выпуск/ВК-0101/Паспорт.pdf"
+        drawing = "Отдел проектирования/Инженерная база/ВК-0102 Пример/Чертёж.idw"
+        clamp = "Отдел проектирования/Инженерная база/ВК-0101-4 Хомут/Чертёж.idw"
+        registry = "Отдел проектирования/Проектирование по реестру/Изделия/77_Пример/ТЗ.md"
+        personal = "Работа инженеров/Вымышленный сотрудник/Заметки.md"
+        for path in (model, release, drawing, clamp, registry, personal, "Инструкция.md",
+                     "Реестр.xlsx", "Лаунчер/X9001.json", ".env", "Пароли.txt"):
+            self.write(path, "fixture")
+        self.write(first, "# Первое изделие\n- Направление: Улица\n- Артикул: ВК-0101\n- Идентификатор карточки: X9001")
+        self.write(second, "# Второе изделие\n- **Направление:** Зал\n- Артикул: ВК-0102\n- Идентификатор карточки: A0292")
+        original_open = Path.open
+
+        def guarded_open(path, *args, **kwargs):
+            self.assertNotIn(path.suffix, {".pdf", ".iam", ".idw", ".xlsx", ".json"})
+            self.assertNotEqual(path, self.root / personal)
+            return original_open(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "open", guarded_open):
+            source, modules = STUDY["plan"](self.root)
+        self.assertEqual(source, "auto")
+        products = {item.entry: item for item in modules if item.id.startswith("product-")}
+        self.assertEqual(set(products), {first, second})
+        self.assertEqual(products[first].refs, {first, model, release})
+        self.assertEqual(products[second].refs, {second, drawing})
+        sections = {item.title: item for item in modules if item.id.startswith("section-")}
+        self.assertEqual(sections["Отдел проектирования / Инженерная база"].refs, {clamp})
+        self.assertEqual(sections["Отдел проектирования / Проектирование по реестру"].refs, {registry})
+        self.assertEqual(sections["Документы в корне"].refs, {"Инструкция.md", "Реестр.xlsx"})
+        self.assertIsNone(sections["Работа инженеров"].entry)
+        self.assertEqual(sections["Лаунчер"].refs, {"Лаунчер/X9001.json"})
+        all_refs = [ref for item in modules for ref in item.refs]
+        self.assertEqual(len(all_refs), len(set(all_refs)))
+        self.write(model, "larger fixture")
+        before = {item.id: item.fingerprint for item in modules}
+        after = {item.id: item.fingerprint for item in STUDY["plan"](self.root)[1]}
+        self.assertEqual(before.keys(), after.keys())
+        self.assertEqual([key for key, value in before.items() if after[key] != value], [products[first].id])
+
+    def test_auto_plan_without_cards_groups_article_folders_and_ignores_junctions(self):
+        (self.root / "docs/modules/README.md").unlink()
+        self.write("Изделия/ВК-0201 Пример/Описание.md", "fixture")
+        self.write("Выпуск/ВК-0201/Чертёж.dwg", "fixture")
+        self.write("Изделия/Тренажёр/Сборка.iam", "fixture")
+        self.write("Изделия/Тренажёр/Ведомость.xlsx", "fixture")
+        target = self.root.with_name("outside")
+        target.mkdir()
+        (target / "Внешний.md").write_text("fixture", encoding="utf-8")
+        link = self.root / "Выпуск" / "ВК-0201" / "external"
+        if os.name == "nt":
+            subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(link), str(target)],
+                           check=True, stdout=subprocess.DEVNULL)
+        else:
+            link.symlink_to(target, target_is_directory=True)
+        source, modules = STUDY["plan"](self.root)
+        self.assertEqual(source, "auto")
+        products = [item.refs for item in modules if item.id.startswith("product-")]
+        self.assertCountEqual([{"Изделия/ВК-0201 Пример/Описание.md", "Выпуск/ВК-0201/Чертёж.dwg"},
+                               {"Изделия/Тренажёр/Сборка.iam", "Изделия/Тренажёр/Ведомость.xlsx"}],
+                              products)
+
     def test_one_shot_without_receipt_and_process_failure_leave_queue(self):
         empty = self.invoke(lambda modules, nonce: ({"text": "Done"}, {}, False, set()))
         self.assertEqual(self.run_study(empty), 2)

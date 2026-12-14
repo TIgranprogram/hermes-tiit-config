@@ -13,7 +13,8 @@ $oldEncoding = [Console]::OutputEncoding
 $flows = @('runtime-discovery', 'update-flow', 'experience-flow', 'panel-startup',
     'prepare-flow', 'tools-flow', 'accounts-flow', 'desktop-shortcut', 'learning-flow', 'max-status')
 $units = @('test_experience_data.py', 'test_learning.py', 'test_accounts_runtime.py',
-    'test_project_study.py', 'test_skill_history.py', 'test_study_advice.py', 'test_profile_transfer.py', 'test_vault.py',
+    'test_project_study.py', 'test_study_batches.py', 'test_study_materials.py',
+    'test_skill_history.py', 'test_study_advice.py', 'test_profile_transfer.py', 'test_vault.py',
     'test_browser_login.py', 'test_check_history.py', 'test_mcp_library.py', 'test_web_session.py',
     'test_max_chat.py', 'test_max_files.py')
 $files = @(
@@ -26,7 +27,7 @@ $files = @(
     'plugins/tiit-learning/web_session.py', 'plugins/tiit-learning/max_chat.py', 'plugins/tiit-learning/max_files.py',
     'max-browser.ps1',
     'prepare.ps1', 'profile-transfer.py', 'project-study.py', 'prompts/study-project.md', 'runtime.ps1',
-    'setup.ps1', 'skill-catalog.py', 'skills/project-start/SKILL.md', 'status.ps1', 'study-advice.py',
+    'setup.ps1', 'skill-catalog.py', 'skills/project-start/SKILL.md', 'status.ps1', 'study-advice.py', 'study-materials.py',
     'tests/installer-flow.ps1', 'tests/check-local.ps1', 'update.ps1', 'vault.py', 'tiit-browser-login.py'
 )
 foreach ($flow in $flows) { $files += "tests/$flow.ps1" }
@@ -161,7 +162,7 @@ manifest = load('distribution.yaml')
 owned = ['SOUL.md', 'config.yaml', 'skills/project-start', 'plugins/tiit-learning/__init__.py',
          'plugins/tiit-learning/check_history.py', 'plugins/tiit-learning/max-status.ps1', 'plugins/tiit-learning/web_session.py',
          'plugins/tiit-learning/max_chat.py', 'plugins/tiit-learning/max_files.py', 'plugins/tiit-learning/plugin.yaml', 'distribution.yaml']
-if manifest.get('version') != '0.15.1' or manifest.get('distribution_owned') != owned:
+if manifest.get('version') != '0.16.0' or manifest.get('distribution_owned') != owned:
     raise ValueError('distribution.yaml: version or distribution_owned')
 plugin = load('plugins/tiit-learning/plugin.yaml')
 if plugin.get('name') != 'tiit-learning' or not {'pre_llm_call', 'pre_tool_call', 'post_llm_call'}.issubset(plugin.get('provides_hooks', [])):

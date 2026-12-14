@@ -30,6 +30,7 @@
 !/learning-profile.py
 !/skill-catalog.py
 !/project-study.py
+!/study-materials.py
 !/study-advice.py
 !/profile-transfer.py
 !/vault.py
@@ -67,6 +68,8 @@
 !/tests/test_learning.py
 !/tests/test_check_history.py
 !/tests/test_project_study.py
+!/tests/test_study_batches.py
+!/tests/test_study_materials.py
 !/tests/test_skill_history.py
 !/tests/test_study_advice.py
 !/tests/test_profile_transfer.py
@@ -90,6 +93,7 @@
 !/docs/installer-013.md
 !/docs/agent-quality-014.md
 !/docs/study-015.md
+!/docs/study-016.md
 !/accounts-runtime.py
 !/accounts.ps1
 !/tests/test_accounts_runtime.py

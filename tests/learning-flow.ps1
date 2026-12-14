@@ -437,6 +437,7 @@ if ($env:TIIT_LEARNING_TEST_MODE -in 'skill missing', 'skill junction') { $catal
     Copy-Item -LiteralPath (Join-Path $repoRoot 'status.ps1') -Destination $distribution
     Copy-Item -LiteralPath (Join-Path $repoRoot 'skill-catalog.py') -Destination $distribution
     Copy-Item -LiteralPath (Join-Path $repoRoot 'project-study.py') -Destination $distribution
+    Copy-Item -LiteralPath (Join-Path $repoRoot 'study-materials.py') -Destination $distribution
     Copy-Item -LiteralPath (Join-Path $repoRoot 'study-advice.py') -Destination $distribution
     Copy-Item -LiteralPath (Join-Path $repoRoot 'plugins') -Destination $distribution -Recurse
     Copy-Item -LiteralPath (Join-Path $repoRoot 'prompts') -Destination $distribution -Recurse

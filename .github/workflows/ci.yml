@@ -171,6 +171,13 @@ jobs:
         shell: pwsh
         run: python -B -m unittest discover -s tests -p test_project_study.py
 
+      - name: Run engineering study batches and materials tests
+        shell: pwsh
+        run: |
+          python -B -m unittest discover -s tests -p test_study_batches.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B -m unittest discover -s tests -p test_study_materials.py
+
       - name: Run skill history tests
         shell: pwsh
         run: python -B -m unittest discover -s tests -p test_skill_history.py
@@ -219,7 +226,7 @@ jobs:
               print(f"Validated {name}")
 
           manifest = yaml.safe_load(Path("distribution.yaml").read_text(encoding="utf-8-sig"))
-          if manifest.get("version") != "0.15.1":
+          if manifest.get("version") != "0.16.0":
               raise SystemExit(f"unexpected distribution version: {manifest.get('version')!r}")
           expected_owned = ["SOUL.md", "config.yaml", "skills/project-start", "plugins/tiit-learning/__init__.py", "plugins/tiit-learning/check_history.py", "plugins/tiit-learning/max-status.ps1", "plugins/tiit-learning/web_session.py", "plugins/tiit-learning/max_chat.py", "plugins/tiit-learning/max_files.py", "plugins/tiit-learning/plugin.yaml", "distribution.yaml"]
           owned = manifest.get("distribution_owned")
@@ -237,7 +244,9 @@ jobs:
               "experience.ps1", "experience-data.py", "mcp-library.py", "tests/test_mcp_library.py", "docs/private-003.md",
               "learning-profile.py", "skill-catalog.py", "panel-skills.ps1",
               "docs/learning-005.md", "tests/test_learning.py", "tests/learning-flow.ps1",
-              "project-study.py", "study-advice.py", "tests/test_project_study.py", "tests/test_skill_history.py", "tests/test_study_advice.py",
+              "project-study.py", "study-materials.py", "study-advice.py", "tests/test_project_study.py",
+              "tests/test_study_batches.py", "tests/test_study_materials.py", "docs/study-016.md",
+              "tests/test_skill_history.py", "tests/test_study_advice.py",
               "profile-transfer.py", "vault.py", "panel-transfer.ps1", "tests/test_profile_transfer.py", "tests/test_vault.py",
               "tiit-browser-login.py", "tests/test_browser_login.py",
               "docs/agent-quality-014.md", "tests/test_check_history.py",
