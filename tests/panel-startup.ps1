@@ -1933,6 +1933,7 @@ $form.Add_Shown({
 '@
     $source = $source.Insert($showIndex, $catalogSmoke + "`r`n    ")
     [IO.File]::WriteAllText($scriptPath, $source, [Text.UTF8Encoding]::new($true))
+    foreach ($taskScript in 'task-runtime.ps1','panel-tasks.ps1') { Copy-Item -LiteralPath (Join-Path $repoRoot $taskScript) -Destination $testRoot }
     $skillsFixture = [IO.File]::ReadAllText((Join-Path $repoRoot 'panel-skills.ps1'))
     $adviceProbe = @'
     $dialogFixture = @{ Stage=0; Failure='' }

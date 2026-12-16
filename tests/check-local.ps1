@@ -10,7 +10,7 @@ $created = $false
 $oldEncoding = [Console]::OutputEncoding
 
 # Только публичные входы CI. Не обходить дерево checkout, даже если Git недоступен.
-$flows = @('runtime-discovery', 'update-flow', 'experience-flow', 'panel-startup',
+$flows = @('runtime-discovery', 'task-runtime', 'offer/panel', 'update-flow', 'experience-flow', 'panel-startup',
     'prepare-flow', 'tools-flow', 'accounts-flow', 'desktop-shortcut', 'learning-flow', 'max-status')
 $units = @('test_experience_data.py', 'test_learning.py', 'test_accounts_runtime.py',
     'test_project_study.py', 'test_study_batches.py', 'test_study_materials.py',
@@ -22,10 +22,11 @@ $files = @(
     'assets/Hermes-TIIT.ico', 'config.yaml', 'distribution.yaml', 'experience-data.py', 'mcp-library.py',
     'experience.ps1', 'install.ps1', 'learning-profile.py', 'packaging/DesktopShortcut.ps1',
     'packaging/Launch.ps1', 'packaging/Shortcuts.cs', 'packaging/Uninstall.ps1',
-    'packaging/build.ps1', 'panel-skills.ps1', 'panel-transfer.ps1', 'panel.ps1', 'plugins/tiit-learning/__init__.py',
+    'packaging/build.ps1', 'panel-skills.ps1', 'panel-tasks.ps1', 'task-runtime.ps1', 'panel-transfer.ps1', 'panel.ps1', 'plugins/tiit-learning/__init__.py',
     'plugins/tiit-learning/plugin.yaml', 'plugins/tiit-learning/check_history.py', 'plugins/tiit-learning/max-status.ps1',
     'plugins/tiit-learning/web_session.py', 'plugins/tiit-learning/max_chat.py', 'plugins/tiit-learning/max_files.py',
-    'max-browser.ps1',
+    'max-browser.ps1', 'tools/offer/prepare.py','tools/offer/site.py','tools/offer/README.md',
+    'tests/offer/test_prepare.py','tests/offer/test_site.py','skills/tiit-offer-prep/SKILL.md','docs/offer-016.md',
     'prepare.ps1', 'profile-transfer.py', 'project-study.py', 'prompts/study-project.md', 'runtime.ps1',
     'setup.ps1', 'skill-catalog.py', 'skills/project-start/SKILL.md', 'status.ps1', 'study-advice.py', 'study-materials.py',
     'tests/installer-flow.ps1', 'tests/check-local.ps1', 'update.ps1', 'vault.py', 'tiit-browser-login.py'
@@ -141,6 +142,14 @@ try {
     Write-Result SKIP 'PSScriptAnalyzer (установка только в CI)'
     $python = $tools['python.exe']
     foreach ($unit in $units) { Invoke-Check $unit $python "-I -B -m unittest discover -s tests -p $unit" }
+    Invoke-Check 'offer site' $python '-I -B -X utf8 tests/offer/test_site.py'
+    Invoke-Check 'offer prepare' $python '-I -B -X utf8 -' @'
+from importlib.util import find_spec
+import runpy
+if not find_spec('PIL'):
+    raise SystemExit(77)
+runpy.run_path('tests/offer/test_prepare.py', run_name='__main__')
+'@
     Invoke-Check 'Python AST' $python '-I -B -' @'
 import ast, pathlib
 for p in pathlib.Path('.').rglob('*.py'):

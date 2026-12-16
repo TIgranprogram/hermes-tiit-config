@@ -24,7 +24,10 @@ function New-TiitFixtureCheckout([string]$Directory, [bool]$Supported = $true) {
         New-TiitFixtureFile (Join-Path $Directory $name)
     }
     if ($Supported) {
-        New-TiitFixtureFile (Join-Path $Directory 'runtime.ps1')
+        foreach ($asset in 'runtime.ps1','task-runtime.ps1','panel-tasks.ps1','skills/tiit-offer-prep/SKILL.md',
+            'tools/offer/prepare.py','tools/offer/site.py','tools/offer/README.md') {
+            New-TiitFixtureFile (Join-Path $Directory $asset)
+        }
         New-TiitFixtureFile (Join-Path $Directory 'packaging\Launch.ps1')
     }
 }

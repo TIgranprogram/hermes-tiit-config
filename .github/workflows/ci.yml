@@ -117,6 +117,18 @@ jobs:
         shell: powershell
         run: .\tests\max-status.ps1
 
+      - name: Run isolated tasks and offers (PowerShell 7)
+        shell: pwsh
+        run: |
+          ./tests/task-runtime.ps1
+          ./tests/offer/panel.ps1
+
+      - name: Run isolated tasks and offers (Windows PowerShell 5.1)
+        shell: powershell
+        run: |
+          .\tests\task-runtime.ps1
+          .\tests\offer\panel.ps1
+
       - name: Run PSScriptAnalyzer
         shell: pwsh
         run: |
@@ -139,6 +151,13 @@ jobs:
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: '3.12'
+
+      - name: Verify offline offer adapter and site client
+        shell: pwsh
+        run: |
+          python -m pip install --disable-pip-version-check Pillow==12.2.0
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B -X utf8 -m unittest discover -s tests/offer
 
       - name: Run private experience data tests
         shell: pwsh
@@ -240,6 +259,10 @@ jobs:
               raise SystemExit("The learning plugin manifest is missing its stable identity or hook")
           excluded = {
               ".git", "AGENTS.md", "README.md", "LEAK-CANARY.txt",
+              "panel-tasks.ps1", "task-runtime.ps1", "tests/task-runtime.ps1", "tests/offer/panel.ps1",
+              "tests/offer/test_prepare.py", "tests/offer/test_site.py", "tools/offer/prepare.py",
+              "tools/offer/site.py", "tools/offer/README.md", "docs/offer-016.md", "docs/tasks-015.md",
+              "skills/tiit-offer-prep", "skills/tiit-offer-prep/SKILL.md",
               "Check-TIIT.cmd", "Hermes-TIIT.cmd", "TZ-Production-012.md",
               "experience.ps1", "experience-data.py", "mcp-library.py", "tests/test_mcp_library.py", "docs/private-003.md",
               "learning-profile.py", "skill-catalog.py", "panel-skills.ps1",

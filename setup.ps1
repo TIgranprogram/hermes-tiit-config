@@ -135,7 +135,9 @@ function Get-TiitUpdatePaths {
         'plugins\tiit-learning\__init__.py', 'plugins\tiit-learning\plugin.yaml',
         '.tiit-experience-launch.json', '.tiit-learning-active', 'plugins\tiit-learning\check_history.py',
         'plugins\tiit-learning\max-status.ps1', 'plugins\tiit-learning\web_session.py',
-        'plugins\tiit-learning\max_chat.py', 'plugins\tiit-learning\max_files.py')
+        'plugins\tiit-learning\max_chat.py', 'plugins\tiit-learning\max_files.py',
+        'skills\tiit-offer-prep\SKILL.md', 'scripts\offer\prepare.py', 'scripts\offer\site.py',
+        'scripts\offer\README.md', '.tiit-offer-install.json')
 }
 
 function Get-TiitUpdateEntry([string]$Path) {
@@ -239,7 +241,8 @@ function Read-TiitUpdateJournal([string]$Journal, [string]$Profile) {
         elseif ($data.layout -ceq 'history-v1') { 10 }
         elseif ($data.layout -ceq 'max-v1') { 11 }
         elseif ($data.layout -ceq 'web-v1') { 12 }
-        elseif ($data.layout -ceq 'max-chat-v1') { @(Get-TiitUpdatePaths).Count }
+        elseif ($data.layout -ceq 'max-chat-v1') { 14 }
+        elseif ($data.layout -ceq 'offer-v1') { @(Get-TiitUpdatePaths).Count }
         else { -1 }
     if ($data.token -cnotmatch '^[a-f0-9]{32}$' -or
         $data.files -isnot [array] -or $data.files.Count -ne $expectedCount -or
@@ -329,7 +332,7 @@ function New-TiitUpdateSnapshot([string]$Profile, [string]$Journal) {
             }
             $fingerprint
         })
-        $receipt = @{ owner = Get-TiitProfileUpdateKey $PSScriptRoot; token = $token; files = $files; layout = 'max-chat-v1' }
+        $receipt = @{ owner = Get-TiitProfileUpdateKey $PSScriptRoot; token = $token; files = $files; layout = 'offer-v1' }
         [IO.File]::WriteAllText((Join-Path $staging 'receipt.json'), ($receipt | ConvertTo-Json -Compress))
         [IO.File]::Open($anchor, 'CreateNew', 'Write', 'None').Dispose()
         [IO.Directory]::Move($staging, $Journal)
@@ -496,7 +499,69 @@ with tempfile.TemporaryDirectory(prefix=".tiit-first-install-", dir=stage_parent
     } finally { Remove-Item -LiteralPath $targetScript -Force -ErrorAction SilentlyContinue }
 }
 
+# Независимо от distribution_owned. Личные файлы, в том числе одноимённый навык,
+# не заменяются. Контрольные суммы охватывают только размещённые установщиком копии.
+function Install-TiitOfferAssets([string]$ProfileDirectory, [string]$SourceRoot) {
+    $assets = [ordered]@{
+        'skills\tiit-offer-prep\SKILL.md' = 'skills\tiit-offer-prep\SKILL.md'
+        'scripts\offer\prepare.py' = 'tools\offer\prepare.py'
+        'scripts\offer\site.py' = 'tools\offer\site.py'
+        'scripts\offer\README.md' = 'tools\offer\README.md'
+    }
+    if (!(Test-Path -LiteralPath (Join-Path $SourceRoot 'tools\offer')) -and
+        !(Test-Path -LiteralPath (Join-Path $SourceRoot 'skills\tiit-offer-prep'))) { return }
+    $receipt = Join-Path $ProfileDirectory '.tiit-offer-install.json'
+    Assert-TiitUpdateAncestors $receipt
+    $previous = @{}
+    if (Get-TiitUpdateEntry $receipt) {
+        $previous = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($receipt)) -ErrorAction Stop
+    }
+    $managed = [ordered]@{}
+    $pending = @()
+    foreach ($key in $assets.Keys) {
+        $source = Join-Path $SourceRoot $assets[$key]
+        $target = Join-Path $ProfileDirectory $key
+        Assert-TiitUpdateAncestors $source
+        Assert-TiitUpdateAncestors $target
+        if (!(Get-TiitUpdateEntry $source)) { throw 'Комплект КП в поставке неполон.' }
+        $old = $previous.$key
+        $existing = Get-TiitUpdateEntry $target
+        if ($existing -and (!$old -or $existing.PSIsContainer -or (Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash -cne $old)) {
+            Write-Verbose "Сохранён личный файл $key"
+            continue
+        }
+        $managed[$key] = (Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash
+        if (!$existing -or $managed[$key] -cne $old) {
+            $pending += [pscustomobject]@{ Source=$source; Target=$target; Old=$old; Exists=[bool]$existing }
+        }
+    }
+    foreach ($item in $pending) {
+        [void][IO.Directory]::CreateDirectory((Split-Path -Parent $item.Target))
+        if (!$item.Exists) {
+            [IO.File]::Copy($item.Source, $item.Target, $false)
+        } else {
+            $tempFile = $item.Target + '.' + [guid]::NewGuid().ToString('N') + '.tmp'
+            try {
+                [IO.File]::Copy($item.Source, $tempFile, $false)
+                if ((Get-FileHash -LiteralPath $item.Target -Algorithm SHA256).Hash -cne $item.Old) {
+                    throw 'Файл КП изменился во время установки.'
+                }
+                [IO.File]::Replace($tempFile, $item.Target, [NullString]::Value)
+            } finally { [IO.File]::Delete($tempFile) }
+        }
+    }
+    if ($pending.Count) {
+        $tempFile = $receipt + '.' + [guid]::NewGuid().ToString('N') + '.tmp'
+        try {
+            [IO.File]::WriteAllText($tempFile, ($managed | ConvertTo-Json -Compress), [Text.UTF8Encoding]::new($false))
+            if ([IO.File]::Exists($receipt)) { [IO.File]::Replace($tempFile, $receipt, [NullString]::Value) }
+            else { [IO.File]::Move($tempFile, $receipt) }
+        } finally { [IO.File]::Delete($tempFile) }
+    }
+}
+
 function Install-TiitLearning([string]$ProfileDirectory) {
+    Install-TiitOfferAssets $ProfileDirectory $PSScriptRoot
     $installer = Join-Path $PSScriptRoot 'learning-profile.py'
     if (!(Test-Path -LiteralPath $installer -PathType Leaf)) {
         if (!(Test-Path -LiteralPath (Join-Path $PSScriptRoot 'plugins\tiit-learning') -PathType Container)) { return }

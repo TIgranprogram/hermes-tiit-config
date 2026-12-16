@@ -281,8 +281,13 @@ function Assert-TiitCheckout([string]$Directory) {
     }
 }
 
-function Test-TiitPublishedSupport([string]$Directory) {
-    foreach ($file in 'runtime.ps1', 'packaging/Launch.ps1') {
+function Test-TiitPublishedSupport([string]$Directory, [switch]$RequirePanelAssets) {
+    $required = @('runtime.ps1', 'packaging/Launch.ps1')
+    if ($RequirePanelAssets) {
+        $required += @('task-runtime.ps1', 'panel-tasks.ps1', 'skills/tiit-offer-prep/SKILL.md',
+            'tools/offer/prepare.py', 'tools/offer/site.py', 'tools/offer/README.md')
+    }
+    foreach ($file in $required) {
         $path = Join-Path $Directory $file
         Assert-TiitPlainEntry $path $false
         if (!(Test-Path -LiteralPath $path -PathType Leaf) -or
@@ -866,7 +871,7 @@ function Invoke-TiitInstaller([switch]$Repair, [switch]$CleanInstall, [switch]$R
             $clone = Invoke-TiitGit @('clone', '--single-branch', '--branch', 'main', '--no-tags', '--', $script:TiitOrigin, $candidate) 180
             if ($clone.Code -ne 0) { Stop-TiitInstall 'Не удалось получить публичный репозиторий Hermes TIIT с GitHub.' $clone.Code }
             Assert-TiitCheckout $candidate
-            if (!(Test-TiitPublishedSupport $candidate)) { Stop-TiitInstall $unsupported }
+            if (!(Test-TiitPublishedSupport $candidate -RequirePanelAssets)) { Stop-TiitInstall $unsupported }
             [IO.Directory]::Move($candidate, $checkout)
         }
         Write-TiitInstallStatus 'Проверяю обновление и подготавливаю профиль tiit.'
@@ -885,7 +890,7 @@ function Invoke-TiitInstaller([switch]$Repair, [switch]$CleanInstall, [switch]$R
             Stop-TiitInstall $updateMessage $updated.Code
         }
         $updateResult = ConvertFrom-Json -InputObject $updated.Text
-        if (!(Test-TiitPublishedSupport $checkout)) { Stop-TiitInstall $unsupported }
+        if (!(Test-TiitPublishedSupport $checkout -RequirePanelAssets)) { Stop-TiitInstall $unsupported }
         if ($updateResult.ok -ne $true) { Stop-TiitInstall $fallback }
 
         if ($Repair) {

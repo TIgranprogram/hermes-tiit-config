@@ -250,7 +250,7 @@ $panelInteraction = @{ UserInteracted = $false }
 $panelHints = New-Object System.Windows.Forms.ToolTip
 
 $shellGrid = New-PanelGrid @(182, -100) @(-100)
-$navigationPanel = New-PanelGrid @(-100) @(64, 10, 46, 46, 46, 46, 46, -100)
+$navigationPanel = New-PanelGrid @(-100) @(64, 10, 46, 46, 46, 46, 46, 46, 46, -100)
 $navigationPanel.Name = 'navigationPanel'
 $navigationPanel.Padding = [System.Windows.Forms.Padding]::new(10, 0, 10, 0)
 $navigationPanel.BackColor = [System.Drawing.Color]::FromArgb(27, 38, 58)
@@ -265,7 +265,9 @@ $pageTools = New-Object System.Windows.Forms.Panel
 $pageSkills = New-Object System.Windows.Forms.Panel
 $pageState = New-Object System.Windows.Forms.Panel
 $pageSettings = New-Object System.Windows.Forms.Panel
-$pages = [ordered]@{ Project = $pageProject; Skills = $pageSkills; Tools = $pageTools; Settings = $pageSettings; State = $pageState }
+$pageOffer = New-Object System.Windows.Forms.Panel
+$pageTasks = New-Object System.Windows.Forms.Panel
+$pages = [ordered]@{ Project = $pageProject; Tasks = $pageTasks; Offer = $pageOffer; Skills = $pageSkills; Tools = $pageTools; Settings = $pageSettings; State = $pageState }
 foreach ($key in $pages.Keys) {
     $page = $pages[$key]
     $page.Name = 'page' + $key
@@ -277,7 +279,7 @@ $pageContainer = New-Object System.Windows.Forms.Panel
 $pageContainer.Name = 'pageContainer'
 $pageContainer.Dock = 'Fill'
 $pageContainer.Margin = [System.Windows.Forms.Padding]::Empty
-$pageContainer.Controls.AddRange(@($pageProject, $pageSkills, $pageTools, $pageSettings, $pageState))
+$pageContainer.Controls.AddRange(@($pageProject, $pageTasks, $pageOffer, $pageSkills, $pageTools, $pageSettings, $pageState))
 $contentHost.Controls.Add($pageContainer, 0, 2)
 $shellGrid.Controls.Add($navigationPanel, 0, 0)
 $shellGrid.Controls.Add($contentHost, 1, 0)
@@ -317,7 +319,7 @@ $heading.ForeColor = [System.Drawing.Color]::White
 $brand.Controls.Add($heading, 1, 0)
 
 $navButtons = @()
-foreach ($nav in @(@('Рабочий проект','navProjectButton'), @('Опыт','navSkillsButton'), @('Подключения','navToolsButton'), @('Настройки','navSettingsButton'), @('Обновления и архив','navStateButton'))) {
+foreach ($nav in @(@('Рабочий проект','navProjectButton'), @('Задачи','navTasksButton'), @('КП','navOfferButton'), @('Опыт','navSkillsButton'), @('Подключения','navToolsButton'), @('Настройки','navSettingsButton'), @('Обновления и архив','navStateButton'))) {
     $button = New-Object System.Windows.Forms.Button
     $button.Name = $nav[1]
     $button.Text = $nav[0]
@@ -333,10 +335,12 @@ foreach ($nav in @(@('Рабочий проект','navProjectButton'), @('Оп�
     $navButtons += $button
 }
 $navProjectButton = $navButtons[0]
-$navSkillsButton = $navButtons[1]
-$navToolsButton = $navButtons[2]
-$navSettingsButton = $navButtons[3]
-$navStateButton = $navButtons[4]
+$navTasksButton = $navButtons[1]
+$navOfferButton = $navButtons[2]
+$navSkillsButton = $navButtons[3]
+$navToolsButton = $navButtons[4]
+$navSettingsButton = $navButtons[5]
+$navStateButton = $navButtons[6]
 $pageHeading = New-PanelLabel 'Рабочий проект' -Heading
 $pageHeading.Name = 'pageHeading'
 $pageHeading.Font = [System.Drawing.Font]::new('Segoe UI Semibold', 21)
@@ -351,6 +355,8 @@ $navigationReason.Visible = $false
 $contentHost.Controls.Add($navigationReason, 0, 1)
 $panelNavigation = @{ Highlight = $null; Targets = @{}; SelectMemory = $null; OpenDiagnostics = $null }
 $navProjectButton.Add_Click({ Set-PanelPage 'Project' })
+$navOfferButton.Add_Click({ Set-PanelPage 'Offer' })
+$navTasksButton.Add_Click({ Set-PanelPage 'Tasks' })
 $navToolsButton.Add_Click({ Set-PanelPage 'Tools' })
 $navSkillsButton.Add_Click({ Set-PanelPage 'Skills' })
 $navSettingsButton.Add_Click({ Set-PanelPage 'Settings' })
@@ -371,6 +377,8 @@ function Set-PanelPage([string]$Page) {
     foreach ($key in $pages.Keys) { $pages[$key].Visible = $key -eq $Page }
     $selected = switch ($Page) {
         'Project' { $navProjectButton }
+        'Offer' { $navOfferButton }
+        'Tasks' { $navTasksButton }
         'Tools' { $navToolsButton }
         'Skills' { $navSkillsButton }
         'Settings' { $navSettingsButton }
@@ -390,6 +398,8 @@ function Set-PanelPage([string]$Page) {
         $pageState.AutoScrollPosition = [Drawing.Point]::Empty
         Update-ExperienceArchiveControl
     }
+    if ($Page -eq 'Offer') { Update-TiitOfferPage }
+    if ($Page -eq 'Tasks') { Update-TiitTaskPage }
     if ($Page -eq 'Skills' -and $skillsPanelAvailable) { Start-TiitSkillCatalog -Force }
 }
 
@@ -452,8 +462,9 @@ function New-PanelButton([string]$Text, [scriptblock]$Click, [switch]$Primary) {
         $button.FlatAppearance.BorderColor = $button.BackColor
         $button.FlatAppearance.MouseOverBackColor = [System.Drawing.Color]::FromArgb(33, 75, 156)
     }
+    $interaction = $panelInteraction
     $button.Add_Click({
-        $panelInteraction.UserInteracted = $true
+        $interaction.UserInteracted = $true
         & $Click
     }.GetNewClosure())
     return $button
@@ -476,7 +487,8 @@ function New-ListChoice([object[]]$Items) {
 }
 
 function Watch-PanelInteraction([System.Windows.Forms.Control]$Control) {
-    $handler = { $panelInteraction.UserInteracted = $true }.GetNewClosure()
+    $interaction = $panelInteraction
+    $handler = { $interaction.UserInteracted = $true }.GetNewClosure()
     $Control.Add_MouseDown($handler)
     $Control.Add_KeyDown($handler)
     foreach ($child in $Control.Controls) { Watch-PanelInteraction $child }
@@ -3111,6 +3123,8 @@ for ($i = 0; $i -lt $connectionCards.Count; $i++) {
     $connectionsLayout.Controls.Add($card, 0, (2 + 2 * $i))
 }
 
+. (Join-Path $panelDirectory 'task-runtime.ps1')
+. (Join-Path $panelDirectory 'panel-tasks.ps1')
 $pageTools.Controls.Add($connectionsLayout)
 Update-PanelWebSites
 if (!$webChoice.Items.Count) { $webAddress.SelectedIndex = 0 }
